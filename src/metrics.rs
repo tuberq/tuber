@@ -562,6 +562,10 @@ async fn gather_metrics(beanstalk_addr: &str) -> io::Result<String> {
         out.push_str("# TYPE tuber_tube_jobs_total counter\n");
         out.push_str("# HELP tuber_tube_deletes_total Total deletes per tube\n");
         out.push_str("# TYPE tuber_tube_deletes_total counter\n");
+        out.push_str("# HELP tuber_tube_timeouts_total TTR timeouts per tube\n");
+        out.push_str("# TYPE tuber_tube_timeouts_total counter\n");
+        out.push_str("# HELP tuber_tube_disconnects_total Jobs put back because the connection holding them closed, per tube\n");
+        out.push_str("# TYPE tuber_tube_disconnects_total counter\n");
         out.push_str("# HELP tuber_tube_bury_rate Bury rate per tube\n");
         out.push_str("# TYPE tuber_tube_bury_rate gauge\n");
         out.push_str("# HELP tuber_tube_processing_time_ewma Processing time EWMA per tube\n");
@@ -627,6 +631,20 @@ async fn gather_metrics(beanstalk_addr: &str) -> io::Result<String> {
                     name,
                     &ts,
                     "cmd-delete",
+                );
+                tube_metric(
+                    &mut out,
+                    "tuber_tube_timeouts_total",
+                    name,
+                    &ts,
+                    "total-timeouts",
+                );
+                tube_metric(
+                    &mut out,
+                    "tuber_tube_disconnects_total",
+                    name,
+                    &ts,
+                    "total-disconnects",
                 );
                 tube_metric(&mut out, "tuber_tube_bury_rate", name, &ts, "bury-rate");
                 tube_metric(&mut out, "tuber_tube_processing_time_ewma", name, &ts, "processing-time-ewma");

@@ -6116,6 +6116,66 @@ async fn test_disconnect_counted_like_a_timeout() {
     );
 }
 
+/// GET /metrics from a metrics server pointed at `srv`.
+async fn scrape_metrics(srv: &TestServer) -> String {
+    let ml = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mport = ml.local_addr().unwrap().port();
+    let baddr = format!("127.0.0.1:{}", srv.port);
+    tokio::spawn(async move {
+        tuber::metrics::serve_with_listener(ml, baddr).await.ok();
+    });
+    let mut s = TcpStream::connect(("127.0.0.1", mport)).await.unwrap();
+    s.write_all(b"GET /metrics HTTP/1.1\r\nHost: t\r\n\r\n")
+        .await
+        .unwrap();
+    let mut resp = Vec::new();
+    s.read_to_end(&mut resp).await.unwrap();
+    String::from_utf8(resp).unwrap()
+}
+
+/// /metrics counts lost reservations per tube too, so a dashboard can say
+/// which tube's jobs hang their workers and which crash them, not only that
+/// something somewhere did.
+#[tokio::test]
+async fn test_lost_reservations_per_tube_in_metrics() {
+    let srv = TestServer::start().await;
+    let mut prod = srv.connect().await;
+
+    // In `hangs`, a worker sits on its job until the TTR runs out.
+    prod.mustsend("use hangs\r\n").await;
+    prod.ckresp("USING hangs\r\n").await;
+    let hung = prod.put_job(0, 0, 1, "h").await;
+    let mut hanging = srv.connect().await;
+    hanging.mustsend(&format!("reserve-job {hung}\r\n")).await;
+    hanging.ckresp(&format!("RESERVED {hung} 1\r\n")).await;
+    hanging.ckresp("h\r\n").await;
+    until_job_state(&mut prod, hung, "ready").await;
+
+    // In `crashes`, a worker's connection drops while it holds its job.
+    prod.mustsend("use crashes\r\n").await;
+    prod.ckresp("USING crashes\r\n").await;
+    let crashed = prod.put_job(0, 0, 100, "c").await;
+    let mut crashing = srv.connect().await;
+    crashing
+        .mustsend(&format!("reserve-job {crashed}\r\n"))
+        .await;
+    crashing.ckresp(&format!("RESERVED {crashed} 1\r\n")).await;
+    crashing.ckresp("c\r\n").await;
+    drop(crashing);
+    until_job_state(&mut prod, crashed, "ready").await;
+
+    let resp = scrape_metrics(&srv).await;
+    for line in [
+        "tuber_tube_timeouts_total{tube=\"hangs\"} 1",
+        "tuber_tube_disconnects_total{tube=\"hangs\"} 0",
+        "tuber_tube_timeouts_total{tube=\"crashes\"} 0",
+        "tuber_tube_disconnects_total{tube=\"crashes\"} 1",
+    ] {
+        assert!(resp.lines().any(|l| l == line), "no {line:?} in\n{resp}");
+    }
+    drop(hanging);
+}
+
 // --- idle tube reaping ---
 
 #[tokio::test]

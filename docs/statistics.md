@@ -302,6 +302,8 @@ Each has a `tube` label:
 | `tuber_tube_waiting{tube="..."}` | Waiting connections |
 | `tuber_tube_jobs_total{tube="..."}` | Total jobs created |
 | `tuber_tube_deletes_total{tube="..."}` | Total deletes |
+| `tuber_tube_timeouts_total{tube="..."}` | Total TTR timeouts |
+| `tuber_tube_disconnects_total{tube="..."}` | Total jobs put back because the connection holding them closed |
 | `tuber_tube_bury_rate{tube="..."}` | Bury rate |
 | `tuber_tube_processing_time_ewma{tube="..."}` | Processing time EWMA |
 | `tuber_tube_processing_time_ewma_fast{tube="..."}` | Processing time EWMA (fast jobs) |
