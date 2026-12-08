@@ -9,7 +9,7 @@ Two command-line tools talk to a tuber server:
 
 | Tool | Use it for |
 | --- | --- |
-| `tuber-cli` | One-shot protocol commands with JSON output: inspect, put, delete, kick, flush, pause, drain, recurring schedules. The default choice. |
+| `tuber-cli` | One-shot protocol commands with JSON output: inspect, put (one job, or many with put-batch), delete, kick, flush, pause, drain, recurring schedules. The default choice. |
 | `tuber` (the server binary) | `tuber work` to *run* jobs as shell commands, `tuber put` to enqueue one job per stdin line (batched with put-batch), `tuber tubes` for a per-tube count table, `tuber schedules` for [recurring schedules](#recurring-schedules-tuber-only). |
 
 Drop to raw protocol over `nc` only for the connection-scoped commands listed
@@ -50,7 +50,7 @@ code says what kind of failure it was:
 | 2 | `INVALID_INPUT` | Bad arguments, refused before anything was sent |
 | 3 | `NOT_FOUND` | No such job/tube/entry; `delete-batch` with any id not found |
 | 4 | `TIMED_OUT`, `DEADLINE_SOON` | A reserve that got no job |
-| 5 | `DRAINING`, `OUT_OF_MEMORY`, `INTERNAL_ERROR`, `BAD_SCHEDULE`, … | Tuber refused it |
+| 5 | `DRAINING`, `OUT_OF_MEMORY`, `INTERNAL_ERROR`, `BAD_SCHEDULE`, … | Tuber refused it; `put-batch` with a job refused (on stdout, with where) |
 | 6 | `UNREACHABLE`, `NO_REPLY`, `PROTOCOL_ERROR` | No server, or no answer within 30s |
 
 ---
@@ -103,11 +103,31 @@ tuber-cli put --tube emails --priority 65536 --delay 0 --ttr 120 "send user@exam
 # Put from stdin -- ALL of stdin becomes ONE job body
 echo '{"user": "alice"}' | tuber-cli put --tube notifications
 
-# Bulk put: `tuber put` makes ONE JOB PER LINE (blank lines skipped), sent
-# up to 1000 at a time with put-batch when the server has it
+# Bulk put, tuber 0.18+: ONE JOB PER LINE of stdin (blank lines skipped), or
+# per argument, up to 1000 a put-batch command. JSON out, ids in order
+tuber-cli put-batch --tube thumbs < jobs.txt
+tuber-cli put-batch --tube work --group batch-1 "shard 1" "shard 2" "shard 3"
+# {"jobs": [{"id": 41}, {"id": 42}, {"id": 43}], "put": 3}
+
+# Bulk put against any server: `tuber put`, also one job per line
 printf 'resize 1.jpg\nresize 2.jpg\n' | tuber put -t thumbs
 cat jobs.txt | tuber put -t batch
 ```
+
+`tuber-cli put-batch` takes `put`'s `--tube`, `--priority`, `--delay`,
+`--ttr`, `--group`, `--after` and `--concurrency`, the same for every job, but
+not `--idempotent`: one key would put the first job and dedup the rest. It
+sends lines as they're read, in batches cut to the limits the server's `stats`
+reports. Like the server it **stops at the first job refused**: the output
+lists the jobs that went in, always the first ones, and adds `refused` (tuber's
+reply) and `refused_at` (the line or argument, counting from 1, that nothing
+from was put), and it exits 5. `tail -n +<refused_at> jobs.txt | tuber-cli
+put-batch` resumes. A line over the server's `max-job-size` stops it there as
+`JOB_TOO_BIG`, unsent. If the connection drops, the jobs confirmed so far are
+still printed before the error. Against beanstalkd or a tuber before 0.18 it
+sends nothing and exits 5 with `UNKNOWN_COMMAND`, since beanstalkd would read
+the jobs as commands: use `tuber put` there. An older `tuber-cli` doesn't have
+the subcommand at all (check with `tuber-cli put-batch --help`).
 
 `tuber put` takes `-t` tube, `-p`/`--pri` (default 65536), `-d`/`--delay`,
 `--ttr` (default 120), the tag flags below, and `-a`. It prints the raw protocol
@@ -121,8 +141,11 @@ the lines it has already read as one `put-batch`, within the server's limits,
 so a piped file goes in batches (thousands of lines in well under a second)
 while lines typed slowly still go one at a time. Against beanstalkd or an
 older tuber it puts one line at a time. The output is the same either way.
-For bulk producing from a shell, this is the tool: `tuber-cli` has no batch
-put.
+
+For bulk producing from a shell, pick by what should happen when a job is
+refused: `tuber-cli put-batch` stops there and says where, so the rest can be
+resent in order; `tuber put` carries on with the rest and works against any
+server.
 
 ### Tuber extensions
 
