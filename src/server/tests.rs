@@ -5325,3 +5325,285 @@ fn a_burst_of_group_waits_gives_its_room_back_once_pruned() {
         "emails' waits keep room for {room}"
     );
 }
+
+fn batch_job(pri: u32, body: &[u8], ext: JobExt) -> BatchJob {
+    BatchJob {
+        pri,
+        delay: 0,
+        ttr: 60,
+        ext,
+        body: body.to_vec(),
+    }
+}
+
+fn put_batch(jobs: Vec<BatchJob>) -> Command {
+    Command::PutBatch {
+        count: jobs.len() as u32,
+        bytes: 0,
+        jobs,
+    }
+}
+
+fn tagged(idp: Option<&str>, grp: Option<&str>, aft: Option<&str>) -> JobExt {
+    JobExt {
+        idempotency_key: idp.map(|k| (k.to_string(), 0)),
+        group: grp.map(Into::into),
+        after_group: aft.map(Into::into),
+        concurrency_key: None,
+    }
+}
+
+/// A batch's jobs go into the `use` tube, in order, each answered as a put
+/// would be, and each counted as a put.
+#[test]
+fn put_batch_inserts_in_order_into_the_use_tube() {
+    let mut s = make_state();
+    let c = register(&mut s);
+    s.handle_command(c, Command::Use { tube: "t".into() }, None);
+    let jobs = (0..3)
+        .map(|i| batch_job(i, &[b'a' + i as u8], JobExt::default()))
+        .collect();
+    let resp = s.handle_command(c, put_batch(jobs), None);
+    assert_eq!(
+        resp,
+        Response::InsertedBatch(vec![
+            Response::Inserted(1),
+            Response::Inserted(2),
+            Response::Inserted(3),
+        ])
+    );
+    for id in 1..=3 {
+        assert_eq!(&*s.jobs[&id].tube_name, "t");
+    }
+    assert_eq!(s.tubes["t"].ready.len(), 3);
+    assert_eq!(s.stats.op_ct[OP_PUT], 3);
+    assert!(s.conns[&c].is_producer());
+}
+
+/// A dedup hit isn't a refusal: the batch carries on past it.
+#[test]
+fn put_batch_carries_on_past_a_dedup() {
+    let mut s = make_state();
+    let c = register(&mut s);
+    let jobs = vec![
+        batch_job(0, b"a", tagged(Some("k"), None, None)),
+        batch_job(0, b"b", tagged(Some("k"), None, None)),
+        batch_job(0, b"c", JobExt::default()),
+    ];
+    let resp = s.handle_command(c, put_batch(jobs), None);
+    assert_eq!(
+        resp,
+        Response::InsertedBatch(vec![
+            Response::Inserted(1),
+            Response::InsertedDup(1, "READY", None),
+            Response::Inserted(2),
+        ])
+    );
+}
+
+/// The first refusal ends the batch: it is the last reply, the jobs after
+/// it aren't tried, even one that would fit, and only the jobs tried count
+/// as puts.
+#[test]
+fn put_batch_stops_at_the_first_refusal() {
+    // Room for three 1-byte jobs.
+    let mut s = make_state_with_limit(Some(3 * (1 + JOB_OVERHEAD_BYTES)));
+    let c = register(&mut s);
+    let jobs = (0..5)
+        .map(|_| batch_job(0, b"x", JobExt::default()))
+        .collect();
+    let resp = s.handle_command(c, put_batch(jobs), None);
+    assert_eq!(
+        resp,
+        Response::InsertedBatch(vec![
+            Response::Inserted(1),
+            Response::Inserted(2),
+            Response::Inserted(3),
+            Response::OutOfMemory,
+        ])
+    );
+    assert_eq!(s.jobs.len(), 3);
+    assert_eq!(s.stats.op_ct[OP_PUT], 4);
+}
+
+/// Stopping is what keeps an `aft:` job from getting in while a job of its
+/// group before it was refused: the `aft:` job would otherwise run before
+/// that one is resent.
+#[test]
+fn put_batch_refusal_keeps_the_aft_job_out() {
+    let mut s = make_state_with_limit(Some(100 + JOB_OVERHEAD_BYTES));
+    let c = register(&mut s);
+    let jobs = vec![
+        batch_job(0, &[b'x'; 200], tagged(None, Some("g"), None)),
+        batch_job(0, b"y", tagged(None, None, Some("g"))),
+    ];
+    let resp = s.handle_command(c, put_batch(jobs), None);
+    assert_eq!(resp, Response::InsertedBatch(vec![Response::OutOfMemory]));
+    assert!(s.jobs.is_empty());
+}
+
+/// Parked reserves are served once the whole batch is in: a waiting
+/// `reserve-batch` gets every job, not just the first.
+#[test]
+fn put_batch_fills_a_waiting_reserve_batch() {
+    let mut s = make_state();
+    let (producer, worker) = (register(&mut s), register(&mut s));
+    let (tx, mut rx) = oneshot::channel();
+    s.add_waiter(worker, tx, None, Some(10));
+    let jobs = (0..3)
+        .map(|_| batch_job(0, b"x", JobExt::default()))
+        .collect();
+    s.handle_command(producer, put_batch(jobs), None);
+    match rx.try_recv() {
+        Ok(Response::ReservedBatch(got)) => {
+            assert_eq!(got.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [1, 2, 3]);
+        }
+        other => panic!("expected RESERVED_BATCH, got {other:?}"),
+    }
+}
+
+/// ... and a waiting `reserve` gets the batch's most urgent job, as it
+/// would have had the jobs been there when it asked.
+#[test]
+fn put_batch_gives_a_waiting_reserve_its_most_urgent_job() {
+    let mut s = make_state();
+    let (producer, worker) = (register(&mut s), register(&mut s));
+    let (tx, mut rx) = oneshot::channel();
+    s.add_waiter(worker, tx, None, None);
+    let jobs = [5, 1, 3]
+        .iter()
+        .map(|&p| batch_job(p, b"x", JobExt::default()))
+        .collect();
+    s.handle_command(producer, put_batch(jobs), None);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Response::Reserved { id: 2, .. })
+    ));
+}
+
+/// Strict mode: a batch whose fsync fails is answered INTERNAL_ERROR, and
+/// every job it put is taken back, including from the worker woken by it.
+#[test]
+fn a_put_batch_whose_fsync_fails_takes_back_every_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = make_wal_state(dir.path(), Duration::ZERO);
+    let strict = s.wal_is_strict();
+    let (producer, worker) = (register(&mut s), register(&mut s));
+    let (tx, mut worker_rx) = oneshot::channel();
+    s.add_waiter(worker, tx, None, Some(2));
+
+    let (reply_tx, mut rx) = oneshot::channel();
+    let jobs = (0..3)
+        .map(|_| batch_job(0, b"x", JobExt::default()))
+        .collect();
+    let msg = EngineMsg {
+        conn_id: producer,
+        payload: EnginePayload::Command {
+            cmd: put_batch(jobs),
+            body: None,
+            reply_tx,
+        },
+    };
+    let mut pending = Vec::new();
+    process_message(&mut s, strict, msg, &mut pending);
+    assert_eq!(pending.len(), 1, "the batch's ack waits for the fsync");
+    s.wal.as_mut().unwrap().inject_io_failure();
+    commit_batch(&mut s, &mut pending);
+
+    assert_eq!(rx.try_recv(), Ok(Response::InternalError));
+    assert_eq!(worker_rx.try_recv(), Ok(Response::InternalError));
+    assert!(s.jobs.is_empty(), "every job must be gone, not left queued");
+    assert!(s.conns[&worker].reserved_jobs.is_empty());
+    assert_eq!(s.ready_ct, 0);
+    assert_eq!(s.stats.total_jobs_ct, 0);
+}
+
+/// A put-batch counts toward the group-commit cap as the jobs it tried.
+#[test]
+fn a_put_batch_ack_weighs_its_jobs() {
+    assert_eq!(ack_weight(&Response::Inserted(1)), 1);
+    assert_eq!(ack_weight(&Response::Deleted), 1);
+    let batch = Response::InsertedBatch(vec![Response::Inserted(1), Response::OutOfMemory]);
+    assert_eq!(ack_weight(&batch), 2);
+    assert_eq!(ack_weight(&Response::InsertedBatch(Vec::new())), 1);
+}
+
+/// Strict mode: a WAL write that fails partway through a batch drops the
+/// unsynced buffer holding the jobs before it, so none of them is durable.
+/// The batch is answered INTERNAL_ERROR whole and every job taken back, as
+/// for a failed fsync; it used to answer them INSERTED and leave them queued.
+#[test]
+fn a_put_batch_whose_wal_write_fails_partway_takes_back_every_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = make_wal_state(dir.path(), Duration::ZERO);
+    let strict = s.wal_is_strict();
+    let (producer, worker) = (register(&mut s), register(&mut s));
+    let (tx, mut worker_rx) = oneshot::channel();
+    s.add_waiter(worker, tx, None, None);
+    s.wal.as_mut().unwrap().inject_io_failure_after(1);
+
+    let (reply_tx, mut rx) = oneshot::channel();
+    let jobs = (0..3).map(|_| batch_job(0, b"x", JobExt::default())).collect();
+    let msg = EngineMsg {
+        conn_id: producer,
+        payload: EnginePayload::Command {
+            cmd: put_batch(jobs),
+            body: None,
+            reply_tx,
+        },
+    };
+    let mut pending = Vec::new();
+    process_message(&mut s, strict, msg, &mut pending);
+    commit_batch(&mut s, &mut pending);
+
+    assert!(s.wal_failed);
+    assert_eq!(rx.try_recv(), Ok(Response::InternalError));
+    assert!(worker_rx.try_recv().is_err(), "no worker may be handed a job");
+    assert!(s.jobs.is_empty(), "every job must be gone, not left queued");
+    assert_eq!(s.ready_ct, 0);
+    assert_eq!(s.stats.total_jobs_ct, 0);
+}
+
+/// Relaxed mode keeps what it wrote before the failure, as it does for puts
+/// sent one at a time: the WAL's buffer is still flushed.
+#[test]
+fn a_relaxed_put_batch_whose_wal_write_fails_partway_keeps_the_jobs_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = make_wal_state(dir.path(), Duration::from_millis(100));
+    let c = register(&mut s);
+    s.wal.as_mut().unwrap().inject_io_failure_after(1);
+    let jobs = (0..3).map(|_| batch_job(0, b"x", JobExt::default())).collect();
+    let resp = s.handle_command(c, put_batch(jobs), None);
+    assert_eq!(
+        resp,
+        Response::InsertedBatch(vec![Response::Inserted(1), Response::InternalError])
+    );
+    assert_eq!(s.jobs.len(), 1);
+}
+
+/// A put-batch frame's buffer starts at one chunk however long the line says
+/// the frame is, then at most doubles what has arrived, ending on the frame.
+#[test]
+fn test_frame_grow_to() {
+    let mib = 1024 * 1024;
+    assert_eq!(frame_grow_to(0, 16 * mib), FRAME_FIRST_CHUNK);
+    assert_eq!(
+        frame_grow_to(FRAME_FIRST_CHUNK, 16 * mib),
+        2 * FRAME_FIRST_CHUNK
+    );
+    assert_eq!(frame_grow_to(mib, 16 * mib), 2 * mib);
+    assert_eq!(frame_grow_to(10 * mib, 16 * mib), 16 * mib);
+    // A frame under one chunk is allocated whole.
+    assert_eq!(frame_grow_to(0, 100), 100);
+    // Every step grows the buffer until the frame is in.
+    let total = 16 * mib + 1024;
+    let (mut filled, mut steps) = (0, 0);
+    while filled < total {
+        let next = frame_grow_to(filled, total);
+        assert!(next > filled && next <= total);
+        assert!(next <= 2 * filled.max(FRAME_FIRST_CHUNK));
+        filled = next;
+        steps += 1;
+    }
+    assert_eq!(steps, 10);
+}

@@ -10,7 +10,7 @@ Two command-line tools talk to a tuber server:
 | Tool | Use it for |
 | --- | --- |
 | `tuber-cli` | One-shot protocol commands with JSON output: inspect, put, delete, kick, flush, pause, drain, recurring schedules. The default choice. |
-| `tuber` (the server binary) | `tuber work` to *run* jobs as shell commands, `tuber put` to enqueue one job per stdin line, `tuber tubes` for a per-tube count table, `tuber schedules` for [recurring schedules](#recurring-schedules-tuber-only). |
+| `tuber` (the server binary) | `tuber work` to *run* jobs as shell commands, `tuber put` to enqueue one job per stdin line (batched with put-batch), `tuber tubes` for a per-tube count table, `tuber schedules` for [recurring schedules](#recurring-schedules-tuber-only). |
 
 Drop to raw protocol over `nc` only for the connection-scoped commands listed
 under [Raw protocol](#raw-protocol-fallback), or when neither tool is installed.
@@ -103,7 +103,8 @@ tuber-cli put --tube emails --priority 65536 --delay 0 --ttr 120 "send user@exam
 # Put from stdin -- ALL of stdin becomes ONE job body
 echo '{"user": "alice"}' | tuber-cli put --tube notifications
 
-# Bulk put: `tuber put` makes ONE JOB PER LINE (blank lines skipped)
+# Bulk put: `tuber put` makes ONE JOB PER LINE (blank lines skipped), sent
+# up to 1000 at a time with put-batch when the server has it
 printf 'resize 1.jpg\nresize 2.jpg\n' | tuber put -t thumbs
 cat jobs.txt | tuber put -t batch
 ```
@@ -114,6 +115,14 @@ reply per job (`INSERTED 7`, or `INSERTED 4 READY` for a dedup). A rejected
 put prints its error reply (`JOB_TOO_BIG`, `DRAINING`, `OUT_OF_MEMORY`, …) in
 that line's place; the rest of stdin is still put, and the run then exits 1
 with `error: N of M puts rejected` on stderr. A dedup is not a rejection.
+
+Against a tuber whose `stats` has `max-put-batch` (0.18+), `tuber put` sends
+the lines it has already read as one `put-batch`, within the server's limits,
+so a piped file goes in batches (thousands of lines in well under a second)
+while lines typed slowly still go one at a time. Against beanstalkd or an
+older tuber it puts one line at a time. The output is the same either way.
+For bulk producing from a shell, this is the tool: `tuber-cli` has no batch
+put.
 
 ### Tuber extensions
 
@@ -492,7 +501,34 @@ delete-batch <id> <id> ...\r\n        # DELETED_BATCH <deleted> <not_found>
 # (avoids hot-looping on an empty queue). Returns RESERVED_BATCH 0 on timeout,
 # or DEADLINE_SOON if one of your reserved jobs is about to hit its TTR.
 reserve-batch 5 30\r\n
+
+# Up to 1000 puts into the `use` tube in one command (tuber 0.18+). The line's
+# <bytes> is the length of the WHOLE frame that follows: per job, a put line
+# without the verb, CRLF, the body, CRLF.
+put-batch <count> <bytes>\r\n<pri> <delay> <ttr> <bytes> [tags]\r\n<body>\r\n...
+                                      # INSERTED_BATCH <n>, then n put replies
+printf 'use emails\r\nput-batch 2 34\r\n0 0 60 5\r\nhello\r\n0 0 60 5\r\nworld\r\n' | nc -w 1 localhost 11300
+# USING emails / INSERTED_BATCH 2 / INSERTED 1 / INSERTED 2
 ```
+
+Before sending `put-batch`, check `stats` for `max-put-batch`: beanstalkd and
+older tubers answer `UNKNOWN_COMMAND` and then run the frame's lines as
+commands. Size batches from `max-put-batch` (1000) and `max-put-batch-bytes`
+(16 MiB, or one `--max-job-size` job if that's larger); `stats` also reports
+`max-reserve-batch` and `max-delete-batch`.
+
+- **Each job gets the reply `put` would give it**, in order, and the jobs go
+  in as if sent one after another (a repeated `idp:` key in the same batch
+  dedups: `INSERTED 1`, `INSERTED 1 READY`).
+- **The first refused job stops the batch**: `<n>` is less than `<count>`,
+  the last line is the refusal (`OUT_OF_MEMORY`, `DRAINING`, …), and the jobs
+  after it weren't tried, so resend from there. A dedup isn't a refusal.
+- **A malformed frame is refused whole** with one line (`BAD_FORMAT`,
+  `BAD_FORMAT CYCLE`, `JOB_TOO_BIG`, `EXPECTED_CRLF`), nothing is put, and the
+  connection carries on.
+- **Get the frame length exact.** Too large and the server waits for bytes
+  that never come; too small and the leftover bytes are read as commands.
+  Another reason to bulk-put with `tuber put`.
 
 ## Tips
 

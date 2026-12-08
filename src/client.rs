@@ -14,6 +14,76 @@ pub enum ReserveResult {
     Error(String),
 }
 
+/// The `max-put-batch` and `max-put-batch-bytes` a server reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PutBatchLimits {
+    /// Most jobs in one batch.
+    pub jobs: u32,
+    /// Largest frame: every job line, body and CRLF.
+    pub bytes: u32,
+}
+
+/// The answer to a `put-batch`.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PutBatchReply {
+    /// One reply per job tried, in order, each what `put` would have
+    /// answered. Fewer than the jobs sent if one was refused: the refusal is
+    /// the last, and the jobs after it weren't tried.
+    Tried(Vec<String>),
+    /// The whole batch was refused and nothing was put: the server's reply.
+    Refused(String),
+}
+
+/// A put's tags, checked once: `idp:`, `grp:`, `aft:` and `con:`.
+#[derive(Debug, Default)]
+pub struct PutTags {
+    suffix: String,
+}
+
+impl PutTags {
+    /// Refuses a value that would break the line: empty, or holding
+    /// whitespace or control bytes.
+    pub fn new(
+        idempotency_key: Option<&str>,
+        group: Option<&str>,
+        after_group: Option<&str>,
+        concurrency_key: Option<&str>,
+    ) -> io::Result<Self> {
+        let mut suffix = String::new();
+        for (tag, value) in [
+            ("idp", idempotency_key),
+            ("grp", group),
+            ("aft", after_group),
+            ("con", concurrency_key),
+        ] {
+            if let Some(value) = value {
+                validate_token(&format!("{tag}: value"), value)?;
+                suffix.push_str(&format!(" {tag}:{value}"));
+            }
+        }
+        Ok(Self { suffix })
+    }
+
+    /// `<pri> <delay> <ttr> <bytes> [tags]`, without its CRLF.
+    pub fn job_line(&self, pri: u32, delay: u32, ttr: u32, bytes: usize) -> String {
+        format!("{pri} {delay} {ttr} {bytes}{}", self.suffix)
+    }
+
+    /// The length of a `put-batch` frame holding `bodies`.
+    pub fn frame_len(&self, pri: u32, delay: u32, ttr: u32, bodies: &[&[u8]]) -> usize {
+        bodies
+            .iter()
+            .map(|b| self.job_bytes(pri, delay, ttr, b.len()))
+            .sum()
+    }
+
+    /// What one job of `body_len` adds to a `put-batch` frame: its line, its
+    /// body, and both CRLFs.
+    pub fn job_bytes(&self, pri: u32, delay: u32, ttr: u32, body_len: usize) -> usize {
+        self.job_line(pri, delay, ttr, body_len).len() + body_len + 4
+    }
+}
+
 /// Reject a tube name or tag value that would break the line-based protocol.
 /// Whitespace or control bytes (notably CR/LF) let a caller inject a second
 /// command or desync the stream, so they're refused before anything is sent.
@@ -77,29 +147,77 @@ impl TuberClient {
         after_group: Option<&str>,
         concurrency_key: Option<&str>,
     ) -> io::Result<String> {
-        let mut cmd = format!("put {} {} {} {}", pri, delay, ttr, body.len());
-        if let Some(key) = idempotency_key {
-            validate_token("idp: value", key)?;
-            cmd.push_str(&format!(" idp:{key}"));
-        }
-        if let Some(key) = group {
-            validate_token("grp: value", key)?;
-            cmd.push_str(&format!(" grp:{key}"));
-        }
-        if let Some(key) = after_group {
-            validate_token("aft: value", key)?;
-            cmd.push_str(&format!(" aft:{key}"));
-        }
-        if let Some(key) = concurrency_key {
-            validate_token("con: value", key)?;
-            cmd.push_str(&format!(" con:{key}"));
-        }
-        cmd.push_str("\r\n");
+        let tags = PutTags::new(idempotency_key, group, after_group, concurrency_key)?;
+        self.put_tagged(pri, delay, ttr, body, &tags).await
+    }
+
+    /// [`TuberClient::put`] with its tags already checked.
+    pub async fn put_tagged(
+        &mut self,
+        pri: u32,
+        delay: u32,
+        ttr: u32,
+        body: &[u8],
+        tags: &PutTags,
+    ) -> io::Result<String> {
+        let cmd = format!("put {}\r\n", tags.job_line(pri, delay, ttr, body.len()));
         self.writer.write_all(cmd.as_bytes()).await?;
         self.writer.write_all(body).await?;
         self.writer.write_all(b"\r\n").await?;
         self.writer.flush().await?;
         self.read_line().await
+    }
+
+    /// The server's `put-batch` limits, from `stats`, or `None` if it has no
+    /// `put-batch`: beanstalkd, or a tuber from before it. beanstalkd would
+    /// answer the command `UNKNOWN_COMMAND` and then read the frame as
+    /// commands, so ask before sending one.
+    pub async fn put_batch_limits(&mut self) -> io::Result<Option<PutBatchLimits>> {
+        let stats = self.stats().await?;
+        let map = parse_yaml_map(&stats);
+        let field = |name| map.get(name).and_then(|v| v.parse().ok());
+        Ok(
+            match (field("max-put-batch"), field("max-put-batch-bytes")) {
+                (Some(jobs), Some(bytes)) => Some(PutBatchLimits { jobs, bytes }),
+                _ => None,
+            },
+        )
+    }
+
+    /// `put-batch`: put each of `bodies` into the `use` tube with the same
+    /// fields, in one command. Check [`TuberClient::put_batch_limits`] first,
+    /// and keep the batch within them.
+    pub async fn put_batch(
+        &mut self,
+        pri: u32,
+        delay: u32,
+        ttr: u32,
+        bodies: &[&[u8]],
+        tags: &PutTags,
+    ) -> io::Result<PutBatchReply> {
+        let mut frame = Vec::with_capacity(tags.frame_len(pri, delay, ttr, bodies));
+        for body in bodies {
+            frame.extend_from_slice(tags.job_line(pri, delay, ttr, body.len()).as_bytes());
+            frame.extend_from_slice(b"\r\n");
+            frame.extend_from_slice(body);
+            frame.extend_from_slice(b"\r\n");
+        }
+        let cmd = format!("put-batch {} {}\r\n", bodies.len(), frame.len());
+        self.writer.write_all(cmd.as_bytes()).await?;
+        self.writer.write_all(&frame).await?;
+        self.writer.flush().await?;
+        let line = self.read_line().await?;
+        let Some(n) = line.strip_prefix("INSERTED_BATCH ") else {
+            return Ok(PutBatchReply::Refused(line));
+        };
+        let n: usize = n
+            .parse()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let mut replies = Vec::with_capacity(n);
+        for _ in 0..n {
+            replies.push(self.read_line().await?);
+        }
+        Ok(PutBatchReply::Tried(replies))
     }
 
     pub async fn reserve_with_timeout(&mut self, timeout: u32) -> io::Result<ReserveResult> {

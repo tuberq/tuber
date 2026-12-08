@@ -44,7 +44,10 @@ Each is the cumulative count since server start:
 
 Each counts commands received, not jobs affected: one `touch-all` heartbeat
 adds 1 to `cmd-touch-all` whether it extended 1000 jobs or none, and never
-touches `cmd-touch`.
+touches `cmd-touch`. The two batches that stand in for many single commands
+count as those commands: `delete-batch` adds each id it names to
+`cmd-delete`, and `put-batch` adds each job it tried to `cmd-put`, so a
+refused job counts and the jobs after it, never tried, don't.
 
 ### Server info
 
@@ -54,6 +57,10 @@ touches `cmd-touch`.
 | `version` | Tuber version |
 | `uptime` | Seconds since server start |
 | `max-job-size` | Maximum job body size in bytes |
+| `max-put-batch` | Most jobs one `put-batch` can carry. A client can check for this field before sending one: beanstalkd and older tubers don't have it, or the command |
+| `max-put-batch-bytes` | Largest `put-batch` frame in bytes: 16 MiB, or one job of `max-job-size` and its line if that's larger |
+| `max-reserve-batch` | Most jobs one `reserve-batch` can ask for |
+| `max-delete-batch` | Most ids one `delete-batch` can name |
 | `job-timeouts` | Cumulative TTR expirations |
 | `job-disconnects` | Cumulative jobs put back because the connection holding them closed (including `quit`) |
 | `current-concurrency-keys` | Active concurrency keys |

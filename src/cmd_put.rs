@@ -1,6 +1,10 @@
-use crate::client::TuberClient;
+use crate::client::{PutBatchLimits, PutBatchReply, PutTags, TuberClient};
 use std::io;
-use tokio::io::AsyncBufReadExt;
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader, Lines};
+
+/// stdin's read buffer, so a piped file fills batches rather than sending
+/// one per 8 KiB read.
+const STDIN_BUF: usize = 1 << 20;
 
 /// Puts sent, and how many the server turned down. A rejection doesn't stop a
 /// stdin run — the remaining lines are still put — but it fails the exit.
@@ -57,28 +61,42 @@ pub async fn run(
         }
     }
 
-    let idp = idempotency_key.as_deref();
-    let grp = group.as_deref();
-    let aft = after_group.as_deref();
-    let con = concurrency_key.as_deref();
+    let tags = PutTags::new(
+        idempotency_key.as_deref(),
+        group.as_deref(),
+        after_group.as_deref(),
+        concurrency_key.as_deref(),
+    )?;
+    let job = Job {
+        pri: priority,
+        delay,
+        ttr,
+        tags: &tags,
+    };
 
     let mut tally = Tally::default();
     if let Some(body) = body {
         let resp = client
-            .put(priority, delay, ttr, body.as_bytes(), idp, grp, aft, con)
+            .put_tagged(priority, delay, ttr, body.as_bytes(), &tags)
             .await?;
         tally.record(&resp)?;
     } else {
-        let stdin = tokio::io::BufReader::new(tokio::io::stdin());
+        let stdin = BufReader::with_capacity(STDIN_BUF, tokio::io::stdin());
         let mut lines = stdin.lines();
-        while let Some(line) = lines.next_line().await? {
-            if line.is_empty() {
-                continue;
+        match client.put_batch_limits().await? {
+            Some(limits) => put_batches(&mut client, &mut lines, limits, &job, &mut tally).await?,
+            // beanstalkd, or a tuber without put-batch: one put a line.
+            None => {
+                while let Some(line) = lines.next_line().await? {
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let resp = client
+                        .put_tagged(priority, delay, ttr, line.as_bytes(), &tags)
+                        .await?;
+                    tally.record(&resp)?;
+                }
             }
-            let resp = client
-                .put(priority, delay, ttr, line.as_bytes(), idp, grp, aft, con)
-                .await?;
-            tally.record(&resp)?;
         }
     }
 
@@ -87,6 +105,106 @@ pub async fn run(
             "{} of {} puts rejected",
             tally.rejected, tally.sent
         )));
+    }
+    Ok(())
+}
+
+/// The fields every line of a stdin run is put with.
+struct Job<'a> {
+    pri: u32,
+    delay: u32,
+    ttr: u32,
+    tags: &'a PutTags,
+}
+
+/// Put stdin's lines with `put-batch`. A batch is the lines already read in
+/// when the first arrives, up to the server's limits, so a file piped in
+/// goes in batches while lines typed or written slowly go as they come.
+async fn put_batches<R: AsyncRead + Unpin>(
+    client: &mut TuberClient,
+    lines: &mut Lines<BufReader<R>>,
+    limits: PutBatchLimits,
+    job: &Job<'_>,
+    tally: &mut Tally,
+) -> io::Result<()> {
+    let mut held: Option<String> = None;
+    let mut eof = false;
+    while !eof || held.is_some() {
+        let mut batch: Vec<String> = Vec::new();
+        let mut frame = 0;
+        loop {
+            let line = match held.take() {
+                Some(line) => line,
+                None if eof => break,
+                // Wait for the batch's first line, but not for more.
+                None if !batch.is_empty() && !lines.get_ref().buffer().contains(&b'\n') => break,
+                None => match lines.next_line().await? {
+                    Some(line) => line,
+                    None => {
+                        eof = true;
+                        break;
+                    }
+                },
+            };
+            if line.is_empty() {
+                continue;
+            }
+            let bytes = job.tags.job_bytes(job.pri, job.delay, job.ttr, line.len());
+            let full = batch.len() >= limits.jobs as usize || frame + bytes > limits.bytes as usize;
+            if full && !batch.is_empty() {
+                held = Some(line);
+                break;
+            }
+            frame += bytes;
+            batch.push(line);
+        }
+        if !batch.is_empty() {
+            put_batch(client, &batch, job, tally).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Put `batch`, reporting each line as `put` would. The server stops at the
+/// first job it refuses, so the rest are sent again, to be refused or put
+/// each in turn as they were one at a time. A batch refused whole, for a
+/// line too big say, is put a line at a time, so each gets its own answer.
+async fn put_batch(
+    client: &mut TuberClient,
+    batch: &[String],
+    job: &Job<'_>,
+    tally: &mut Tally,
+) -> io::Result<()> {
+    let bodies: Vec<&[u8]> = batch.iter().map(|l| l.as_bytes()).collect();
+    let mut rest = &bodies[..];
+    while !rest.is_empty() {
+        match client
+            .put_batch(job.pri, job.delay, job.ttr, rest, job.tags)
+            .await?
+        {
+            PutBatchReply::Tried(replies) => {
+                if replies.is_empty() || replies.len() > rest.len() {
+                    return Err(io::Error::other(format!(
+                        "put-batch of {} answered for {} jobs",
+                        rest.len(),
+                        replies.len()
+                    )));
+                }
+                for resp in &replies {
+                    tally.record(resp)?;
+                }
+                rest = &rest[replies.len()..];
+            }
+            PutBatchReply::Refused(_) => {
+                for body in rest {
+                    let resp = client
+                        .put_tagged(job.pri, job.delay, job.ttr, body, job.tags)
+                        .await?;
+                    tally.record(&resp)?;
+                }
+                break;
+            }
+        }
     }
     Ok(())
 }

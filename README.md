@@ -337,6 +337,37 @@ With `-b`, schedules persist in the WAL. To move an app's cron jobs into tuber, 
 
 Reduce round trips when working with many jobs at once.
 
+#### put-batch
+
+Put up to 1000 jobs into the `use` tube with one command. After the
+`put-batch <count> <bytes>` line comes a frame of `<bytes>`: each job's `put`
+line without the verb, then its body.
+
+```text
+put-batch 3 53
+0 0 60 5
+hello
+0 0 60 5
+world
+0 0 60 7
+goodbye
+→ INSERTED_BATCH 3
+→ INSERTED 1
+→ INSERTED 2
+→ INSERTED 3
+```
+
+Each job gets the reply `put` would give it. The batch stops at the first job
+refused (`OUT_OF_MEMORY`, say), which is the last line, so `INSERTED_BATCH 2`
+for three jobs means the third was refused and nothing after it was tried. A
+frame that's malformed is refused whole and nothing is put. With
+`--sync-interval 0` one fsync covers the batch, which is where it helps most: a
+single producer that waits for each `put` is limited to one fsync per job. On
+a Mac that was ~175 puts/s; batches of 1000 did ~105,000 (see
+[Performance](#performance)). `tuber put` reading stdin sends lines in batches. beanstalkd doesn't have this command, so check
+`stats` for `max-put-batch` before using it. See
+[docs/protocol.md](docs/protocol.md#put-batch-count-bytesrnframe).
+
 #### reserve-batch
 
 Reserve up to N jobs in a single call (1–1000). Returns immediately with whatever is available — if fewer jobs are ready than requested, you get fewer:
@@ -730,6 +761,7 @@ All commands are `\r\n`-terminated. `<id>` is a 64-bit job ID, `<pri>` is a 32-b
 | Command | Description |
 |---|---|
 | `put <pri> <delay> <ttr> <bytes> [tags]\r\n<body>\r\n` | Submit a job. Returns `INSERTED <id>` or `BURIED <id>`. |
+| **+** `put-batch <count> <bytes>\r\n<frame>` | Submit up to 1000 jobs to the `use` tube in one command. Returns `INSERTED_BATCH <n>` and one `put` reply per job tried. See [Batch Operations](#batch-operations). |
 | `use <tube>\r\n` | Set the tube for subsequent `put` commands. Returns `USING <tube>`. |
 
 **+ Put extension tags** — append space-separated tags after `<bytes>`:
@@ -820,6 +852,17 @@ The batch API (`reserve-batch`, `delete-batch`) significantly improves throughpu
 | Individual reserve + delete | ~7,300 |
 | Batch reserve (1000) + individual delete | ~32,500 |
 | Batch reserve (1000) + batch delete (1000) | ~300,000 |
+
+`put-batch` does the same for producers. It matters most with `--sync-interval 0`, where a producer waiting for each `put` waits for an fsync each time, so one producer can't go faster than the disk syncs (one producer, 64-byte bodies, WAL on):
+
+| Scenario | PUT/s, `--sync-interval 0` | PUT/s, default 100 ms sync |
+|---|---|---|
+| Individual put | ~175 | ~28,500 |
+| Batches of 10 | ~1,600 | ~215,000 |
+| Batches of 100 | ~15,000 | ~690,000 |
+| Batches of 1000 | ~105,000 | ~930,000 |
+
+macOS fsync is slow, so on Linux the first column starts higher, but it is still bound by one fsync per put. `tuber put` reading stdin sends lines in batches.
 
 Results will vary by hardware, network, and workload. Run your own benchmarks for production sizing.
 

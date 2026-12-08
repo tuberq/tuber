@@ -7420,3 +7420,245 @@ async fn test_client_touch_all_returns_held_count() {
     client.delete(batch[0].0).await.unwrap();
     assert_eq!(client.touch_all().await.unwrap(), 2);
 }
+
+// ---------------------------------------------------------------------------
+// put-batch
+// ---------------------------------------------------------------------------
+
+/// A `put-batch` command: its line and frame, from (job line, body) pairs.
+fn put_batch_cmd(jobs: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut frame = Vec::new();
+    for (line, body) in jobs {
+        frame.extend_from_slice(line.as_bytes());
+        frame.extend_from_slice(b"\r\n");
+        frame.extend_from_slice(body);
+        frame.extend_from_slice(b"\r\n");
+    }
+    let mut cmd = format!("put-batch {} {}\r\n", jobs.len(), frame.len()).into_bytes();
+    cmd.extend_from_slice(&frame);
+    cmd
+}
+
+#[tokio::test]
+async fn test_put_batch_basic() {
+    let srv = TestServer::start().await;
+    let mut c = srv.connect().await;
+    c.mustsend("use batch\r\n").await;
+    c.ckresp("USING batch\r\n").await;
+    c.mustsend_bytes(&put_batch_cmd(&[
+        ("0 0 60 5", b"hello"),
+        ("0 0 60 0 idp:k", b""),
+        ("0 0 60 3 idp:k", b"dup"),
+        ("0 0 60 9", b"a\r\nb\r\nc\r\n"),
+    ]))
+    .await;
+    c.ckresp("INSERTED_BATCH 4\r\n").await;
+    c.ckresp("INSERTED 1\r\n").await;
+    c.ckresp("INSERTED 2\r\n").await;
+    c.ckresp("INSERTED 2 READY\r\n").await;
+    c.ckresp("INSERTED 3\r\n").await;
+
+    c.mustsend("watch batch\r\nreserve-batch 10\r\n").await;
+    c.ckresp("WATCHING 2\r\n").await;
+    let jobs = c.read_reserve_batch().await;
+    let got: Vec<(u64, &str)> = jobs.iter().map(|(id, b)| (*id, b.as_str())).collect();
+    assert_eq!(got, [(1, "hello"), (2, ""), (3, "a\r\nb\r\nc\r\n")]);
+}
+
+/// A refused frame is consumed whole, nothing is put, and the connection
+/// carries on: a body that reads as a command never runs as one.
+#[tokio::test]
+async fn test_put_batch_refused_frame_keeps_the_connection() {
+    let srv = TestServer::start().await;
+    let mut c = srv.connect().await;
+    let id = c.put_job(0, 0, 60, "keep").await;
+    let injected = format!("x\r\ndelete {id}\r\n");
+    let cases: Vec<(Vec<u8>, &str)> = vec![
+        // A bad job line after a good one.
+        (
+            put_batch_cmd(&[("0 0 60 1", b"a"), ("0 0 60 x", b"b")]),
+            "BAD_FORMAT\r\n",
+        ),
+        // A body shorter than it says, its excess a command: bytes left
+        // over in the frame, or the CRLF not where the length puts it.
+        (
+            put_batch_cmd(&[("0 0 60 1", injected.as_bytes())]),
+            "BAD_FORMAT\r\n",
+        ),
+        (
+            put_batch_cmd(&[("0 0 60 1", format!("y{injected}").as_bytes())]),
+            "EXPECTED_CRLF\r\n",
+        ),
+        // A job in its own aft: group.
+        (
+            put_batch_cmd(&[("0 0 60 1 grp:g aft:g", b"a")]),
+            "BAD_FORMAT CYCLE\r\n",
+        ),
+        // Over --max-job-size (65535 here).
+        (
+            put_batch_cmd(&[("0 0 60 65536", &vec![b'x'; 65536])]),
+            "JOB_TOO_BIG\r\n",
+        ),
+    ];
+    for (cmd, want) in cases {
+        c.mustsend_bytes(&cmd).await;
+        c.ckresp(want).await;
+    }
+    // A count the frame doesn't hold, and a count out of range: the frame
+    // is still drained.
+    let mut short = put_batch_cmd(&[("0 0 60 1", b"a")]);
+    short[10] = b'2'; // "put-batch 1 ..." -> "put-batch 2 ..."
+    c.mustsend_bytes(&short).await;
+    c.ckresp("BAD_FORMAT\r\n").await;
+    let frame = injected.replace('x', "0 0 60 0\r\n");
+    c.mustsend(&format!("put-batch 0 {}\r\n{frame}", frame.len()))
+        .await;
+    c.ckresp("BAD_FORMAT\r\n").await;
+    c.mustsend(&format!("put-batch 1001 {}\r\n{frame}", frame.len()))
+        .await;
+    c.ckresp("BAD_FORMAT\r\n").await;
+
+    // Still in step, and nothing was put or deleted.
+    c.mustsend("stats-job 1\r\n").await;
+    assert!(c.read_ok_body().await.contains("state: ready"));
+    c.mustsend("stats-tube default\r\n").await;
+    assert!(c.read_ok_body().await.contains("total-jobs: 1\n"));
+}
+
+/// A put-batch line with no frame length gives no way to find the next
+/// command, so the connection closes rather than read the frame as commands.
+#[tokio::test]
+async fn test_put_batch_without_a_frame_length_closes() {
+    let srv = TestServer::start().await;
+    for line in ["put-batch 2\r\n", "put-batch\r\n", "put-batch 2 x\r\n"] {
+        let mut c = srv.connect().await;
+        c.mustsend(line).await;
+        c.ckresp("BAD_FORMAT\r\n").await;
+        c.expect_closed(Duration::from_secs(2)).await;
+    }
+}
+
+/// A put-batch line with a tab after the verb, rather than a space, is
+/// refused, but its frame is still drained, as a `put` line's body is; with
+/// a NUL there it gives no frame length, so the connection closes. Either
+/// way the frame never runs as commands.
+#[tokio::test]
+async fn test_put_batch_line_not_split_by_a_space() {
+    let srv = TestServer::start().await;
+    let mut c = srv.connect().await;
+    let id = c.put_job(0, 0, 60, "keep").await;
+    let frame = format!("0 0 60 10\r\ndelete {id}\r\n");
+
+    c.mustsend(&format!("put-batch\t1 {}\r\n{frame}", frame.len()))
+        .await;
+    c.ckresp("UNKNOWN_COMMAND\r\n").await;
+    c.mustsend("stats-job 1\r\n").await;
+    assert!(c.read_ok_body().await.contains("state: ready"));
+
+    let mut c = srv.connect().await;
+    c.mustsend(&format!("put-batch\x001 {}\r\n{frame}", frame.len()))
+        .await;
+    c.ckresp("BAD_FORMAT\r\n").await;
+    c.expect_closed(Duration::from_secs(2)).await;
+
+    let mut c = srv.connect().await;
+    c.mustsend("stats-job 1\r\n").await;
+    assert!(c.read_ok_body().await.contains("state: ready"));
+}
+
+/// A frame larger than the buffer's first chunk, arriving in pieces that
+/// don't line up with the buffer's growth, comes through intact.
+#[tokio::test]
+async fn test_put_batch_frame_arriving_in_pieces() {
+    let srv = TestServer::start_with_max_job_size(1024 * 1024).await;
+    let mut c = srv.connect().await;
+    let bodies: Vec<String> = [100_000, 300_000, 50_000]
+        .iter()
+        .enumerate()
+        .map(|(i, &len)| {
+            let pattern = format!("{i}abcdefghijklmnopqrstuvwxyz");
+            pattern.chars().cycle().take(len).collect()
+        })
+        .collect();
+    let lines: Vec<String> = bodies
+        .iter()
+        .map(|b| format!("0 0 60 {}", b.len()))
+        .collect();
+    let jobs: Vec<(&str, &[u8])> = lines
+        .iter()
+        .zip(&bodies)
+        .map(|(l, b)| (l.as_str(), b.as_bytes()))
+        .collect();
+    let cmd = put_batch_cmd(&jobs);
+    for piece in cmd.chunks(70_001) {
+        c.mustsend_bytes(piece).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    c.ckresp("INSERTED_BATCH 3\r\n").await;
+    for id in 1..=3 {
+        c.ckresp(&format!("INSERTED {id}\r\n")).await;
+    }
+    c.mustsend("reserve-batch 3\r\n").await;
+    let got: Vec<String> = c
+        .read_reserve_batch()
+        .await
+        .into_iter()
+        .map(|(_, b)| b)
+        .collect();
+    assert!(got == bodies, "bodies differ");
+}
+
+/// A frame over the limit is answered JOB_TOO_BIG and drained unread.
+#[tokio::test]
+async fn test_put_batch_frame_over_the_limit() {
+    let srv = TestServer::start().await;
+    let mut c = srv.connect().await;
+    let bytes = 16 * 1024 * 1024 + 1;
+    c.mustsend(&format!("put-batch 1 {bytes}\r\n")).await;
+    let filler = vec![b'x'; bytes];
+    let (mut reader, mut writer) = (c.reader, c.writer);
+    let send = tokio::spawn(async move {
+        writer.write_all(&filler).await.unwrap();
+        writer.write_all(b"list-tube-used\r\n").await.unwrap();
+        writer
+    });
+    let mut line = String::new();
+    reader.read_line(&mut line).await.unwrap();
+    assert_eq!(line, "JOB_TOO_BIG\r\n");
+    line.clear();
+    reader.read_line(&mut line).await.unwrap();
+    assert_eq!(line, "USING default\r\n");
+    send.await.unwrap();
+}
+
+#[tokio::test]
+async fn test_stats_reports_the_batch_limits() {
+    let srv = TestServer::start().await;
+    let mut c = srv.connect().await;
+    c.mustsend("stats\r\n").await;
+    let body = c.read_ok_body().await;
+    for field in [
+        "max-put-batch: 1000\n",
+        "max-put-batch-bytes: 16777216\n",
+        "max-reserve-batch: 1000\n",
+        "max-delete-batch: 1000\n",
+    ] {
+        assert!(body.contains(field), "{field:?} not in {body}");
+    }
+}
+
+/// With a job size over 16 MiB, the frame limit rises to fit one such job.
+#[tokio::test]
+async fn test_put_batch_limit_follows_a_large_max_job_size() {
+    let srv = TestServer::start_with_max_job_size(32 * 1024 * 1024).await;
+    let mut c = srv.connect().await;
+    c.mustsend("stats\r\n").await;
+    let body = c.read_ok_body().await;
+    assert!(
+        body.contains(&format!(
+            "max-put-batch-bytes: {}\n",
+            32 * 1024 * 1024 + 1024
+        )),
+        "{body}"
+    );
+}

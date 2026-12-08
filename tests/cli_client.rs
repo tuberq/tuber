@@ -215,6 +215,35 @@ fn put_from_stdin_reports_every_line_then_exits_nonzero_if_any_was_rejected() {
     );
 }
 
+/// Lines piped in go in batches, past one batch's worth, every line answered
+/// in order and queued in order.
+#[test]
+fn put_from_stdin_puts_every_line_in_order_across_batches() {
+    let server = Server::start(&[]);
+    let input: String = (1..=2500).map(|i| format!("job {i}\n")).collect();
+    let out = run(&["put", "-a", &server.addr()], &[], Some(&input));
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let want: String = (1..=2500).map(|i| format!("INSERTED {i}\n")).collect();
+    assert_eq!(stdout(&out), want);
+    assert_eq!(server.ready_count("default"), 2500);
+    assert_eq!(server.tube_stat("default", "total-jobs"), 2500);
+}
+
+/// A batch stops at the first job refused, so the CLI sends the rest again:
+/// each line still gets its own answer, as one put at a time gave it.
+#[test]
+fn put_from_stdin_answers_every_line_when_the_server_fills_up() {
+    // Room for three 1-byte jobs at 512 bytes of overhead each.
+    let server = Server::start(&["--max-jobs-size", "1600"]);
+    let out = run(&["put", "-a", &server.addr()], &[], Some("a\nb\nc\nd\ne\n"));
+    assert_eq!(
+        stdout(&out),
+        "INSERTED 1\nINSERTED 2\nINSERTED 3\nOUT_OF_MEMORY\nOUT_OF_MEMORY\n"
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    assert!(stderr(&out).contains("2 of 5"), "{}", stderr(&out));
+}
+
 #[test]
 fn put_that_is_accepted_or_deduplicated_exits_zero() {
     let server = Server::start(&[]);

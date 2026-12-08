@@ -1,10 +1,16 @@
 # Batch command limits
 
-`reserve-batch` and `delete-batch` are bounded by `MAX_RESERVE_BATCH` and
+`put-batch`, `reserve-batch` and `delete-batch` are bounded by
+`MAX_PUT_BATCH` (and `MAX_PUT_BATCH_BYTES`), `MAX_RESERVE_BATCH` and
 `MAX_DELETE_BATCH` in `src/protocol.rs` — the constants there are
 authoritative; the numbers below assume their value at the time of writing,
-1000. The two limits guard different failure modes and don't have to move
-together.
+1000 (and 16 MiB). The limits guard different failure modes and don't have to
+move together.
+
+`stats` reports each limit in force (`max-put-batch`, `max-put-batch-bytes`,
+`max-reserve-batch`, `max-delete-batch`), so a client can size its batches
+from the server rather than from a constant of its own, and keeps working if
+one changes.
 
 ## Why limits exist
 
@@ -54,6 +60,31 @@ constant in `src/server.rs` for the exact formula). Raising the cap 10×
 raises that ceiling from ~21 KB to ~210 KB. The line buffer grows on
 demand, so ordinary clients pay nothing — this is the worst case a single
 connection *can* force, not a per-connection cost.
+
+## `put-batch` — bounded by frame size and engine-loop time
+
+The connection task reads the whole frame into memory before parsing it, then
+copies each body out into its job, so a batch in flight holds up to twice its
+frame: 32 MiB at the default 16 MiB limit, per connection sending one. Bodies
+are copied once more than for a `put`, but that happens in the connection
+task, off the engine. The frame limit rises to fit one job of
+`--max-job-size` if that's larger, so a batch can always carry any job a
+`put` could.
+
+The engine applies the batch in one step, each job as a `put` — budget checks,
+`idp:`/group bookkeeping, a TOAST write for a body over `HEAP_INLINE_MAX`, one
+WAL append — with no other connection's command between them. That's the
+same work as 1000 single puts, minus the 1000 engine round trips, but it is
+one head-of-line stall rather than 1000 small ones. In strict mode
+(`--sync-interval 0`) a batch counts as its jobs toward the group-commit cap
+(`MAX_BATCH`, 512), so one drain doesn't apply hundreds of full batches before
+its fsync.
+
+Raising `MAX_PUT_BATCH` lengthens the stall; raising `MAX_PUT_BATCH_BYTES`
+raises the memory a connection can make the server hold. A producer gets
+most of the benefit well below either: in strict mode on a Mac, one
+producer went from ~175 puts/s with single puts to ~1,600 with batches of 10,
+~15,000 with 100 and ~105,000 with 1000.
 
 ## Recommended split: keep `reserve-batch` at 1 000, raise `delete-batch`
 

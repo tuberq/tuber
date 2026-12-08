@@ -12,7 +12,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::body_store::BodyStore;
 use crate::conn::{ConnState, ReserveMode, WatchedTube};
 use crate::job::{BodyId, BodyRef, Job, JobExt, JobState, URGENT_THRESHOLD};
-use crate::protocol::{self, Command, MAX_DELETE_BATCH, Response};
+use crate::protocol::{self, BatchJob, Command, MAX_DELETE_BATCH, Response};
 use crate::tube::{Cooldown, Tube, TubeStats};
 use crate::wal::{IdpTombstone, StateChangeReason, Wal, WalObserver};
 
@@ -1446,6 +1446,8 @@ impl ServerState {
                     concurrency_key,
                 )
             }
+            // Counted per job tried, in cmd_put_batch.
+            Command::PutBatch { jobs, .. } => self.cmd_put_batch(conn_id, jobs),
             Command::Use { tube } => {
                 self.stats.op_ct[OP_USE] += 1;
                 self.cmd_use(conn_id, &tube)
@@ -1723,10 +1725,93 @@ impl ServerState {
         body: Option<Vec<u8>>,
         ext: JobExt,
     ) -> Response {
+        let resp = self.add_job(producer, &tube_name, pri, delay, ttr, body, ext);
+        if matches!(resp, Response::Inserted(_)) {
+            self.serve_waiters(Some(&tube_name));
+        }
+        resp
+    }
+
+    /// `put-batch`: each job through [`ServerState::add_job`] in order,
+    /// stopping at the first one refused. A dedup hit isn't a refusal.
+    /// Stopping means what got in is always the batch's first jobs, so a
+    /// resent tail keeps its order, and an `aft:` job can't get in while a
+    /// job of its group before it didn't.
+    ///
+    /// Parked reserves are served once, after the batch, not after each
+    /// job: a waiting `reserve-batch` gets as many as it asked for, rather
+    /// than the first job alone, and a waiting `reserve` gets the batch's
+    /// most urgent job rather than its first.
+    fn cmd_put_batch(&mut self, conn_id: u64, jobs: Vec<BatchJob>) -> Response {
+        let tube_name = self
+            .conns
+            .get(&conn_id)
+            .map(|c| c.use_tube.clone())
+            .unwrap_or_else(|| "default".to_string());
+        // Read before a job can fail the WAL, which drops it.
+        let strict = self.wal_is_strict();
+        let mut replies = Vec::with_capacity(jobs.len());
+        let mut inserted = false;
+        for job in jobs {
+            self.stats.op_ct[OP_PUT] += 1;
+            let resp = self.add_job(
+                Some(conn_id),
+                &tube_name,
+                job.pri,
+                job.delay,
+                job.ttr,
+                Some(job.body),
+                job.ext,
+            );
+            let refused = match resp {
+                Response::Inserted(_) => {
+                    inserted = true;
+                    false
+                }
+                Response::InsertedDup(..) => false,
+                _ => true,
+            };
+            replies.push(resp);
+            if refused {
+                break;
+            }
+        }
+        // Strict mode: a job whose WAL write failed dropped the unsynced
+        // buffer holding the records of the jobs before it (`fail_wal`), so
+        // none of them is durable. With the WAL gone this reply wouldn't wait
+        // for an fsync to fail it, so answer it as one: INTERNAL_ERROR, every
+        // job taken back. Relaxed mode flushes that buffer, and keeps them.
+        if strict && self.wal_failed && inserted {
+            for resp in &replies {
+                if let Response::Inserted(id) = resp {
+                    self.unput(*id);
+                }
+            }
+            return Response::InternalError;
+        }
+        if inserted {
+            self.serve_waiters(Some(&tube_name));
+        }
+        Response::InsertedBatch(replies)
+    }
+
+    /// [`ServerState::put_job`] but for serving the reserves parked on
+    /// `tube_name`, which the caller does once it has put what it has.
+    #[allow(clippy::too_many_arguments)]
+    fn add_job(
+        &mut self,
+        producer: Option<u64>,
+        tube_name: &str,
+        pri: u32,
+        delay: u32,
+        ttr: u32,
+        body: Option<Vec<u8>>,
+        ext: JobExt,
+    ) -> Response {
         // A retry is answered before anything that refuses a new job: it
         // adds none, and a refusal would say its job wasn't queued.
         if let Some(key) = ext.idempotency_key.as_ref().map(|(k, _)| k.as_str())
-            && let Some(dup) = self.idempotent_retry(&tube_name, key, pri)
+            && let Some(dup) = self.idempotent_retry(tube_name, key, pri)
         {
             if let Some(conn) = producer.and_then(|id| self.conns.get_mut(&id)) {
                 conn.set_producer();
@@ -1805,7 +1890,7 @@ impl ServerState {
         // Minimum TTR is 1 second
         let ttr = ttr.max(1);
 
-        self.ensure_tube(&tube_name);
+        self.ensure_tube(tube_name);
 
         // WAL: check space reservation
         if let Some(wal) = &self.wal {
@@ -1815,7 +1900,7 @@ impl ServerState {
             let will_externalize =
                 crate::job::should_externalize(body.len(), self.body_store.is_some());
             let est_size = crate::wal::estimate_full_job_size_raw(
-                &tube_name,
+                tube_name,
                 ext.idempotency_key.as_ref().map(|(k, _)| k.as_str()),
                 ext.group.as_deref(),
                 ext.after_group.as_deref(),
@@ -1861,9 +1946,9 @@ impl ServerState {
         // tube, not one per put.
         let shared_tube_name = self
             .tubes
-            .get(&tube_name)
+            .get(tube_name)
             .map(|t| t.name.clone())
-            .unwrap_or_else(|| std::sync::Arc::from(tube_name.as_str()));
+            .unwrap_or_else(|| std::sync::Arc::from(tube_name));
         // Boxed at construction so later mutations happen in place and the
         // insert moves a pointer, not the struct.
         let mut job = Box::new(Job::new(
@@ -1882,7 +1967,7 @@ impl ServerState {
 
         // Register idempotency key in tube index
         if let Some(key_tuple) = job.idempotency_key()
-            && let Some(tube) = self.tubes.get_mut(&*tube_name) {
+            && let Some(tube) = self.tubes.get_mut(tube_name) {
                 tube.idempotency_keys.insert(key_tuple.0.clone(), id);
             }
 
@@ -1914,7 +1999,7 @@ impl ServerState {
             job.state = JobState::Delayed;
             job.deadline_at = Some(deadline);
             self.insert_job(id, job);
-            if let Some(tube) = self.tubes.get_mut(&*tube_name) {
+            if let Some(tube) = self.tubes.get_mut(tube_name) {
                 tube.delay.insert((deadline, id), id);
             }
         } else if hold_for_group {
@@ -1924,24 +2009,24 @@ impl ServerState {
             let after_group_name = job.after_group().cloned();
             self.insert_job(id, job);
             if let Some(ag) = &after_group_name {
-                self.hold_for_group(ag, id, &tube_name);
+                self.hold_for_group(ag, id, tube_name);
             }
         } else {
-            if let Some(tube) = self.tubes.get_mut(&*tube_name) {
+            if let Some(tube) = self.tubes.get_mut(tube_name) {
                 tube.ready.insert(&job);
             }
             self.insert_job(id, job);
             self.ready_ct += 1;
             if pri < URGENT_THRESHOLD {
                 self.stats.urgent_ct += 1;
-                if let Some(tube) = self.tubes.get_mut(&*tube_name) {
+                if let Some(tube) = self.tubes.get_mut(tube_name) {
                     tube.stat.urgent_ct += 1;
                 }
             }
         }
 
         self.stats.total_jobs_ct += 1;
-        if let Some(tube) = self.tubes.get_mut(&*tube_name) {
+        if let Some(tube) = self.tubes.get_mut(tube_name) {
             tube.stat.total_jobs_ct += 1;
         }
 
@@ -1955,8 +2040,6 @@ impl ServerState {
             self.unput(id);
             return Response::InternalError;
         }
-
-        self.serve_waiters(Some(&tube_name));
 
         Response::Inserted(id)
     }
@@ -3649,6 +3732,10 @@ impl ServerState {
              max-job-size: {}\n\
              current-jobs-size: {}\n\
              max-jobs-size: {}\n\
+             max-put-batch: {}\n\
+             max-put-batch-bytes: {}\n\
+             max-reserve-batch: {}\n\
+             max-delete-batch: {}\n\
              accounting-drift-events: {}\n\
              current-tubes: {}\n\
              current-connections: {}\n\
@@ -3740,6 +3827,12 @@ impl ServerState {
             self.max_job_size,
             self.total_job_bytes,
             self.max_job_bytes.unwrap_or(0),
+            // The batch limits, so a client can size its batches, and tell
+            // a tuber with put-batch from one without (or from beanstalkd).
+            protocol::MAX_PUT_BATCH,
+            protocol::put_batch_bytes_limit(self.max_job_size),
+            protocol::MAX_RESERVE_BATCH,
+            MAX_DELETE_BATCH,
             self.stats.accounting_drift_events,
             self.tubes.len(),
             self.conns.len(),
@@ -5214,7 +5307,18 @@ pub async fn run_with_listener_tcp_keepalive(
 /// Maximum number of acks the engine will buffer before forcing a sync.
 /// Channel is 1024; cap at half so the drain loop doesn't monopolise the
 /// task and the tail of a fully-loaded batch sees ≤ one fsync of latency.
+/// A `put-batch` counts as the jobs it tried ([`ack_weight`]), or one drain
+/// could apply hundreds of thousands of puts before its fsync.
 const MAX_BATCH: usize = 512;
+
+/// What an ack counts toward [`MAX_BATCH`]: a `put-batch` reply its jobs,
+/// anything else one.
+fn ack_weight(resp: &Response) -> usize {
+    match resp {
+        Response::InsertedBatch(rs) => rs.len().max(1),
+        _ => 1,
+    }
+}
 
 /// Result of dispatching a single command. Drives the engine's group-commit
 /// decision: should the response go out now, defer until the next sync, or
@@ -5353,14 +5457,19 @@ fn commit_batch(state: &mut ServerState, pending: &mut Vec<(oneshot::Sender<Resp
     } else {
         // fsync failed: writes aren't durable, so in strict mode we must not
         // ack them as success. The batch's puts are answered INTERNAL_ERROR,
-        // so take them back too, from any worker woken by one.
-        let puts: Vec<u64> = pending
-            .iter()
-            .filter_map(|(_, r)| match r {
-                Response::Inserted(id) => Some(*id),
-                _ => None,
-            })
-            .collect();
+        // so take them back too, from any worker woken by one. A put-batch
+        // answered INTERNAL_ERROR takes back every job it inserted.
+        let mut puts = Vec::new();
+        for (_, r) in pending.iter() {
+            match r {
+                Response::Inserted(id) => puts.push(*id),
+                Response::InsertedBatch(rs) => puts.extend(rs.iter().filter_map(|r| match r {
+                    Response::Inserted(id) => Some(*id),
+                    _ => None,
+                })),
+                _ => {}
+            }
+        }
         fail_pending(pending);
         for id in puts {
             state.unput(id);
@@ -5507,14 +5616,21 @@ async fn serve(listener: TcpListener, mut state: ServerState, max_job_size: u32)
                         // tasks waiting to deliver those acks. (Removing
                         // this gate causes a 50× throughput regression at
                         // sync_interval > 0; see docs/architecture.md.)
-                        while !shutdown_seen && pending.len() < MAX_BATCH {
+                        let mut weight: usize =
+                            pending.iter().map(|(_, r)| ack_weight(r)).sum();
+                        while !shutdown_seen && weight < MAX_BATCH {
                             let next = match engine_rx.try_recv() {
                                 Ok(m) => m,
                                 Err(_) => break,
                             };
+                            let before = pending.len();
                             shutdown_seen =
                                 process_message(&mut state, strict, next, &mut pending)
                                     == ProcessResult::Shutdown;
+                            weight += pending[before..]
+                                .iter()
+                                .map(|(_, r)| ack_weight(r))
+                                .sum::<usize>();
                         }
                         // Move any waiter acks that process_queue deferred
                         // during this batch (RESERVED for consumers woken by a
@@ -5939,6 +6055,103 @@ async fn drain_bytes(
     Ok(true)
 }
 
+/// Outcome of reading a `put-batch` frame.
+enum FrameRead {
+    /// The frame's jobs, for the engine.
+    Jobs(Vec<BatchJob>),
+    /// The frame was read and refused: send this, then read the next
+    /// command. Nothing reaches the engine.
+    Refused(Response),
+    /// The read failed, the peer closed, or the idle deadline fired.
+    Close,
+}
+
+/// The chunk a `put-batch` frame is read through, and its buffer's first
+/// capacity.
+const FRAME_FIRST_CHUNK: usize = 64 * 1024;
+
+/// How far to grow a `put-batch` frame's buffer, holding `filled` bytes of a
+/// `total`-byte frame, before appending more to it: [`FRAME_FIRST_CHUNK`] to
+/// start, then at most double what has arrived, and never past the frame. A
+/// frame's line commits the server to nothing until its bytes come in, so a
+/// client that sends one and goes quiet holds one chunk, not the 16 MiB its
+/// line can name.
+fn frame_grow_to(filled: usize, total: usize) -> usize {
+    total.min(filled.saturating_add(filled.max(FRAME_FIRST_CHUNK)))
+}
+
+/// Read a `put-batch` frame of `bytes` and the `count` jobs in it. The whole
+/// frame is read before any of it is looked at, so a refusal still consumes
+/// it, and none of it is read as commands: that is what the frame length on
+/// the command line is for. A frame over the limit is discarded unread. The
+/// buffer grows as the frame arrives ([`frame_grow_to`]).
+#[allow(clippy::too_many_arguments)]
+async fn read_put_batch(
+    reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+    count: u32,
+    bytes: u32,
+    max_job_size: u32,
+    conn_id: u64,
+    engine_tx: &mpsc::Sender<EngineMsg>,
+    idle_timeout: Option<Duration>,
+    last_activity: &mut Instant,
+) -> FrameRead {
+    if bytes > protocol::put_batch_bytes_limit(max_job_size) {
+        return match drain_bytes(
+            reader,
+            bytes.into(),
+            conn_id,
+            engine_tx,
+            idle_timeout,
+            last_activity,
+        )
+        .await
+        {
+            Ok(true) => FrameRead::Refused(Response::JobTooBig),
+            Ok(false) | Err(_) => FrameRead::Close,
+        };
+    }
+    // Read through a chunk and append, rather than zero-filling the frame
+    // ahead of the bytes and reading into it: the zeroing would touch the
+    // pages, making memory resident before anything arrives to fill it.
+    let total = bytes as usize;
+    let mut chunk = vec![0u8; total.min(FRAME_FIRST_CHUNK)];
+    let mut frame = Vec::new();
+    while frame.len() < total {
+        let want = chunk.len().min(total - frame.len());
+        match read_body_exact(
+            reader,
+            &mut chunk[..want],
+            conn_id,
+            engine_tx,
+            idle_timeout,
+            last_activity,
+        )
+        .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::debug!(conn_id, "closing idle connection mid-frame");
+                return FrameRead::Close;
+            }
+            Err(e) => {
+                tracing::debug!(conn_id, error = %e, "put-batch frame read error");
+                return FrameRead::Close;
+            }
+        }
+        if frame.capacity() - frame.len() < want {
+            // Exact, so the last step doesn't double the capacity past the
+            // frame.
+            frame.reserve_exact(frame_grow_to(frame.len(), total) - frame.len());
+        }
+        frame.extend_from_slice(&chunk[..want]);
+    }
+    match protocol::parse_put_batch_frame(&frame, count, max_job_size) {
+        Ok(jobs) => FrameRead::Jobs(jobs),
+        Err(resp) => FrameRead::Refused(resp),
+    }
+}
+
 /// Serve one client connection.
 ///
 /// **Idle pruning.** When `idle_timeout` is set, a connection that neither
@@ -6118,12 +6331,16 @@ async fn handle_connection(
                 // If the rejected line was a `put` with a known declared body
                 // length, the body is still inbound — drain it (plus the
                 // trailing CRLF) so the client's payload isn't parsed as
-                // commands. Mirrors the JOB_TOO_BIG drain path below.
-                let declared = std::str::from_utf8(line)
-                    .ok()
-                    .and_then(protocol::put_declared_body_len);
-                if let Some(body_size) = declared {
-                    let to_drain = body_size as u64 + 2;
+                // commands. Mirrors the JOB_TOO_BIG drain path below. A
+                // `put-batch` line's frame is drained the same way; one that
+                // doesn't say how long its frame is can't be, so the
+                // connection closes, as for EXPECTED_CRLF.
+                let to_drain = match protocol::refused_line_trailer(line) {
+                    protocol::Trailer::None => None,
+                    protocol::Trailer::Bytes(n) => Some(n),
+                    protocol::Trailer::Unknown => break,
+                };
+                if let Some(to_drain) = to_drain {
                     match drain_bytes(
                         &mut reader,
                         to_drain,
@@ -6145,6 +6362,33 @@ async fn handle_connection(
         // Handle quit
         if matches!(cmd, Command::Quit) {
             break;
+        }
+
+        if let Command::PutBatch { count, bytes, jobs } = &mut cmd {
+            match read_put_batch(
+                &mut reader,
+                *count,
+                *bytes,
+                max_job_size,
+                conn_id,
+                &engine_tx,
+                idle_timeout,
+                &mut last_activity,
+            )
+            .await
+            {
+                FrameRead::Jobs(read) => *jobs = read,
+                FrameRead::Refused(resp) => {
+                    if send_response(&mut writer, &mut resp_buf, &resp)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                FrameRead::Close => break,
+            }
         }
 
         // If it's a put or schedule-put, read the body
