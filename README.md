@@ -17,7 +17,7 @@ Job queues today fall into two camps, and both make compromises.
 
 **Tuber takes both.** Metadata stays in RAM for fast reserve/release/delete, backed by an optional write-ahead log for durability. **Larger job bodies live on disk, not in RAM** — they're offloaded using a TOAST-style scheme (inspired by PostgreSQL), so memory usage stays bounded regardless of payload size or queue depth. Small bodies (≤ 256 B, typical for UUIDs, IDs, short envelopes) ride along inside their WAL record — they're never copied to the body store, so they avoid TOAST overhead entirely. You get RAM-speed coordination with disk-scale capacity, in a single binary with no database to tune. Unlike beanstalkd — which keeps every job body resident in memory — tuber's RAM footprint is a function of job *count*, not job *size*.
 
-Tuber is wire-compatible with [beanstalkd](https://github.com/beanstalkd/beanstalkd), so [dozens of client libraries](https://github.com/beanstalkd/beanstalkd/wiki/Client-Libraries) work out of the box across every major language. For Tuber's extended features (idempotency, job groups, concurrency keys) from Ruby, use the [`tuber` gem](https://github.com/tuberq/tuber-gem).
+Tuber is wire-compatible with [beanstalkd](https://github.com/beanstalkd/beanstalkd), so [dozens of client libraries](https://github.com/beanstalkd/beanstalkd/wiki/Client-Libraries) work out of the box across every major language. For Tuber's extended features (idempotency, job groups, concurrency keys, batches) from Ruby, use the [`tuber` gem](https://github.com/tuberq/tuber-gem).
 
 ### Feature Comparison
 
@@ -31,6 +31,7 @@ Tuber is wire-compatible with [beanstalkd](https://github.com/beanstalkd/beansta
 | **Per-job priority** | Yes (numeric) | Yes (numeric) | Queue-level ⁵ | Yes | Yes | Yes | Yes |
 | **Delayed jobs** | Yes | Yes | Yes | Yes | Yes | Yes | TTL + dead-letter ¹³ |
 | **Recurring (cron) jobs** | Yes (in the server) | — | Enterprise ¹ | Yes | Yes | Yes | — |
+| **Bulk enqueue** | Yes (`put-batch`) | — | Yes (`push_bulk`) | Yes (`addBulk`) | Yes (`perform_all_later`) | Yes (`perform_all_later`) | Async publishes ¹⁸ |
 | **Batch reserve / delete** | Yes | — | — | Pro (batches) | — | — | Prefetch |
 | **Memory backpressure** | Yes ¹⁰ | — | Redis `maxmemory` ¹¹ | Redis `maxmemory` ¹¹; DB limits on PostgreSQL | DB limits | DB limits | Memory and disk alarms ¹² |
 | **Processing time stats** | EWMA + p50/p95/p99 | — | Histogram ⁷ | Via OpenTelemetry ¹⁷ | Avg/min/max on the dashboard ⁸ | — | — |
@@ -59,6 +60,7 @@ Tuber is wire-compatible with [beanstalkd](https://github.com/beanstalkd/beansta
 <sub>¹⁵ Quorum queues requeue a rejected message up to a delivery limit (20 by default since RabbitMQ 4.0). 4.3 added opt-in delayed retry, with a linear backoff.</sub>
 <sub>¹⁶ Rails 8.1 still ships the `:backburner` and `:sneakers` adapters; both are deprecated on Rails main. Backburner 1.7 and Kicks (Sneakers' successor) ship their own.</sub>
 <sub>¹⁷ BullMQ's own metrics are per-minute counts of completed and failed jobs. Since v5.69 its OpenTelemetry integration (`bullmq-otel`) also emits a job-duration histogram, which goes to your OpenTelemetry backend rather than anywhere BullMQ can query.</sub>
+<sub>¹⁸ RabbitMQ has no bulk publish, but a publish gets no reply, so a client sends many without waiting. With publisher confirms on, the broker can confirm many messages at once, and the client can wait once per batch.</sub>
 
 ## Features
 
@@ -357,16 +359,35 @@ goodbye
 → INSERTED 3
 ```
 
-Each job gets the reply `put` would give it. The batch stops at the first job
-refused (`OUT_OF_MEMORY`, say), which is the last line, so `INSERTED_BATCH 2`
-for three jobs means the third was refused and nothing after it was tried. A
-frame that's malformed is refused whole and nothing is put. With
-`--sync-interval 0` one fsync covers the batch, which is where it helps most: a
-single producer that waits for each `put` is limited to one fsync per job. On
-a Mac that was ~175 puts/s; batches of 1000 did ~105,000 (see
-[Performance](#performance)). `tuber put` reading stdin sends lines in batches. beanstalkd doesn't have this command, so check
-`stats` for `max-put-batch` before using it. See
-[docs/protocol.md](docs/protocol.md#put-batch-count-bytesrnframe).
+Job lines take the same tags as `put` (`idp:`, `grp:`, `aft:`, `con:`), and
+the jobs go in as if sent one after another: an `idp:` key a later job repeats
+dedups against the earlier one.
+
+`INSERTED_BATCH <n>` is followed by one line per job tried, each the reply
+`put` would give that job. The first job refused (`OUT_OF_MEMORY`, say) stops
+the batch and is the last line: `INSERTED_BATCH 2` for three jobs means the
+second was refused and the third wasn't tried. So what got in is always the
+batch's first jobs, and resending the rest keeps them in order. A malformed
+frame is refused whole and nothing is put.
+
+A batch is one round trip, and with `--sync-interval 0` one fsync, which is
+where it helps most: a producer that waits for each `put` is limited to one
+fsync per job. On a Mac that was ~175 puts/s; batches of 1000 did ~105,000
+(see [Performance](#performance)).
+
+beanstalkd doesn't have this command, and would read the frame as commands,
+so check `stats` for `max-put-batch` before using it. `max-put-batch-bytes`
+is the frame limit: 16 MiB, or one job of `--max-job-size` if that's larger.
+Two clients check for you:
+
+- `tuber put` sends the lines it reads from stdin in batches.
+- The Ruby [`tuber` gem](https://github.com/tuberq/tuber-gem) (0.11+) has
+  `Tube#put_batch`, which takes `[body, options]` pairs, splits a long list to
+  fit the server's limits, and falls back to one `put` per job on a server
+  without `put-batch`.
+
+See [docs/protocol.md](docs/protocol.md#put-batch-count-bytesrnframe) for the
+rest.
 
 #### reserve-batch
 
@@ -656,6 +677,11 @@ tuber put -g import "import-row-1"
 tuber put -g import "import-row-2"
 tuber put --aft import "send-summary"
 ```
+
+Lines read from stdin go with `put-batch` when the server has it (tuber
+0.18+), up to 1000 to a batch: a piped file goes in batches, and lines typed
+or written slowly go as they come. Against beanstalkd or an older tuber they go
+one `put` at a time.
 
 Each put prints the server's reply. If any is rejected (`JOB_TOO_BIG`,
 `DRAINING`, `OUT_OF_MEMORY`, …), the remaining stdin lines are still put and
