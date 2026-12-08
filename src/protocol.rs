@@ -651,22 +651,37 @@ pub enum Trailer {
     Unknown,
 }
 
+/// What follows the verb of a line a client meant as `put-batch`: the word,
+/// then the end of the line or anything that can't carry on a verb. Only a
+/// space after it makes a line [`parse_command`] takes, but after a tab or a
+/// NUL, say, the client's frame is coming all the same.
+fn put_batch_verb_args(raw: &[u8]) -> Option<&[u8]> {
+    let rest = raw.strip_prefix(b"put-batch")?;
+    match rest.first() {
+        Some(b) if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_') => None,
+        _ => Some(rest),
+    }
+}
+
 /// What a refused command line has coming after it: a `put` line its body
 /// and CRLF, if it gives a length ([`put_declared_body_len`]); a `put-batch`
 /// line its frame, if it gives one, whatever else is wrong with it.
 pub fn refused_line_trailer(raw: &[u8]) -> Trailer {
-    let Ok(line) = std::str::from_utf8(raw) else {
-        return match raw.strip_prefix(b"put-batch") {
-            Some([] | [b' ', ..]) => Trailer::Unknown,
-            _ => Trailer::None,
-        };
-    };
-    if let Some(rest) = strip_put_batch_verb(line) {
-        return match rest.split_whitespace().nth(1).map(str::parse::<u32>) {
-            Some(Ok(bytes)) => Trailer::Bytes(bytes.into()),
-            _ => Trailer::Unknown,
-        };
+    if let Some(args) = put_batch_verb_args(raw) {
+        // The frame length is the second field, if whitespace parts the verb
+        // from its fields. Run into anything else, the verb gives none.
+        let bytes = args
+            .first()
+            .is_some_and(|b| b.is_ascii_whitespace())
+            .then(|| std::str::from_utf8(args).ok())
+            .flatten()
+            .and_then(|args| args.split_whitespace().nth(1))
+            .and_then(|bytes| bytes.parse::<u32>().ok());
+        return bytes.map_or(Trailer::Unknown, |bytes| Trailer::Bytes(bytes.into()));
     }
+    let Ok(line) = std::str::from_utf8(raw) else {
+        return Trailer::None;
+    };
     match put_declared_body_len(line) {
         Some(bytes) => Trailer::Bytes(u64::from(bytes) + 2),
         None => Trailer::None,
@@ -1784,11 +1799,25 @@ mod tests {
         assert_eq!(refused_line_trailer(b"put-batch 3"), Unknown);
         assert_eq!(refused_line_trailer(b"put-batch 3 x"), Unknown);
         assert_eq!(refused_line_trailer(b"put-batch \xff 3"), Unknown);
+        // Whitespace other than a space after the verb: refused, but still
+        // a put-batch line, its frame drained as for a space.
+        assert_eq!(refused_line_trailer(b"put-batch\t1 22"), Bytes(22));
+        assert_eq!(refused_line_trailer(b"put-batch\t1\t22"), Bytes(22));
+        assert_eq!(refused_line_trailer(b"put-batch\x0c1 22"), Bytes(22));
+        assert_eq!(refused_line_trailer(b"put-batch\t1"), Unknown);
+        // The verb run into anything else gives no frame length.
+        assert_eq!(refused_line_trailer(b"put-batch\x001 22"), Unknown);
+        assert_eq!(refused_line_trailer(b"put-batch\0"), Unknown);
+        assert_eq!(refused_line_trailer(b"put-batch:1 22"), Unknown);
+        assert_eq!(refused_line_trailer(b"put-batch\xff 1 22"), Unknown);
         // A put drains its body and CRLF, as before.
         assert_eq!(refused_line_trailer(b"put 0 0 1 5 bad"), Bytes(7));
         assert_eq!(refused_line_trailer(b"put 0 0 1 x"), None);
         assert_eq!(refused_line_trailer(b"bogus"), None);
         assert_eq!(refused_line_trailer(b"put-batchx 1 1"), None);
+        assert_eq!(refused_line_trailer(b"put-batch-x 1 1"), None);
+        assert_eq!(refused_line_trailer(b"put-batch_x 1 1"), None);
+        assert_eq!(refused_line_trailer(b"put-batch9 1 1"), None);
         assert_eq!(refused_line_trailer(b"\xff"), None);
     }
 

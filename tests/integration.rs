@@ -7538,6 +7538,34 @@ async fn test_put_batch_without_a_frame_length_closes() {
     }
 }
 
+/// A put-batch line with a tab after the verb, rather than a space, is
+/// refused, but its frame is still drained, as a `put` line's body is; with
+/// a NUL there it gives no frame length, so the connection closes. Either
+/// way the frame never runs as commands.
+#[tokio::test]
+async fn test_put_batch_line_not_split_by_a_space() {
+    let srv = TestServer::start().await;
+    let mut c = srv.connect().await;
+    let id = c.put_job(0, 0, 60, "keep").await;
+    let frame = format!("0 0 60 10\r\ndelete {id}\r\n");
+
+    c.mustsend(&format!("put-batch\t1 {}\r\n{frame}", frame.len()))
+        .await;
+    c.ckresp("UNKNOWN_COMMAND\r\n").await;
+    c.mustsend("stats-job 1\r\n").await;
+    assert!(c.read_ok_body().await.contains("state: ready"));
+
+    let mut c = srv.connect().await;
+    c.mustsend(&format!("put-batch\x001 {}\r\n{frame}", frame.len()))
+        .await;
+    c.ckresp("BAD_FORMAT\r\n").await;
+    c.expect_closed(Duration::from_secs(2)).await;
+
+    let mut c = srv.connect().await;
+    c.mustsend("stats-job 1\r\n").await;
+    assert!(c.read_ok_body().await.contains("state: ready"));
+}
+
 /// A frame over the limit is answered JOB_TOO_BIG and drained unread.
 #[tokio::test]
 async fn test_put_batch_frame_over_the_limit() {

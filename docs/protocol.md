@@ -132,7 +132,10 @@ puts it (`EXPECTED_CRLF`), or jobs that don't fill the frame exactly
 (`BAD_FORMAT`). A body is never read as commands. A `put-batch` line that
 doesn't give a frame length is answered `BAD_FORMAT` and **closes the
 connection**, as `EXPECTED_CRLF` does for a `put`: the frame is coming, and
-there's no telling where it ends.
+there's no telling where it ends. Only a space may follow the verb. A line
+with a tab there is refused (`UNKNOWN_COMMAND`, as a `put` line with one is)
+and its frame drained; one with anything else there, a NUL say, closes the
+connection.
 
 **Parked reserves are served once the batch is in**, not after each job, so
 a waiting `reserve-batch` gets up to its count rather than the first job,
