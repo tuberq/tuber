@@ -6066,10 +6066,25 @@ enum FrameRead {
     Close,
 }
 
+/// The chunk a `put-batch` frame is read through, and its buffer's first
+/// capacity.
+const FRAME_FIRST_CHUNK: usize = 64 * 1024;
+
+/// How far to grow a `put-batch` frame's buffer, holding `filled` bytes of a
+/// `total`-byte frame, before appending more to it: [`FRAME_FIRST_CHUNK`] to
+/// start, then at most double what has arrived, and never past the frame. A
+/// frame's line commits the server to nothing until its bytes come in, so a
+/// client that sends one and goes quiet holds one chunk, not the 16 MiB its
+/// line can name.
+fn frame_grow_to(filled: usize, total: usize) -> usize {
+    total.min(filled.saturating_add(filled.max(FRAME_FIRST_CHUNK)))
+}
+
 /// Read a `put-batch` frame of `bytes` and the `count` jobs in it. The whole
 /// frame is read before any of it is looked at, so a refusal still consumes
 /// it, and none of it is read as commands: that is what the frame length on
-/// the command line is for. A frame over the limit is discarded unread.
+/// the command line is for. A frame over the limit is discarded unread. The
+/// buffer grows as the frame arrives ([`frame_grow_to`]).
 #[allow(clippy::too_many_arguments)]
 async fn read_put_batch(
     reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
@@ -6096,26 +6111,40 @@ async fn read_put_batch(
             Ok(false) | Err(_) => FrameRead::Close,
         };
     }
-    let mut frame = vec![0u8; bytes as usize];
-    match read_body_exact(
-        reader,
-        &mut frame,
-        conn_id,
-        engine_tx,
-        idle_timeout,
-        last_activity,
-    )
-    .await
-    {
-        Ok(true) => {}
-        Ok(false) => {
-            tracing::debug!(conn_id, "closing idle connection mid-frame");
-            return FrameRead::Close;
+    // Read through a chunk and append, rather than zero-filling the frame
+    // ahead of the bytes and reading into it: the zeroing would touch the
+    // pages, making memory resident before anything arrives to fill it.
+    let total = bytes as usize;
+    let mut chunk = vec![0u8; total.min(FRAME_FIRST_CHUNK)];
+    let mut frame = Vec::new();
+    while frame.len() < total {
+        let want = chunk.len().min(total - frame.len());
+        match read_body_exact(
+            reader,
+            &mut chunk[..want],
+            conn_id,
+            engine_tx,
+            idle_timeout,
+            last_activity,
+        )
+        .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::debug!(conn_id, "closing idle connection mid-frame");
+                return FrameRead::Close;
+            }
+            Err(e) => {
+                tracing::debug!(conn_id, error = %e, "put-batch frame read error");
+                return FrameRead::Close;
+            }
         }
-        Err(e) => {
-            tracing::debug!(conn_id, error = %e, "put-batch frame read error");
-            return FrameRead::Close;
+        if frame.capacity() - frame.len() < want {
+            // Exact, so the last step doesn't double the capacity past the
+            // frame.
+            frame.reserve_exact(frame_grow_to(frame.len(), total) - frame.len());
         }
+        frame.extend_from_slice(&chunk[..want]);
     }
     match protocol::parse_put_batch_frame(&frame, count, max_job_size) {
         Ok(jobs) => FrameRead::Jobs(jobs),

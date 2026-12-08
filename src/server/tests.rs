@@ -5580,3 +5580,30 @@ fn a_relaxed_put_batch_whose_wal_write_fails_partway_keeps_the_jobs_before() {
     );
     assert_eq!(s.jobs.len(), 1);
 }
+
+/// A put-batch frame's buffer starts at one chunk however long the line says
+/// the frame is, then at most doubles what has arrived, ending on the frame.
+#[test]
+fn test_frame_grow_to() {
+    let mib = 1024 * 1024;
+    assert_eq!(frame_grow_to(0, 16 * mib), FRAME_FIRST_CHUNK);
+    assert_eq!(
+        frame_grow_to(FRAME_FIRST_CHUNK, 16 * mib),
+        2 * FRAME_FIRST_CHUNK
+    );
+    assert_eq!(frame_grow_to(mib, 16 * mib), 2 * mib);
+    assert_eq!(frame_grow_to(10 * mib, 16 * mib), 16 * mib);
+    // A frame under one chunk is allocated whole.
+    assert_eq!(frame_grow_to(0, 100), 100);
+    // Every step grows the buffer until the frame is in.
+    let total = 16 * mib + 1024;
+    let (mut filled, mut steps) = (0, 0);
+    while filled < total {
+        let next = frame_grow_to(filled, total);
+        assert!(next > filled && next <= total);
+        assert!(next <= 2 * filled.max(FRAME_FIRST_CHUNK));
+        filled = next;
+        steps += 1;
+    }
+    assert_eq!(steps, 10);
+}

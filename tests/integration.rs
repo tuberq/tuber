@@ -7566,6 +7566,48 @@ async fn test_put_batch_line_not_split_by_a_space() {
     assert!(c.read_ok_body().await.contains("state: ready"));
 }
 
+/// A frame larger than the buffer's first chunk, arriving in pieces that
+/// don't line up with the buffer's growth, comes through intact.
+#[tokio::test]
+async fn test_put_batch_frame_arriving_in_pieces() {
+    let srv = TestServer::start_with_max_job_size(1024 * 1024).await;
+    let mut c = srv.connect().await;
+    let bodies: Vec<String> = [100_000, 300_000, 50_000]
+        .iter()
+        .enumerate()
+        .map(|(i, &len)| {
+            let pattern = format!("{i}abcdefghijklmnopqrstuvwxyz");
+            pattern.chars().cycle().take(len).collect()
+        })
+        .collect();
+    let lines: Vec<String> = bodies
+        .iter()
+        .map(|b| format!("0 0 60 {}", b.len()))
+        .collect();
+    let jobs: Vec<(&str, &[u8])> = lines
+        .iter()
+        .zip(&bodies)
+        .map(|(l, b)| (l.as_str(), b.as_bytes()))
+        .collect();
+    let cmd = put_batch_cmd(&jobs);
+    for piece in cmd.chunks(70_001) {
+        c.mustsend_bytes(piece).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    c.ckresp("INSERTED_BATCH 3\r\n").await;
+    for id in 1..=3 {
+        c.ckresp(&format!("INSERTED {id}\r\n")).await;
+    }
+    c.mustsend("reserve-batch 3\r\n").await;
+    let got: Vec<String> = c
+        .read_reserve_batch()
+        .await
+        .into_iter()
+        .map(|(_, b)| b)
+        .collect();
+    assert!(got == bodies, "bodies differ");
+}
+
 /// A frame over the limit is answered JOB_TOO_BIG and drained unread.
 #[tokio::test]
 async fn test_put_batch_frame_over_the_limit() {
