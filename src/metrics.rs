@@ -505,6 +505,7 @@ async fn gather_metrics(beanstalk_addr: &str) -> io::Result<String> {
     // Command counters (labeled)
     let cmd_keys = [
         "cmd-put",
+        "cmd-put-batch",
         "cmd-peek",
         "cmd-peek-ready",
         "cmd-peek-delayed",
@@ -512,8 +513,10 @@ async fn gather_metrics(beanstalk_addr: &str) -> io::Result<String> {
         "cmd-peek-reserved",
         "cmd-reserve",
         "cmd-reserve-with-timeout",
+        "cmd-reserve-batch",
         "cmd-reserve-mode",
         "cmd-delete",
+        "cmd-delete-batch",
         "cmd-release",
         "cmd-bury",
         "cmd-kick",

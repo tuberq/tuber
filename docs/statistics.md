@@ -34,20 +34,35 @@ Returns server-wide statistics in YAML format.
 
 Each is the cumulative count since server start:
 
-`cmd-put`, `cmd-reserve`, `cmd-reserve-with-timeout`, `cmd-reserve-mode`,
-`cmd-delete`, `cmd-release`, `cmd-bury`, `cmd-kick`, `cmd-touch`,
+`cmd-put`, `cmd-put-batch`, `cmd-reserve`, `cmd-reserve-with-timeout`,
+`cmd-reserve-batch`, `cmd-reserve-mode`, `cmd-delete`, `cmd-delete-batch`,
+`cmd-release`, `cmd-bury`, `cmd-kick`, `cmd-touch`,
 `cmd-touch-all`, `cmd-use`, `cmd-watch`, `cmd-ignore`,
 `cmd-stats`, `cmd-stats-job`, `cmd-stats-tube`,
 `cmd-peek`, `cmd-peek-ready`, `cmd-peek-delayed`, `cmd-peek-buried`,
-`cmd-list-tubes`, `cmd-list-tube-used`, `cmd-list-tubes-watched`,
-`cmd-pause-tube`.
+`cmd-peek-reserved`, `cmd-list-tubes`, `cmd-list-tube-used`,
+`cmd-list-tubes-watched`, `cmd-pause-tube`.
 
 Each counts commands received, not jobs affected: one `touch-all` heartbeat
 adds 1 to `cmd-touch-all` whether it extended 1000 jobs or none, and never
-touches `cmd-touch`. The two batches that stand in for many single commands
-count as those commands: `delete-batch` adds each id it names to
-`cmd-delete`, and `put-batch` adds each job it tried to `cmd-put`, so a
-refused job counts and the jobs after it, never tried, don't.
+touches `cmd-touch`.
+
+The three batch commands count twice. The command adds 1 to its own counter
+(`cmd-put-batch`, `cmd-reserve-batch`, `cmd-delete-batch`), however many jobs
+it carries. Its jobs count as the single commands they stand in for, so
+`cmd-put`, `cmd-reserve` and `cmd-delete` keep counting jobs whether a client
+batches or not:
+
+- `put-batch` adds each job it tried to `cmd-put`: a refused job counts, and
+  the jobs after it, never tried, don't.
+- `reserve-batch` adds each job it hands over to `cmd-reserve`, when it hands
+  them over (for one that waited, when the jobs arrive). One that comes back
+  empty adds nothing to `cmd-reserve`.
+- `delete-batch` adds each id it names to `cmd-delete`, found or not, as a
+  `delete` of each would.
+
+So `cmd-put-batch` going up says producers are batching. The counters don't
+give the size of a batch: `cmd-put` counts single puts as well as batched ones.
 
 ### Server info
 

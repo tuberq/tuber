@@ -2427,6 +2427,10 @@ fn test_delete_batch_mixed() {
             not_found: 2
         }
     );
+    // Every id named counts as a delete, found or not, as a `delete` of
+    // each would; the command counts once as a batch.
+    assert_eq!(s.stats.op_ct[OP_DELETE], 3);
+    assert_eq!(s.stats.op_ct[OP_DELETE_BATCH], 1);
 }
 
 #[test]
@@ -3086,6 +3090,34 @@ fn test_waiting_ct_disconnect_clears() {
 // simulating a TOAST read failure without a real on-disk store.
 fn poison_body(s: &mut ServerState, id: u64) {
     s.jobs.get_mut(&id).unwrap().body = BodyRef::External(BodyId(9999), None);
+}
+
+/// A `reserve-batch` counts once as a batch, and each job it hands over
+/// counts as a reserve: an empty one adds no reserves.
+#[test]
+fn test_reserve_batch_counts_one_batch_and_its_jobs() {
+    let mut s = make_state();
+    let c = register(&mut s);
+    for body in [b"a", b"b", b"c"] {
+        s.handle_command(c, put_cmd(0, 0, 10, 1), Some(body.to_vec()));
+    }
+    let reserve_batch = || Command::ReserveBatch {
+        count: 5,
+        timeout: None,
+    };
+
+    let resp = s.handle_command(c, reserve_batch(), None);
+    assert!(
+        matches!(&resp, Response::ReservedBatch(jobs) if jobs.len() == 3),
+        "{resp:?}"
+    );
+    assert_eq!(s.stats.op_ct[OP_RESERVE], 3);
+    assert_eq!(s.stats.op_ct[OP_RESERVE_BATCH], 1);
+
+    let resp = s.handle_command(c, reserve_batch(), None);
+    assert_eq!(resp, Response::ReservedBatch(Vec::new()));
+    assert_eq!(s.stats.op_ct[OP_RESERVE], 3);
+    assert_eq!(s.stats.op_ct[OP_RESERVE_BATCH], 2);
 }
 
 #[test]
@@ -5377,6 +5409,7 @@ fn put_batch_inserts_in_order_into_the_use_tube() {
     }
     assert_eq!(s.tubes["t"].ready.len(), 3);
     assert_eq!(s.stats.op_ct[OP_PUT], 3);
+    assert_eq!(s.stats.op_ct[OP_PUT_BATCH], 1);
     assert!(s.conns[&c].is_producer());
 }
 
@@ -5424,6 +5457,7 @@ fn put_batch_stops_at_the_first_refusal() {
     );
     assert_eq!(s.jobs.len(), 3);
     assert_eq!(s.stats.op_ct[OP_PUT], 4);
+    assert_eq!(s.stats.op_ct[OP_PUT_BATCH], 1);
 }
 
 /// Stopping is what keeps an `aft:` job from getting in while a job of its
@@ -5460,6 +5494,8 @@ fn put_batch_fills_a_waiting_reserve_batch() {
         }
         other => panic!("expected RESERVED_BATCH, got {other:?}"),
     }
+    // The parked batch's jobs count as reserves when it's served.
+    assert_eq!(s.stats.op_ct[OP_RESERVE], 3);
 }
 
 /// ... and a waiting `reserve` gets the batch's most urgent job, as it

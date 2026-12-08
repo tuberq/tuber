@@ -152,7 +152,8 @@ jobs, as with a refusal. `idp:` keys make resending the whole batch safe.
 command, and would answer `UNKNOWN_COMMAND` and then read the frame as
 commands, so a client should check `stats` for `max-put-batch` before using
 it, and put one job at a time where it's missing. Each job tried counts as a
-put in `cmd-put`.
+put in `cmd-put`, and the command once in `cmd-put-batch` (see
+[Command counters](statistics.md#command-counters)).
 
 ### use \<tube\>\r\n
 
