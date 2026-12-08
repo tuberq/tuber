@@ -72,6 +72,85 @@ Client authors: use the byte length of the encoded payload, and treat
 `EXPECTED_CRLF` as a fatal, reconnect-required error rather than something to
 retry on the same connection.
 
+### put-batch \<count\> \<bytes\>\r\n\<frame\>
+
+Insert up to 1000 jobs into the `use` tube with one command, applied in
+order. The frame is `<count>` jobs, each a job line, what `put` takes after
+its verb, then its body:
+
+```
+put-batch <count> <bytes>\r\n
+<pri> <delay> <ttr> <bytes> [tags...]\r\n
+<body>\r\n
+...
+```
+
+`<bytes>` on the first line is the length of the whole frame: every job
+line, body and CRLF. Tags work as they do for `put`, and the jobs are put as
+if sent one after another, with no other command between them: an `idp:`
+key a later job repeats dedups against the earlier one.
+
+A connection runs one command at a time, so a producer sending one `put` at
+a time pays a round trip per job, and under `--sync-interval 0` an fsync per
+job, pipelined or not. A batch pays each once.
+
+Responses:
+- `INSERTED_BATCH <n>\r\n`, then `<n>` lines, one per job tried, each what
+  `put` would answer for it: `INSERTED <id>`, `INSERTED <id> <STATE>` for a
+  dedup, or a refusal (`OUT_OF_MEMORY`, `OUT_OF_STORAGE`, `DRAINING`,
+  `BAD_FORMAT CYCLE`, `JOB_TOO_BIG`, `INTERNAL_ERROR`).
+- `BAD_FORMAT\r\n`, `BAD_FORMAT CYCLE\r\n`, `JOB_TOO_BIG\r\n` or
+  `EXPECTED_CRLF\r\n`, alone: the frame was refused whole, below.
+- `INTERNAL_ERROR\r\n`, alone: with `--sync-interval 0`, the batch's fsync
+  or one of its WAL writes failed, and none of its jobs will run. As for
+  `put`, retry with `idp:` keys.
+
+**The first refusal stops the batch.** When a job is refused, the jobs after
+it aren't tried: `<n>` is less than `<count>`, the last line is the refusal,
+and the untried jobs get no line. So what got in is always the batch's first
+jobs, and resending the rest keeps them in order. A dedup isn't a refusal.
+
+```
+put-batch 5 ...   →   INSERTED_BATCH 3
+                      INSERTED 41
+                      INSERTED 42
+                      OUT_OF_STORAGE     ← job 3 refused; jobs 4 and 5 not tried
+```
+
+Carrying on instead could admit an `aft:` job while a job of its group
+before it was refused, and the `aft:` job would run before that one is
+resent.
+
+**A frame is read whole before any of it is used,** so one that's wrong is
+refused whole: nothing is put, and the connection stays open, since the
+frame length says where the next command starts. That covers a `<count>`
+outside 1–1000 (`BAD_FORMAT`), a frame over the limit (`JOB_TOO_BIG`, and
+the frame is discarded unread), and anything wrong inside it: a job line
+`put` would refuse (`BAD_FORMAT`, `BAD_FORMAT CYCLE`), a body over
+`--max-job-size` (`JOB_TOO_BIG`), a body whose CRLF isn't where its length
+puts it (`EXPECTED_CRLF`), or jobs that don't fill the frame exactly
+(`BAD_FORMAT`). A body is never read as commands. A `put-batch` line that
+doesn't give a frame length is answered `BAD_FORMAT` and **closes the
+connection**, as `EXPECTED_CRLF` does for a `put`: the frame is coming, and
+there's no telling where it ends.
+
+**Parked reserves are served once the batch is in**, not after each job, so
+a waiting `reserve-batch` gets up to its count rather than the first job,
+and a waiting `reserve` gets the batch's most urgent job.
+
+**Durability.** With `--sync-interval 0`, one fsync covers the batch before
+the reply goes out. A batch isn't atomic across a crash: the WAL replays in
+order up to the first torn record, so what survives is the batch's first
+jobs, as with a refusal. `idp:` keys make resending the whole batch safe.
+
+**Limits.** At most 1000 jobs, and a frame of at most 16 MiB, or one job of
+`--max-job-size` and its line if that's larger. `stats` reports both
+(`max-put-batch`, `max-put-batch-bytes`). beanstalkd doesn't have this
+command, and would answer `UNKNOWN_COMMAND` and then read the frame as
+commands, so a client should check `stats` for `max-put-batch` before using
+it, and put one job at a time where it's missing. Each job tried counts as a
+put in `cmd-put`.
+
 ### use \<tube\>\r\n
 
 Switch the connection's use tube.
@@ -376,6 +455,8 @@ Close the connection.
 | Tube name chars | `A-Za-z0-9` `-+/;.$_()` |
 | Default max job size | 1 MiB (1048576 bytes) — beanstalkd's default is 65535 |
 | Max possible job size | 1GB |
+| Max jobs in `put-batch`, `reserve-batch`, `delete-batch` | 1000 each |
+| Max `put-batch` frame | 16 MiB, or one max-size job and its line if larger |
 | Urgent priority threshold | < 1024 |
 | Default TTR | 1 second |
 | Priority range | 0 (most urgent) to 4294967295 |

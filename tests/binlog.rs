@@ -2855,3 +2855,55 @@ async fn test_restored_delayed_and_held_jobs_do_not_hold_their_con_key() {
     })
     .await;
 }
+
+/// Strict mode: a put-batch is acked once its jobs are on disk, small bodies
+/// and TOAST ones alike, and a restart brings them all back in their tube.
+#[tokio::test]
+async fn test_put_batch_survives_restart_at_sync_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = TestServer::start_with_wal_sync_zero(dir.path()).await;
+    let mut c = srv.connect().await;
+    c.mustsend("use batch\r\n").await;
+    c.ckresp("USING batch\r\n").await;
+
+    let big = "x".repeat(1000);
+    let bodies = ["one", big.as_str(), "three"];
+    let mut frame = String::new();
+    for (i, body) in bodies.iter().enumerate() {
+        frame.push_str(&format!("{i} 0 60 {} idp:k{i}\r\n{body}\r\n", body.len()));
+    }
+    c.mustsend(&format!("put-batch 3 {}\r\n{frame}", frame.len()))
+        .await;
+    c.ckresp("INSERTED_BATCH 3\r\n").await;
+    for id in 1..=3 {
+        c.ckresp(&format!("INSERTED {id}\r\n")).await;
+    }
+    drop(c);
+    let dir_path = srv.shutdown();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let srv = TestServer::start_with_wal(&dir_path).await;
+    let mut c = srv.connect().await;
+    for (i, body) in bodies.iter().enumerate() {
+        let id = i + 1;
+        c.mustsend(&format!("peek {id}\r\n")).await;
+        c.ckresp(&format!("FOUND {id} {}\r\n", body.len())).await;
+        c.ckresp(&format!("{body}\r\n")).await;
+        c.mustsend(&format!("stats-job {id}\r\n")).await;
+        let stats = c.read_ok_body().await;
+        assert!(
+            stats.contains("tube: \"batch\"") || stats.contains("tube: batch"),
+            "{stats}"
+        );
+        assert!(stats.contains(&format!("pri: {i}\n")), "{stats}");
+    }
+    // The idp: keys came back too: a resend dedups.
+    c.mustsend("use batch\r\n").await;
+    c.ckresp("USING batch\r\n").await;
+    c.mustsend(&format!("put-batch 3 {}\r\n{frame}", frame.len()))
+        .await;
+    c.ckresp("INSERTED_BATCH 3\r\n").await;
+    for id in 1..=3 {
+        c.ckresp(&format!("INSERTED {id} READY\r\n")).await;
+    }
+}

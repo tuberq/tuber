@@ -99,6 +99,15 @@ pub enum Command {
     DeleteBatch {
         ids: Vec<u64>,
     },
+    /// `put-batch <count> <bytes>`: `count` puts into the `use` tube, in a
+    /// frame of `bytes` after the line. The parser reads the line; the
+    /// connection reads the frame into `jobs` ([`parse_put_batch_frame`])
+    /// before the engine sees the command.
+    PutBatch {
+        count: u32,
+        bytes: u32,
+        jobs: Vec<BatchJob>,
+    },
     StatsGroup {
         group: String,
     },
@@ -128,6 +137,16 @@ pub enum Command {
     Quit,
 }
 
+/// One job of a `put-batch` frame: what a `put` line and its body give.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BatchJob {
+    pub pri: u32,
+    pub delay: u32,
+    pub ttr: u32,
+    pub ext: JobExt,
+    pub body: Vec<u8>,
+}
+
 /// Responses sent back to the client.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Response {
@@ -155,6 +174,10 @@ pub enum Response {
     NotIgnored,
     ReservedBatch(Vec<(u64, Vec<u8>)>),
     DeletedBatch { deleted: u32, not_found: u32 },
+    /// Reply to `put-batch`: what `put` would have answered for each job
+    /// tried, in order. A refusal is always last, since it stops the batch;
+    /// the jobs after it weren't tried and have no reply.
+    InsertedBatch(Vec<Response>),
     Ok(Vec<u8>),
     Paused,
     Flushed(u32),
@@ -233,6 +256,12 @@ impl Response {
             }
             Response::DeletedBatch { deleted, not_found } => {
                 let _ = write!(buf, "DELETED_BATCH {deleted} {not_found}\r\n");
+            }
+            Response::InsertedBatch(replies) => {
+                let _ = write!(buf, "INSERTED_BATCH {}\r\n", replies.len());
+                for r in replies {
+                    r.serialize_into(buf);
+                }
             }
             Response::Ok(data) => {
                 let _ = write!(buf, "OK {}\r\n", data.len());
@@ -316,6 +345,8 @@ pub fn parse_command(line: &str) -> Result<Command, Response> {
 
     if let Some(rest) = line.strip_prefix("put ") {
         parse_put(rest)
+    } else if let Some(rest) = strip_put_batch_verb(line) {
+        parse_put_batch(rest)
     } else if let Some(rest) = line.strip_prefix("peek ") {
         parse_peek(rest)
     } else if line == "peek-ready" {
@@ -508,7 +539,17 @@ fn check_tags(tags: &JobExt) -> Result<(), Response> {
     Ok(())
 }
 
-fn parse_put(rest: &str) -> Result<Command, Response> {
+/// `<pri> <delay> <ttr> <bytes> [tags]`: what follows `put`, and each job
+/// line of a `put-batch` frame.
+struct JobLine {
+    pri: u32,
+    delay: u32,
+    ttr: u32,
+    bytes: u32,
+    tags: JobExt,
+}
+
+fn parse_job_line(rest: &str) -> Result<JobLine, Response> {
     let parts: Vec<&str> = rest.split_whitespace().collect();
     if parts.len() < 4 {
         return Err(Response::BadFormat);
@@ -525,7 +566,23 @@ fn parse_put(rest: &str) -> Result<Command, Response> {
         }
     }
     check_tags(&tags)?;
+    Ok(JobLine {
+        pri,
+        delay,
+        ttr,
+        bytes,
+        tags,
+    })
+}
 
+fn parse_put(rest: &str) -> Result<Command, Response> {
+    let JobLine {
+        pri,
+        delay,
+        ttr,
+        bytes,
+        tags,
+    } = parse_job_line(rest)?;
     Ok(Command::Put {
         pri,
         delay,
@@ -536,6 +593,139 @@ fn parse_put(rest: &str) -> Result<Command, Response> {
         after_group: tags.after_group,
         concurrency_key: tags.concurrency_key,
     })
+}
+
+/// Most jobs one `put-batch` can carry. Before raising, read
+/// docs/batch-limits.md: the batch is applied in one engine step.
+pub const MAX_PUT_BATCH: u32 = 1000;
+
+/// Largest `put-batch` frame, unless `--max-job-size` needs a larger one
+/// ([`put_batch_bytes_limit`]). The connection holds the frame in memory,
+/// and the engine applies the batch in one step, so this bounds both.
+pub const MAX_PUT_BATCH_BYTES: u32 = 16 * 1024 * 1024;
+
+/// Room for one job line and the CRLFs around its body. The longest line
+/// the tags allow is under 900 bytes.
+const PUT_BATCH_LINE_ROOM: u32 = 1024;
+
+/// The frame limit in force: [`MAX_PUT_BATCH_BYTES`], or enough for one job
+/// of `max_job_size` if that's more, so any job `put` takes fits in a batch.
+/// `stats` reports it as `max-put-batch-bytes`.
+pub fn put_batch_bytes_limit(max_job_size: u32) -> u32 {
+    MAX_PUT_BATCH_BYTES.max(max_job_size.saturating_add(PUT_BATCH_LINE_ROOM))
+}
+
+/// The arguments of a line whose verb is `put-batch`, with or without any.
+fn strip_put_batch_verb(line: &str) -> Option<&str> {
+    line.strip_prefix("put-batch")
+        .filter(|rest| matches!(rest.as_bytes().first(), None | Some(b' ')))
+}
+
+fn parse_put_batch(rest: &str) -> Result<Command, Response> {
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    let [count, bytes] = parts[..] else {
+        return Err(Response::BadFormat);
+    };
+    let count: u32 = count.parse().map_err(|_| Response::BadFormat)?;
+    let bytes: u32 = bytes.parse().map_err(|_| Response::BadFormat)?;
+    if count == 0 || count > MAX_PUT_BATCH {
+        return Err(Response::BadFormat);
+    }
+    Ok(Command::PutBatch {
+        count,
+        bytes,
+        jobs: Vec::new(),
+    })
+}
+
+/// What follows a command line the parser refused, on the wire.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Trailer {
+    /// Nothing: the next line is the next command.
+    None,
+    /// This many bytes, a body or a frame, to discard before the next
+    /// command, so they aren't read as commands.
+    Bytes(u64),
+    /// A `put-batch` frame whose length the line doesn't give, so there's no
+    /// way to find where the next command starts.
+    Unknown,
+}
+
+/// What a refused command line has coming after it: a `put` line its body
+/// and CRLF, if it gives a length ([`put_declared_body_len`]); a `put-batch`
+/// line its frame, if it gives one, whatever else is wrong with it.
+pub fn refused_line_trailer(raw: &[u8]) -> Trailer {
+    let Ok(line) = std::str::from_utf8(raw) else {
+        return match raw.strip_prefix(b"put-batch") {
+            Some([] | [b' ', ..]) => Trailer::Unknown,
+            _ => Trailer::None,
+        };
+    };
+    if let Some(rest) = strip_put_batch_verb(line) {
+        return match rest.split_whitespace().nth(1).map(str::parse::<u32>) {
+            Some(Ok(bytes)) => Trailer::Bytes(bytes.into()),
+            _ => Trailer::Unknown,
+        };
+    }
+    match put_declared_body_len(line) {
+        Some(bytes) => Trailer::Bytes(u64::from(bytes) + 2),
+        None => Trailer::None,
+    }
+}
+
+/// Read the `count` jobs of a `put-batch` frame. Each is a job line, what
+/// `put` takes after its verb, ending in `\r\n`, then its body and `\r\n`;
+/// together they fill the frame exactly. The whole frame is refused on its
+/// first fault, with what `put` would answer for it (`BAD_FORMAT`,
+/// `BAD_FORMAT CYCLE`, `JOB_TOO_BIG`, `EXPECTED_CRLF`), or `BAD_FORMAT` if
+/// the jobs don't fill the frame exactly.
+pub fn parse_put_batch_frame(
+    frame: &[u8],
+    count: u32,
+    max_job_size: u32,
+) -> Result<Vec<BatchJob>, Response> {
+    let mut jobs = Vec::with_capacity(count as usize);
+    let mut rest = frame;
+    for _ in 0..count {
+        let end = rest
+            .iter()
+            .position(|&b| b == b'\n')
+            .ok_or(Response::BadFormat)?;
+        let raw = &rest[..end];
+        // A bare `\n` ends a line, as it does for a command.
+        let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+        rest = &rest[end + 1..];
+        let line = std::str::from_utf8(raw).map_err(|_| Response::BadFormat)?;
+        let JobLine {
+            pri,
+            delay,
+            ttr,
+            bytes,
+            tags,
+        } = parse_job_line(line)?;
+        if bytes > max_job_size {
+            return Err(Response::JobTooBig);
+        }
+        let len = bytes as usize;
+        if rest.len() < len + 2 {
+            return Err(Response::BadFormat);
+        }
+        if &rest[len..len + 2] != b"\r\n" {
+            return Err(Response::ExpectedCrlf);
+        }
+        jobs.push(BatchJob {
+            pri,
+            delay,
+            ttr,
+            ext: tags,
+            body: rest[..len].to_vec(),
+        });
+        rest = &rest[len + 2..];
+    }
+    if !rest.is_empty() {
+        return Err(Response::BadFormat);
+    }
+    Ok(jobs)
 }
 
 fn parse_schedule_begin(rest: &str) -> Result<Command, Response> {
@@ -651,7 +841,7 @@ fn parse_peek(rest: &str) -> Result<Command, Response> {
 /// Before raising, read docs/batch-limits.md — this cap bounds the worst-case
 /// in-memory response (count × max job size), a different failure mode than
 /// `MAX_DELETE_BATCH`'s.
-const MAX_RESERVE_BATCH: u32 = 1000;
+pub const MAX_RESERVE_BATCH: u32 = 1000;
 
 fn parse_reserve_batch(rest: &str) -> Result<Command, Response> {
     let mut parts = rest.split_whitespace();
@@ -1547,5 +1737,148 @@ mod tests {
         assert_eq!(Response::Aborted.serialize(), b"ABORTED\r\n");
         assert_eq!(Response::BadSchedule.serialize(), b"BAD_SCHEDULE\r\n");
         assert_eq!(Response::NotSyncing.serialize(), b"NOT_SYNCING\r\n");
+    }
+
+    #[test]
+    fn test_parse_put_batch_header() {
+        assert_eq!(
+            parse_command("put-batch 3 120").unwrap(),
+            Command::PutBatch {
+                count: 3,
+                bytes: 120,
+                jobs: Vec::new()
+            }
+        );
+        assert!(parse_command("put-batch 1000 1").is_ok());
+        for bad in [
+            "put-batch",
+            "put-batch 3",
+            "put-batch 0 10",
+            "put-batch 1001 10",
+            "put-batch x 10",
+            "put-batch 3 -1",
+            "put-batch 3 4294967296",
+            "put-batch 3 10 extra",
+        ] {
+            assert_eq!(
+                parse_command(bad).unwrap_err(),
+                Response::BadFormat,
+                "{bad}"
+            );
+        }
+        // Not the put-batch verb at all.
+        assert_eq!(
+            parse_command("put-batchx 1 1").unwrap_err(),
+            Response::UnknownCommand
+        );
+    }
+
+    #[test]
+    fn test_refused_line_trailer() {
+        use Trailer::*;
+        assert_eq!(refused_line_trailer(b"put-batch 0 120"), Bytes(120));
+        assert_eq!(refused_line_trailer(b"put-batch x 120"), Bytes(120));
+        assert_eq!(refused_line_trailer(b"put-batch 1001 7"), Bytes(7));
+        // No frame length to go by: the connection can't find the next command.
+        assert_eq!(refused_line_trailer(b"put-batch"), Unknown);
+        assert_eq!(refused_line_trailer(b"put-batch 3"), Unknown);
+        assert_eq!(refused_line_trailer(b"put-batch 3 x"), Unknown);
+        assert_eq!(refused_line_trailer(b"put-batch \xff 3"), Unknown);
+        // A put drains its body and CRLF, as before.
+        assert_eq!(refused_line_trailer(b"put 0 0 1 5 bad"), Bytes(7));
+        assert_eq!(refused_line_trailer(b"put 0 0 1 x"), None);
+        assert_eq!(refused_line_trailer(b"bogus"), None);
+        assert_eq!(refused_line_trailer(b"put-batchx 1 1"), None);
+        assert_eq!(refused_line_trailer(b"\xff"), None);
+    }
+
+    #[test]
+    fn test_parse_put_batch_frame() {
+        let frame = b"1 0 60 5\r\nhello\r\n2 3 10 0 idp:k grp:g\r\n\r\n";
+        let jobs = parse_put_batch_frame(frame, 2, 65535).unwrap();
+        assert_eq!(jobs.len(), 2);
+        assert_eq!((jobs[0].pri, jobs[0].delay, jobs[0].ttr), (1, 0, 60));
+        assert_eq!(jobs[0].body, b"hello");
+        assert_eq!(jobs[0].ext, JobExt::default());
+        assert_eq!((jobs[1].pri, jobs[1].delay, jobs[1].ttr), (2, 3, 10));
+        assert!(jobs[1].body.is_empty());
+        assert_eq!(jobs[1].ext.idempotency_key, Some(("k".into(), 0)));
+        assert_eq!(jobs[1].ext.group.as_deref(), Some("g"));
+
+        // A body may hold anything, a CRLF and a command included.
+        let frame = b"0 0 1 14\r\na\r\ndelete 1\r\nb\r\n";
+        assert_eq!(
+            parse_put_batch_frame(frame, 1, 65535).unwrap()[0].body,
+            b"a\r\ndelete 1\r\nb"
+        );
+    }
+
+    #[test]
+    fn test_parse_put_batch_frame_refusals() {
+        let ok = b"0 0 1 2\r\nab\r\n";
+        let cases: &[(&[u8], u32, Response)] = &[
+            // Fewer jobs than the count, more, or bytes left over.
+            (ok, 2, Response::BadFormat),
+            (
+                b"0 0 1 2\r\nab\r\n0 0 1 2\r\nab\r\n",
+                1,
+                Response::BadFormat,
+            ),
+            (b"0 0 1 2\r\nab\r\nx", 1, Response::BadFormat),
+            (b"", 1, Response::BadFormat),
+            // A body longer than what's left of the frame.
+            (b"0 0 1 3\r\nab\r\n", 1, Response::BadFormat),
+            // A body shorter than it says: its CRLF isn't where it should be.
+            (b"0 0 1 1\r\nab\r\n", 1, Response::ExpectedCrlf),
+            // A bad job line, or one that isn't UTF-8.
+            (b"0 0 1\r\n\r\n", 1, Response::BadFormat),
+            (b"0 0 1 2 bogus:x\r\nab\r\n", 1, Response::BadFormat),
+            (b"0 0 \xff 2\r\nab\r\n", 1, Response::BadFormat),
+            (b"0 0 1 2", 1, Response::BadFormat),
+            // A job in its own aft: group.
+            (b"0 0 1 2 grp:a aft:a\r\nab\r\n", 1, Response::Cycle),
+            // Over --max-job-size.
+            (b"0 0 1 4\r\nabcd\r\n", 1, Response::JobTooBig),
+        ];
+        for (frame, count, want) in cases {
+            let got = parse_put_batch_frame(frame, *count, 3);
+            assert_eq!(
+                got.as_ref().err(),
+                Some(want),
+                "{:?}",
+                String::from_utf8_lossy(frame)
+            );
+        }
+        // Each fault refuses the whole frame, even after good jobs.
+        let frame = b"0 0 1 2\r\nab\r\n0 0 1 2 grp:a aft:a\r\nab\r\n";
+        assert_eq!(
+            parse_put_batch_frame(frame, 2, 65535).unwrap_err(),
+            Response::Cycle
+        );
+    }
+
+    #[test]
+    fn test_put_batch_bytes_limit() {
+        assert_eq!(put_batch_bytes_limit(65535), MAX_PUT_BATCH_BYTES);
+        assert_eq!(put_batch_bytes_limit(1 << 20), MAX_PUT_BATCH_BYTES);
+        // A job size over the frame limit raises it to fit one such job.
+        assert_eq!(
+            put_batch_bytes_limit(64 << 20),
+            (64 << 20) + PUT_BATCH_LINE_ROOM
+        );
+        assert_eq!(put_batch_bytes_limit(u32::MAX), u32::MAX);
+    }
+
+    #[test]
+    fn test_response_inserted_batch_serialize() {
+        let resp = Response::InsertedBatch(vec![
+            Response::Inserted(41),
+            Response::InsertedDup(7, "READY", None),
+            Response::OutOfStorage,
+        ]);
+        assert_eq!(
+            resp.serialize(),
+            b"INSERTED_BATCH 3\r\nINSERTED 41\r\nINSERTED 7 READY\r\nOUT_OF_STORAGE\r\n"
+        );
     }
 }
