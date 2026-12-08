@@ -7647,6 +7647,65 @@ async fn test_stats_reports_the_batch_limits() {
     }
 }
 
+/// Each batch command counts once in its own `cmd-*-batch`, and its jobs
+/// count as the single commands they stand in for: each job a `put-batch`
+/// tried, each job a `reserve-batch` handed over (a parked one too), and
+/// each id a `delete-batch` named.
+#[tokio::test]
+async fn test_stats_counts_batches_and_their_jobs() {
+    let srv = TestServer::start().await;
+    let mut c = srv.connect().await;
+
+    // 26 bytes: two jobs, each "0 0 60 1\r\n" and a one-byte body and CRLF.
+    c.mustsend("put-batch 2 26\r\n0 0 60 1\r\na\r\n0 0 60 1\r\nb\r\n")
+        .await;
+    c.ckresp("INSERTED_BATCH 2\r\n").await;
+    c.ckresp("INSERTED 1\r\n").await;
+    c.ckresp("INSERTED 2\r\n").await;
+    c.mustsend("put 0 0 60 1\r\nc\r\n").await;
+    c.ckresp("INSERTED 3\r\n").await;
+
+    c.mustsend("reserve-batch 10\r\n").await;
+    c.ckresp("RESERVED_BATCH 3\r\n").await;
+    for (id, body) in [(1, "a"), (2, "b"), (3, "c")] {
+        c.ckresp(&format!("RESERVED {id} 1\r\n")).await;
+        c.ckresp(&format!("{body}\r\n")).await;
+    }
+    c.mustsend("reserve-batch 10\r\n").await;
+    c.ckresp("RESERVED_BATCH 0\r\n").await;
+
+    // A parked batch, served by the next put-batch whether it parks first or
+    // not: the batch is served once all of it is in.
+    let mut worker = srv.connect().await;
+    worker.mustsend("reserve-batch 10 5\r\n").await;
+    c.mustsend("put-batch 2 26\r\n0 0 60 1\r\nd\r\n0 0 60 1\r\ne\r\n")
+        .await;
+    c.ckresp("INSERTED_BATCH 2\r\n").await;
+    c.ckresp("INSERTED 4\r\n").await;
+    c.ckresp("INSERTED 5\r\n").await;
+    worker.ckresp("RESERVED_BATCH 2\r\n").await;
+    for (id, body) in [(4, "d"), (5, "e")] {
+        worker.ckresp(&format!("RESERVED {id} 1\r\n")).await;
+        worker.ckresp(&format!("{body}\r\n")).await;
+    }
+
+    c.mustsend("delete-batch 1 2 3 99\r\n").await;
+    c.ckresp("DELETED_BATCH 3 1\r\n").await;
+
+    c.mustsend("stats\r\n").await;
+    let body = c.read_ok_body().await;
+    for field in [
+        "\ncmd-put: 5\n",
+        "\ncmd-put-batch: 2\n",
+        "\ncmd-reserve: 5\n",
+        "\ncmd-reserve-batch: 3\n",
+        "\ncmd-delete: 4\n",
+        "\ncmd-delete-batch: 1\n",
+    ] {
+        assert!(body.contains(field), "{field:?} not in {body}");
+    }
+}
+
 /// With a job size over 16 MiB, the frame limit rises to fit one such job.
 #[tokio::test]
 async fn test_put_batch_limit_follows_a_large_max_job_size() {

@@ -289,6 +289,11 @@ const OP_PAUSE_TUBE: usize = 23;
 const OP_RESERVE_MODE: usize = 26;
 const OP_PEEK_RESERVED: usize = 27;
 const OP_TOUCH_ALL: usize = 28;
+// Tuber's batch commands, one each however many jobs they carry. Their jobs
+// also count as the single command's: see docs/statistics.md.
+const OP_PUT_BATCH: usize = 29;
+const OP_RESERVE_BATCH: usize = 30;
+const OP_DELETE_BATCH: usize = 31;
 
 /// Message from a connection task to the engine.
 struct EngineMsg {
@@ -343,7 +348,7 @@ struct GlobalStats {
     timeout_ct: u64,
     /// Jobs put back because the connection holding them closed.
     disconnect_ct: u64,
-    op_ct: [u64; 29],
+    op_ct: [u64; 32],
     total_connections: u64,
     /// Number of times the tick-time drift detector observed a non-zero
     /// `total_job_bytes` while the live set (jobs + tombstones) was empty.
@@ -1446,8 +1451,11 @@ impl ServerState {
                     concurrency_key,
                 )
             }
-            // Counted per job tried, in cmd_put_batch.
-            Command::PutBatch { jobs, .. } => self.cmd_put_batch(conn_id, jobs),
+            // Its jobs count as puts, each as it's tried, in cmd_put_batch.
+            Command::PutBatch { jobs, .. } => {
+                self.stats.op_ct[OP_PUT_BATCH] += 1;
+                self.cmd_put_batch(conn_id, jobs)
+            }
             Command::Use { tube } => {
                 self.stats.op_ct[OP_USE] += 1;
                 self.cmd_use(conn_id, &tube)
@@ -1468,8 +1476,10 @@ impl ServerState {
                 self.stats.op_ct[OP_RESERVE_MODE] += 1;
                 self.cmd_reserve_mode(conn_id, &mode)
             }
+            // Its jobs count as reserves, each as it's handed over, in
+            // collect_batch: now, or when a parked batch is served.
             Command::ReserveBatch { count, timeout } => {
-                self.stats.op_ct[OP_RESERVE] += 1;
+                self.stats.op_ct[OP_RESERVE_BATCH] += 1;
                 self.cmd_reserve_batch(conn_id, count, timeout)
             }
             Command::Delete { id } => {
@@ -1477,6 +1487,7 @@ impl ServerState {
                 self.cmd_delete(conn_id, id)
             }
             Command::DeleteBatch { ids } => {
+                self.stats.op_ct[OP_DELETE_BATCH] += 1;
                 self.stats.op_ct[OP_DELETE] += ids.len() as u64;
                 self.cmd_delete_batch(conn_id, ids)
             }
@@ -3702,6 +3713,7 @@ impl ServerState {
              current-jobs-held: {}\n\
              current-jobs-buried: {}\n\
              cmd-put: {}\n\
+             cmd-put-batch: {}\n\
              cmd-peek: {}\n\
              cmd-peek-ready: {}\n\
              cmd-peek-delayed: {}\n\
@@ -3709,7 +3721,9 @@ impl ServerState {
              cmd-peek-reserved: {}\n\
              cmd-reserve: {}\n\
              cmd-reserve-with-timeout: {}\n\
+             cmd-reserve-batch: {}\n\
              cmd-delete: {}\n\
+             cmd-delete-batch: {}\n\
              cmd-release: {}\n\
              cmd-use: {}\n\
              cmd-watch: {}\n\
@@ -3797,6 +3811,7 @@ impl ServerState {
             held_ct,
             self.stats.buried_ct,
             self.stats.op_ct[OP_PUT],
+            self.stats.op_ct[OP_PUT_BATCH],
             self.stats.op_ct[OP_PEEKJOB],
             self.stats.op_ct[OP_PEEK_READY],
             self.stats.op_ct[OP_PEEK_DELAYED],
@@ -3804,7 +3819,9 @@ impl ServerState {
             self.stats.op_ct[OP_PEEK_RESERVED],
             self.stats.op_ct[OP_RESERVE],
             self.stats.op_ct[OP_RESERVE_TIMEOUT],
+            self.stats.op_ct[OP_RESERVE_BATCH],
             self.stats.op_ct[OP_DELETE],
+            self.stats.op_ct[OP_DELETE_BATCH],
             self.stats.op_ct[OP_RELEASE],
             self.stats.op_ct[OP_USE],
             self.stats.op_ct[OP_WATCH],
@@ -4359,7 +4376,10 @@ impl ServerState {
                 break;
             };
             match self.do_reserve(conn_id, jid) {
-                Response::Reserved { id, body } => collected.push((id, body)),
+                Response::Reserved { id, body } => {
+                    self.stats.op_ct[OP_RESERVE] += 1;
+                    collected.push((id, body));
+                }
                 // A body-store read failure is a real fault worth surfacing so
                 // batch clients don't mistake it for an empty queue. Any other
                 // non-Reserved result means the job is no longer reservable, so
