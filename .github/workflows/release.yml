@@ -5,6 +5,14 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: >-
+          A tag already pushed, like v0.18.0, to build its release files again
+          and create its GitHub release, when a build of it failed. Its image
+          isn't built again. Leave empty to build the branch.
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -15,52 +23,67 @@ jobs:
     strategy:
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
+          - name: linux-x86_64
+            targets: x86_64-unknown-linux-gnu
             os: ubuntu-latest
-          - target: aarch64-unknown-linux-gnu
+          - name: linux-aarch64
+            targets: aarch64-unknown-linux-gnu
             os: ubuntu-latest
-          - target: x86_64-apple-darwin
-            os: macos-latest
-          - target: aarch64-apple-darwin
+          # Both macOS targets build on one runner. With a job each, the
+          # x86_64 one went without a hosted runner until it was cancelled,
+          # four times running, while the aarch64 one got one at once; any
+          # build failing skips the release.
+          - name: macos
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
             os: macos-latest
 
     runs-on: ${{ matrix.os }}
 
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.targets }}
 
       - name: Install cross-compilation tools
-        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        if: matrix.targets == 'aarch64-unknown-linux-gnu'
         run: |
           sudo apt-get update
           sudo apt-get install -y gcc-aarch64-linux-gnu
           echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> $GITHUB_ENV
 
       - name: Build
-        run: cargo build --release --target ${{ matrix.target }}
+        shell: bash
+        env:
+          TARGETS: ${{ matrix.targets }}
+        run: |
+          for target in ${TARGETS//,/ }; do
+            cargo build --release --target "$target"
+          done
 
       - name: Package
         shell: bash
+        env:
+          TARGETS: ${{ matrix.targets }}
         run: |
-          cd target/${{ matrix.target }}/release
-          tar czf ../../../tuber-${{ matrix.target }}.tar.gz tuber
-          cd ../../..
-          sha256sum tuber-${{ matrix.target }}.tar.gz > tuber-${{ matrix.target }}.tar.gz.sha256
+          for target in ${TARGETS//,/ }; do
+            tar czf "tuber-$target.tar.gz" -C "target/$target/release" tuber
+            sha256sum "tuber-$target.tar.gz" > "tuber-$target.tar.gz.sha256"
+          done
 
       - uses: actions/upload-artifact@v6
         with:
-          name: tuber-${{ matrix.target }}
+          name: tuber-${{ matrix.name }}
           path: |
-            tuber-${{ matrix.target }}.tar.gz
-            tuber-${{ matrix.target }}.tar.gz.sha256
+            tuber-*.tar.gz
+            tuber-*.tar.gz.sha256
 
   release:
     needs: build
-    if: startsWith(github.ref, 'refs/tags/')
+    if: startsWith(github.ref, 'refs/tags/') || inputs.tag != ''
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v6
@@ -70,15 +93,18 @@ jobs:
       - name: Create release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
           generate_release_notes: true
           # A tag with a pre-release part, like v0.17.0-dev.1, isn't the
           # latest release.
-          prerelease: ${{ contains(github.ref_name, '-') }}
+          prerelease: ${{ contains(inputs.tag || github.ref_name, '-') }}
           files: |
             tuber-*.tar.gz
             tuber-*.tar.gz.sha256
 
   docker:
+    # A tag built again for its release files already has its image.
+    if: github.event_name != 'workflow_dispatch' || inputs.tag == ''
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
