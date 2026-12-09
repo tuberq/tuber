@@ -165,9 +165,10 @@ impl TubeStats {
 /// blocked key, however deep any one key's backlog grows.
 ///
 /// A key is blocked while it holds as many reservations as its limit allows,
-/// which is bounded by the jobs in flight, or while it waits out an interval
-/// (`con-set`), which isn't: a key with an interval is blocked most of the
-/// time with nothing running. Those are bounded by the keys with settings
+/// which is bounded by the jobs in flight, except for a key paused with
+/// `limit=0`, or while it waits out an interval (`con-set`). A paused key, or
+/// one with an interval, is blocked with nothing running: an interval key
+/// most of the time. Those are bounded by the keys with settings
 /// (`con::MAX_SETTINGS`).
 ///
 /// `heads` keeps blocked keys as well as unblocked ones. A key's slots are

@@ -156,7 +156,7 @@ Tuber adds four optional tags to `put`:
 | `idp:<key>[:<ttl>]` | `--idempotent <key>` `[--idempotent-ttl <n>]` | `-i <key>[:<ttl>]` | Drop the put if a job with this key is already in the tube |
 | `grp:<name>` | `--group <name>` | `-g <name>` | Add the job to a group (fan-out) |
 | `aft:<name>` | `--after <name>` | `--aft <name>` | Hold the job until every job in the group is deleted (fan-in); checked once, see below |
-| `con:<key>[:<n>]` | `--concurrency <key>[:<n>]` | `-c <key>[:<n>]` | At most `n` (default 1) jobs with this key reserved at once; mixed limits take the smallest, see below |
+| `con:<key>[:<n>]` | `--concurrency <key>[:<n>]` | `-c <key>[:<n>]` | At most `n` (default 1) jobs with this key reserved at once; mixed limits take the smallest, and a limit set on the key (`con-set`) overrides them all, see below |
 
 ```bash
 # Idempotent put -- drops the put if a job with this key exists in the tube
@@ -182,6 +182,14 @@ reservation ends (delete, release, bury, TTR timeout, or disconnect). When jobs
 sharing a key declare different limits, the key's limit is the smallest among
 its ready and reserved jobs; a delayed or buried job doesn't tighten it until
 it can run.
+
+**A key can also have settings in the server** (tuber after 0.21.0), set with
+`con-set` over [raw protocol](#concurrency-key-settings) since tuber-cli has no
+command for it yet: a `limit` that overrides every job's `:n`, up or down
+(`limit=0` pauses the key), and an `interval` in ms, the least time between
+starts of its jobs across every tube and worker, so `interval=500` is 2 a
+second. Jobs then name only the key (`con:shopify`). They're held in memory
+only: a restart clears them.
 
 **An `aft:` job checks its group once**, when it is put (or when its delay is
 up). If the group has no pending jobs then, the job is released, and it stays
@@ -523,6 +531,32 @@ quit\r\n                              # close the connection
 hold. Lower than expected means some hit their TTR and went back to the queue —
 possibly already running elsewhere — and nothing else reports that. A batch
 worker heartbeating `600 … 600 … 598` has just learned its TTR is too tight.
+
+### Concurrency key settings
+
+Not connection-scoped, so a one-shot `nc` works; tuber-cli has no command for
+them yet. `-` clears a setting, a setting not named stays as it is, and
+`interval` runs from 1 ms to a day (`0` = none).
+
+```bash
+printf 'con-set shopify limit=4 interval=500\r\n' | nc -w 1 localhost 11300
+# CON_SET limit=4 interval=500   (the values now in force)
+
+# Compare-and-set against the values in force, all or nothing: back off on a
+# 429 without ten workers each doubling it. `-` expects no setting, so an app
+# can send its defaults on every connect without undoing a hand-tuned value.
+con-set shopify interval=1000 if-interval=500\r\n   # CON_SET ... | CON_CHANGED limit=<n> interval=<ms> (nothing changed)
+con-set shopify limit=4 if-limit=-\r\n
+con-set shopify limit=0\r\n                         # pause: running jobs finish, none start
+
+stats-con shopify\r\n   # OK <bytes> + YAML: limit, limit-set, interval, interval-left, running, ready
+list-cons\r\n           # OK <bytes> + YAML list of the keys with settings
+```
+
+A key waiting out its interval is skipped like a full one: `reserve` hands out
+other jobs, `reserve-batch` gets at most one of its jobs per interval, and
+`reserve-job` on one answers `NOT_FOUND`. `reserve-meta` reports the key's
+`concurrency-limit` and `concurrency-interval` in force.
 
 ### Batch commands
 

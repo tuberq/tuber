@@ -456,9 +456,9 @@ A key waiting out its interval is blocked the way a full one is: `reserve`
 steps past it to other jobs, `reserve-batch` takes at most one of its jobs
 per interval, and `reserve-job` on one of its jobs answers `NOT_FOUND`. A
 parked reserve starts the moment the interval ends. Each key waiting out an
-interval adds about 90 ns to every reserve that has to step past it, and a
-start costs a few such passes: 300 keys at `interval=1000` take about 2% of
-a core, and 1,000 keys at `interval=500` about half of one.
+interval, or paused, adds about 90 ns to every reserve that has to step past
+it, and a start costs a few such passes: 300 keys at `interval=1000` take
+about 2% of a core, and 1,000 keys at `interval=500` about half of one.
 
 ### con-set \<key\> [limit=\<n\>] [interval=\<ms\>] [if-limit=\<n\>] [if-interval=\<ms\>]\r\n
 

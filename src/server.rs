@@ -5451,8 +5451,6 @@ pub async fn run_with_listener_tcp_keepalive(
 /// could apply hundreds of thousands of puts before its fsync.
 const MAX_BATCH: usize = 512;
 
-/// What an ack counts toward [`MAX_BATCH`]: a `put-batch` reply its jobs,
-/// anything else one.
 /// Send the `RESERVED` replies a reserve woken outside a command deferred in
 /// strict mode (by a tick's TTR expiry or delay promotion, or an interval's
 /// end), fsyncing first so the worker can't hold a job the WAL hasn't
@@ -5469,6 +5467,8 @@ fn send_deferred_replies(state: &mut ServerState) -> bool {
     true
 }
 
+/// What an ack counts toward [`MAX_BATCH`]: a `put-batch` reply its jobs,
+/// anything else one.
 fn ack_weight(resp: &Response) -> usize {
     match resp {
         Response::InsertedBatch(rs) => rs.len().max(1),

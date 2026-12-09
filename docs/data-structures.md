@@ -64,9 +64,9 @@ blocked depends only on the key (its reservations against its limit, and its
 interval), so a reserve walks `heads` best-first and passes one entry per
 blocked key, never a key's whole backlog. `heads` keeps blocked keys too: a
 key's slots are shared by every tube, so checking at reserve time spares each
-tube from tracking them. A key waiting out an interval is blocked with nothing
-running, so those can outnumber the jobs in flight; each costs a reserve about
-90 ns.
+tube from tracking them. A key paused with `limit=0`, or waiting out an
+interval, is blocked with nothing running, so those can outnumber the jobs in
+flight; each costs a reserve about 90 ns.
 
 ## ConKeys
 
