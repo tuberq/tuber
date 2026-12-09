@@ -1333,7 +1333,8 @@ impl ServerState {
     }
 
     /// Whether a job's `con:` key has as many reservations as its limit
-    /// allows. The answer depends only on the key for a ready job, never on
+    /// allows, or is waiting out its interval at `now`. The answer depends
+    /// only on the key for a ready job, never on
     /// the job: `ReadyQueue` relies on that to pass over all of a blocked
     /// key's jobs at once. See [`ConKeys::blocked`].
     fn is_concurrency_blocked(&self, job_id: u64, now: Instant) -> bool {
