@@ -53,8 +53,9 @@ fn test_put_and_reserve() {
 
     let resp = s.handle_command(c, Command::Reserve, None);
     match resp {
-        Response::Reserved { id, body } => {
+        Response::Reserved { id, body, meta } => {
             assert_eq!(id, 1);
+            assert_eq!(meta, None);
             assert_eq!(body, b"hello");
         }
         _ => panic!("expected Reserved, got {:?}", resp),
@@ -3217,7 +3218,7 @@ fn test_reserve_batch_partial_wins_over_body_store_error() {
     match resp {
         Response::ReservedBatch(jobs) => {
             assert_eq!(jobs.len(), 1, "only the healthy job should be returned");
-            assert_eq!(jobs[0].0, 1);
+            assert_eq!(jobs[0].id, 1);
         }
         other => panic!("expected RESERVED_BATCH with one job, got {other:?}"),
     }
@@ -4704,7 +4705,11 @@ fn a_large_response_does_not_leave_its_buffer_behind() {
     let mut buf = Vec::with_capacity(256);
     let mut wire = Vec::new();
     let body = vec![b'x'; 1024 * 1024];
-    let resp = Response::ReservedBatch(vec![(1, body.clone())]);
+    let resp = Response::ReservedBatch(vec![ReservedJob {
+        id: 1,
+        body: body.clone(),
+        meta: None,
+    }]);
     rt.block_on(send_response(&mut wire, &mut buf, &resp)).unwrap();
 
     assert_eq!(&wire[wire.len() - body.len() - 2..wire.len() - 2], &body[..]);
@@ -4815,7 +4820,7 @@ fn a_reserved_body_is_written_without_being_copied_into_the_response_buffer() {
     let mut wire = Vec::new();
     let body = vec![b'x'; 1024 * 1024];
     for (what, resp) in [
-        ("RESERVED", Response::Reserved { id: 1, body: body.clone() }),
+        ("RESERVED", Response::Reserved { id: 1, body: body.clone(), meta: None }),
         ("FOUND", Response::Found { id: 1, body: body.clone() }),
     ] {
         wire.clear();
@@ -5532,7 +5537,10 @@ fn put_batch_fills_a_waiting_reserve_batch() {
     s.handle_command(producer, put_batch(jobs), None);
     match rx.try_recv() {
         Ok(Response::ReservedBatch(got)) => {
-            assert_eq!(got.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [1, 2, 3]);
+            assert_eq!(
+                got.iter().map(|job| job.id).collect::<Vec<_>>(),
+                [1, 2, 3]
+            );
         }
         other => panic!("expected RESERVED_BATCH, got {other:?}"),
     }
@@ -5684,4 +5692,220 @@ fn test_frame_grow_to() {
         steps += 1;
     }
     assert_eq!(steps, 10);
+}
+
+// --- reserve-meta (issue #1) ---
+
+fn meta_of(resp: Response) -> Option<String> {
+    match resp {
+        Response::Reserved { meta, .. } => meta,
+        other => panic!("expected RESERVED, got {other:?}"),
+    }
+}
+
+fn meta_on(s: &mut ServerState) -> u64 {
+    let c = register(s);
+    assert_eq!(
+        s.handle_command(c, Command::ReserveMeta { on: true }, None),
+        Response::ReserveMeta(true)
+    );
+    c
+}
+
+/// beanstalkd clients never send `reserve-meta`, so they keep beanstalkd's
+/// `RESERVED <id> <bytes>`.
+#[test]
+fn a_reserve_carries_no_meta_until_the_connection_asks() {
+    let mut s = make_state();
+    let c = register(&mut s);
+    s.handle_command(c, put_cmd(0, 0, 10, 5), Some(b"hello".to_vec()));
+    assert_eq!(meta_of(s.handle_command(c, Command::Reserve, None)), None);
+}
+
+#[test]
+fn reserve_meta_puts_the_job_s_stats_on_the_reserved_line() {
+    let mut s = make_state();
+    let c = meta_on(&mut s);
+    s.handle_command(
+        c,
+        Command::Use {
+            tube: "fetch".into(),
+        },
+        None,
+    );
+    s.handle_command(
+        c,
+        Command::Watch {
+            tube: "fetch".into(),
+            weight: 1,
+        },
+        None,
+    );
+    s.handle_command(c, put_cmd(100, 0, 120, 5), Some(b"hello".to_vec()));
+    assert_eq!(
+        meta_of(s.handle_command(c, Command::Reserve, None)).as_deref(),
+        Some(
+            "tube=fetch pri=100 delay=0 ttr=120 age=0 reserves=1 timeouts=0 \
+             disconnects=0 releases=0 buries=0 kicks=0"
+        )
+    );
+}
+
+/// The counts include the reserve being answered, and `delay` is the
+/// latest one: a release's, once there has been one.
+#[test]
+fn reserve_meta_counts_the_job_s_earlier_tries() {
+    let mut s = make_state();
+    let c = meta_on(&mut s);
+    s.handle_command(c, put_cmd(5, 0, 60, 1), Some(b"x".to_vec()));
+    s.handle_command(c, Command::Reserve, None);
+    s.handle_command(
+        c,
+        Command::Release {
+            id: 1,
+            pri: 7,
+            delay: 30,
+        },
+        None,
+    );
+    assert_eq!(
+        meta_of(s.handle_command(c, Command::ReserveJob { id: 1 }, None)).as_deref(),
+        Some(
+            "tube=default pri=7 delay=30 ttr=60 age=0 reserves=2 timeouts=0 \
+             disconnects=0 releases=1 buries=0 kicks=0"
+        )
+    );
+}
+
+/// The put tags follow the counts, under `stats-job`'s names, each only
+/// when the job has it.
+#[test]
+fn reserve_meta_adds_the_tags_the_job_was_put_with() {
+    let mut s = make_state();
+    let c = meta_on(&mut s);
+    let put = Command::Put {
+        pri: 0,
+        delay: 0,
+        ttr: 60,
+        bytes: 1,
+        idempotency_key: Some(("isbn-978".into(), 60)),
+        group: Some("import".into()),
+        after_group: Some("fetch".into()),
+        concurrency_key: Some(("api".into(), 5)),
+    };
+    assert_eq!(
+        s.handle_command(c, put, Some(b"x".to_vec())),
+        Response::Inserted(1)
+    );
+    let meta = meta_of(s.handle_command(c, Command::Reserve, None)).unwrap();
+    assert!(
+        meta.ends_with(
+            " kicks=0 idempotency-key=isbn-978 idempotency-ttl=60 group=import \
+             after-group=fetch concurrency-key=api concurrency-limit=5"
+        ),
+        "meta: {meta}"
+    );
+
+    s.handle_command(c, put_con_cmd(0, 60, 1, "db", 1), Some(b"y".to_vec()));
+    let meta = meta_of(s.handle_command(c, Command::Reserve, None)).unwrap();
+    assert!(
+        meta.ends_with(" kicks=0 concurrency-key=db concurrency-limit=1"),
+        "meta: {meta}"
+    );
+}
+
+#[test]
+fn reserve_meta_off_drops_the_fields_again() {
+    let mut s = make_state();
+    let c = meta_on(&mut s);
+    assert_eq!(
+        s.handle_command(c, Command::ReserveMeta { on: false }, None),
+        Response::ReserveMeta(false)
+    );
+    s.handle_command(c, put_cmd(0, 0, 10, 1), Some(b"x".to_vec()));
+    assert_eq!(meta_of(s.handle_command(c, Command::Reserve, None)), None);
+}
+
+/// It's the connection's setting: another connection's reserves don't
+/// get the fields.
+#[test]
+fn reserve_meta_is_per_connection() {
+    let mut s = make_state();
+    let _on = meta_on(&mut s);
+    let off = register(&mut s);
+    s.handle_command(off, put_cmd(0, 0, 10, 1), Some(b"x".to_vec()));
+    assert_eq!(meta_of(s.handle_command(off, Command::Reserve, None)), None);
+}
+
+#[test]
+fn reserve_meta_goes_on_every_job_of_a_reserve_batch() {
+    let mut s = make_state();
+    let c = meta_on(&mut s);
+    for _ in 0..2 {
+        s.handle_command(c, put_cmd(0, 0, 10, 1), Some(b"x".to_vec()));
+    }
+    match s.handle_command(
+        c,
+        Command::ReserveBatch {
+            count: 5,
+            timeout: None,
+        },
+        None,
+    ) {
+        Response::ReservedBatch(jobs) => {
+            assert_eq!(jobs.len(), 2);
+            for job in &jobs {
+                assert!(
+                    job.meta
+                        .as_deref()
+                        .is_some_and(|m| m.starts_with("tube=default ")),
+                    "{jobs:?}"
+                );
+            }
+        }
+        other => panic!("expected RESERVED_BATCH, got {other:?}"),
+    }
+}
+
+/// A reserve that waited is answered by the put that came in, from another
+/// connection: it still gets the fields its own connection asked for.
+#[test]
+fn reserve_meta_goes_on_a_parked_reserve_s_job() {
+    let mut s = make_state();
+    let worker = meta_on(&mut s);
+    let producer = register(&mut s);
+
+    let (tx, mut rx) = oneshot::channel();
+    s.add_waiter(worker, tx, None, None);
+    s.handle_command(producer, put_cmd(0, 0, 10, 1), Some(b"x".to_vec()));
+    let meta = meta_of(rx.try_recv().expect("the put should serve the waiter"));
+    assert!(meta.is_some_and(|m| m.starts_with("tube=default ")));
+
+    let (tx, mut rx) = oneshot::channel();
+    s.add_waiter(worker, tx, None, Some(10));
+    s.handle_command(producer, put_cmd(0, 0, 10, 1), Some(b"x".to_vec()));
+    match rx.try_recv() {
+        Ok(Response::ReservedBatch(jobs)) => {
+            assert_eq!(jobs.len(), 1);
+            assert!(
+                jobs[0]
+                    .meta
+                    .as_deref()
+                    .is_some_and(|m| m.starts_with("tube=default "))
+            );
+        }
+        other => panic!("expected RESERVED_BATCH, got {other:?}"),
+    }
+}
+
+#[test]
+fn stats_counts_reserve_meta() {
+    let mut s = make_state();
+    let c = meta_on(&mut s);
+    s.handle_command(c, Command::ReserveMeta { on: false }, None);
+    let Response::Ok(data) = s.handle_command(c, Command::Stats, None) else {
+        panic!("expected Ok")
+    };
+    let yaml = String::from_utf8(data).unwrap();
+    assert!(yaml.contains("\ncmd-reserve-meta: 2\n"), "yaml:\n{yaml}");
 }

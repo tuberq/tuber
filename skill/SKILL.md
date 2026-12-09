@@ -435,6 +435,7 @@ released. Commands that only make sense inside one live session:
 | `touch-all` | Heartbeats this connection's reserved set — a fresh one holds nothing, so it always answers `TOUCHED_ALL 0` |
 | `watch` / `ignore` | Mutate this connection's watch list |
 | `reserve-mode` | Sets `fifo`/`weighted`/`weighted-fair` for this connection |
+| `reserve-meta` | Puts the job's stats on this connection's `RESERVED` lines |
 | `peek-reserved` | Peeks a job this connection reserved |
 | `list-tube-used`, `list-tubes-watched` | Report this connection's state |
 | `schedule-begin` / `-put` / `-commit` | A sync is staged on this connection; a one-shot can begin one but never commit it |
@@ -499,6 +500,15 @@ touch-all\r\n                         # TOUCHED_ALL <n>
 watch <tube> [weight]\r\n             # WATCHING <count>
 ignore <tube>\r\n                     # WATCHING <count> | NOT_IGNORED
 reserve-mode fifo|weighted|weighted-fair\r\n  # USING <mode> | BAD_FORMAT
+
+# The job's stats on every RESERVED line after this, so no stats-job call is
+# needed to learn its tube or how often it was tried. <bytes> is still the
+# body's alone. Tags appear only when set. Split on spaces, then at the first
+# `=`; values never hold a space. Find fields by key, not position, and ignore
+# keys you don't know.
+reserve-meta on|off\r\n               # RESERVE_META on|off | UNKNOWN_COMMAND (beanstalkd)
+# RESERVED 42 5 tube=fetch pri=100 delay=0 ttr=120 age=31 reserves=3 timeouts=0
+#   disconnects=0 releases=2 buries=0 kicks=0 group=import   (one line)
 
 # This connection's state
 peek-reserved\r\n                     # FOUND <id> <bytes> | NOT_FOUND

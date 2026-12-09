@@ -515,6 +515,7 @@ async fn gather_metrics(beanstalk_addr: &str) -> io::Result<String> {
         "cmd-reserve-with-timeout",
         "cmd-reserve-batch",
         "cmd-reserve-mode",
+        "cmd-reserve-meta",
         "cmd-delete",
         "cmd-delete-batch",
         "cmd-release",

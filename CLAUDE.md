@@ -26,10 +26,10 @@ The codebase mirrors the original C beanstalkd structure:
 - **`ee/`** - Paid features, BUSL-1.1 (`ee/LICENSE`); everything else is MIT. A module of the tuber crate (`lib.rs` mounts it with `#[path]`), written as an outside crate would be: it reaches tuber only through `tuber::` paths to `pub` items, which `ee/tests/boundary.rs` enforces. Holds WAL streaming replication (`ee/replication/`, design in `ee/docs/replication.md`): experimental, `--replication-listen` hidden from `--help`, warns at startup and on each replica connection. Its tests are the `ee_*` targets in `Cargo.toml`.
 - **`src/lib.rs`** - Library root, exports all modules.
 - **`src/server.rs`** - Tokio TCP server, accepts connections and dispatches to protocol handler.
-- **`src/protocol.rs`** - Beanstalkd text protocol parser and command dispatch. The protocol is line-based (`\r\n` terminated). See `tmp/prot.c` for the full C implementation. Includes tuber extensions: `idp:`, `grp:`, `aft:`, `con:` tags on `put`, `put-batch`, `reserve-mode`, `flush-tube`, `flush-buried`, and `touch-all`.
+- **`src/protocol.rs`** - Beanstalkd text protocol parser and command dispatch. The protocol is line-based (`\r\n` terminated). See `tmp/prot.c` for the full C implementation. Includes tuber extensions: `idp:`, `grp:`, `aft:`, `con:` tags on `put`, `put-batch`, `reserve-mode`, `reserve-meta`, `flush-tube`, `flush-buried`, and `touch-all`.
 - **`src/job.rs`** - Job struct and job storage (hash table). Jobs have states: Ready, Reserved, Buried, Delayed. Jobs are ordered by priority then ID. Includes fields for idempotency key, group, after-group, and concurrency key.
 - **`src/tube.rs`** - Named queues ("tubes"). Each tube has a ready queue (`ReadyQueue`: a priority heap, with `con:` jobs grouped by key so a reserve steps past a blocked key in one move), delay heap, buried list, and waiting connections list. Default tube is "default".
-- **`src/conn.rs`** - Per-connection state: current tube (`use`), watched tubes (`watch`), reserved jobs list, reserve mode (FIFO or weighted), and read/write buffers.
+- **`src/conn.rs`** - Per-connection state: current tube (`use`), watched tubes (`watch`), reserved jobs list, reserve mode (FIFO or weighted), whether `RESERVED` carries the job's stats (`reserve-meta`), and read/write buffers.
 - **`src/heap.rs`** - Binary min-heap used for ready queue (priority ordering), delay queue (deadline ordering), and connection timeouts.
 - **`src/shrink.rs`** - Gives back what a burst grew: once a second the tick shrinks the job, tube and group tables, the `con:` key maps, the set of tubes reserves are parked on, each tube's queues and `idp:` indexes, and the TOAST index, whichever is less than a quarter full (`ServerState::shrink_sparse_collections`).
 - **`src/wal.rs`** - Write-ahead log for persistence (optional, enabled with `-b`).
@@ -91,6 +91,7 @@ Standard beanstalkd commands: `put`, `reserve`, `reserve-with-timeout`, `reserve
 
 Tuber extensions beyond standard beanstalkd:
 - `reserve-mode <fifo|weighted|weighted-fair>` - switch between priority-first (`fifo`, the default), weighted-random, and weighted-random adjusted for each tube's processing time.
+- `reserve-meta <on|off>` - per connection, off by default: `RESERVED` lines (every reserve, and each job of a `RESERVED_BATCH`) carry the job's stats after `<bytes>` as `key=value` fields under `stats-job`'s names (`Job::reserve_meta`, built in `do_reserve_inner`), so a worker needn't ask `stats-job`. `docs/protocol.md` promises clients that no value holds a space and that fields come in no fixed order; a new field must keep both. Replies `RESERVE_META on|off`. Tags only when set. No WAL change: every field is already on the job.
 - `peek-reserved` - peek at the oldest reserved job in the current `use` tube. Returns `FOUND <id> <bytes>` or `NOT_FOUND`.
 - `flush-tube <tube>` - delete all jobs from a tube. Returns `FLUSHED <count>`.
 - `flush-buried <tube>` - delete all buried jobs from a tube, leaving ready/delayed/reserved jobs untouched. Returns `FLUSHED <count>`.

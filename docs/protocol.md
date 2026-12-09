@@ -168,7 +168,8 @@ Response: `USING <tube>\r\n`
 Reserve a job from watched tubes. Blocks until a job is available or timeout.
 
 Responses:
-- `RESERVED <id> <bytes>\r\n<body>\r\n`
+- `RESERVED <id> <bytes>\r\n<body>\r\n`, with the job's stats after
+  `<bytes>` once the connection has sent `reserve-meta on` (below).
 - `TIMED_OUT\r\n`
 - `DEADLINE_SOON\r\n` — the connection has a reserved job whose TTR is about to expire (see below).
 - `INTERNAL_ERROR\r\n` (`-b`), for one of two reasons:
@@ -185,7 +186,8 @@ Responses:
 Reserve a specific job by ID (regardless of tube).
 
 Responses:
-- `RESERVED <id> <bytes>\r\n<body>\r\n`
+- `RESERVED <id> <bytes>\r\n<body>\r\n`, with the job's stats as for
+  `reserve`.
 - `NOT_FOUND\r\n`
 - `INTERNAL_ERROR\r\n` — as for `reserve`, except that a job whose body
   can't be read stays where it was.
@@ -201,7 +203,8 @@ rather than polling in a loop.
 
 Responses:
 - `RESERVED_BATCH <n>\r\n`, then `<n>` blocks of
-  `RESERVED <id> <bytes>\r\n<body>\r\n`. `<n>` can be 0.
+  `RESERVED <id> <bytes>\r\n<body>\r\n`, each with its job's stats as for
+  `reserve`. `<n>` can be 0.
 - `DEADLINE_SOON\r\n` — only while waiting with a positive timeout, as for
   `reserve-with-timeout` (see below). It interrupts the wait to service a job
   already reserved; it isn't an answer to this command.
@@ -269,6 +272,45 @@ Response: `WATCHING <count>\r\n` or `NOT_IGNORED\r\n`
 Set reserve mode to `fifo` (the default), `weighted` or `weighted-fair`.
 
 Response: `USING <mode>\r\n` or `BAD_FORMAT\r\n`
+
+### reserve-meta \<on|off\>\r\n
+
+Put the job's stats on this connection's `RESERVED` lines, so a worker needn't
+ask `stats-job` which tube a job came from or how often it has been tried.
+Off until the connection sends `reserve-meta on`, so a beanstalkd client never
+sees them.
+
+Response: `RESERVE_META on\r\n` or `RESERVE_META off\r\n`, or `BAD_FORMAT\r\n`
+for anything else. beanstalkd, and a tuber without the command, answer
+`UNKNOWN_COMMAND`, so a client learns from the reply whether it will get the
+stats.
+
+Once it's on, every job handed over, by `reserve`, `reserve-with-timeout`,
+`reserve-job` or in a `RESERVED_BATCH`, carries `key=value` fields after the
+byte count:
+
+```
+RESERVED 42 5 tube=fetch pri=100 delay=0 ttr=120 age=31 reserves=3 timeouts=0 disconnects=0 releases=2 buries=0 kicks=0 group=import
+hello
+```
+
+- **The byte count is still the body's alone**, so the body is read as before.
+- **The keys and values are `stats-job`'s**, taken as the job is reserved, so
+  `reserves` includes this reserve. Every line has `tube`, `pri`, `delay`,
+  `ttr`, `age`, `reserves`, `timeouts`, `disconnects`, `releases`, `buries` and
+  `kicks`, and each tag the job was put with: `idempotency-key` and
+  `idempotency-ttl`, `group`, `after-group`, `concurrency-key` and
+  `concurrency-limit`. A tag the job doesn't have is left out.
+- **Split the line on spaces, then each field at its first `=`.** No key holds
+  a space or `=`, and no value holds a space. Today's values are numbers, tube
+  names and tag keys, which can't, and a field added later will keep to that:
+  a time, say, is sent as epoch seconds or `2026-12-09T05:02:12Z`.
+- **Find fields by key, not by position.** They come in no fixed order, and
+  more may be added. Ignore keys you don't know.
+- `disconnects` is kept in memory only, so it starts again at 0 when the server
+  restarts. With `-b`, the other counts and `age` survive a restart.
+- `delay` is the job's latest delay: the put's, or the last `release`'s. So on a
+  job's first reserve, `age - delay` is how long it waited for a worker.
 
 #### DEADLINE_SOON
 

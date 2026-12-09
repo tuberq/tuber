@@ -12,7 +12,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::body_store::BodyStore;
 use crate::conn::{ConnState, ReserveMode, WatchedTube};
 use crate::job::{BodyId, BodyRef, Job, JobExt, JobState, URGENT_THRESHOLD};
-use crate::protocol::{self, BatchJob, Command, MAX_DELETE_BATCH, Response};
+use crate::protocol::{self, BatchJob, Command, MAX_DELETE_BATCH, ReservedJob, Response};
 use crate::tube::{Cooldown, Tube, TubeStats};
 use crate::wal::{IdpTombstone, StateChangeReason, Wal, WalObserver};
 
@@ -294,6 +294,31 @@ const OP_TOUCH_ALL: usize = 28;
 const OP_PUT_BATCH: usize = 29;
 const OP_RESERVE_BATCH: usize = 30;
 const OP_DELETE_BATCH: usize = 31;
+const OP_RESERVE_META: usize = 32;
+
+/// Commands received, indexed by the `OP_*` constants: `stats`' `cmd-*`.
+/// A wrapper only because an array longer than 32 has no `Default`.
+#[derive(Debug)]
+struct OpCounts([u64; OP_RESERVE_META + 1]);
+
+impl Default for OpCounts {
+    fn default() -> Self {
+        OpCounts([0; OP_RESERVE_META + 1])
+    }
+}
+
+impl std::ops::Deref for OpCounts {
+    type Target = [u64];
+    fn deref(&self) -> &[u64] {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for OpCounts {
+    fn deref_mut(&mut self) -> &mut [u64] {
+        &mut self.0
+    }
+}
 
 /// Message from a connection task to the engine.
 struct EngineMsg {
@@ -348,7 +373,7 @@ struct GlobalStats {
     timeout_ct: u64,
     /// Jobs put back because the connection holding them closed.
     disconnect_ct: u64,
-    op_ct: [u64; 32],
+    op_ct: OpCounts,
     total_connections: u64,
     /// Number of times the tick-time drift detector observed a non-zero
     /// `total_job_bytes` while the live set (jobs + tombstones) was empty.
@@ -1476,6 +1501,13 @@ impl ServerState {
                 self.stats.op_ct[OP_RESERVE_MODE] += 1;
                 self.cmd_reserve_mode(conn_id, &mode)
             }
+            Command::ReserveMeta { on } => {
+                self.stats.op_ct[OP_RESERVE_META] += 1;
+                if let Some(conn) = self.conns.get_mut(&conn_id) {
+                    conn.reserve_meta = on;
+                }
+                Response::ReserveMeta(on)
+            }
             // Its jobs count as reserves, each as it's handed over, in
             // collect_batch: now, or when a parked batch is served.
             Command::ReserveBatch { count, timeout } => {
@@ -2330,6 +2362,7 @@ impl ServerState {
             StateChangeReason::Reserve,
         );
 
+        let mut wants_meta = false;
         if let Some(conn) = self.conns.get_mut(&conn_id) {
             conn.reserved_jobs.push(job_id);
             // The only event that can lower the connection's minimum deadline.
@@ -2337,9 +2370,15 @@ impl ServerState {
             // worse than no bound. See ConnState::min_deadline.
             let deadline = now + ttr;
             conn.min_deadline = conn.min_deadline.map(|m| m.min(deadline));
+            wants_meta = conn.reserve_meta;
         }
+        let meta = if wants_meta {
+            self.jobs.get(&job_id).map(|job| job.reserve_meta(now))
+        } else {
+            None
+        };
 
-        Response::Reserved { id: job_id, body }
+        Response::Reserved { id: job_id, body, meta }
     }
 
     fn cmd_reserve_mode(&mut self, conn_id: u64, mode: &str) -> Response {
@@ -3736,6 +3775,7 @@ impl ServerState {
              cmd-list-tubes-watched: {}\n\
              cmd-pause-tube: {}\n\
              cmd-reserve-mode: {}\n\
+             cmd-reserve-meta: {}\n\
              job-timeouts: {}\n\
              job-disconnects: {}\n\
              total-jobs: {}\n\
@@ -3834,6 +3874,7 @@ impl ServerState {
             self.stats.op_ct[OP_LIST_TUBES_WATCHED],
             self.stats.op_ct[OP_PAUSE_TUBE],
             self.stats.op_ct[OP_RESERVE_MODE],
+            self.stats.op_ct[OP_RESERVE_META],
             self.stats.timeout_ct,
             self.stats.disconnect_ct,
             self.stats.total_jobs_ct,
@@ -4365,16 +4406,16 @@ impl ServerState {
     /// (do_reserve does that, as for single `reserve`) and the batch returns
     /// what it has. Shared by the non-blocking `reserve-batch` path and
     /// blocking batch-waiter fulfilment.
-    fn collect_batch(&mut self, conn_id: u64, count: u32) -> (Vec<(u64, Vec<u8>)>, Option<Response>) {
-        let mut collected: Vec<(u64, Vec<u8>)> = Vec::new();
+    fn collect_batch(&mut self, conn_id: u64, count: u32) -> (Vec<ReservedJob>, Option<Response>) {
+        let mut collected: Vec<ReservedJob> = Vec::new();
         for _ in 0..count {
             let Some(jid) = self.find_next_ready_job(conn_id) else {
                 break;
             };
             match self.do_reserve(conn_id, jid) {
-                Response::Reserved { id, body } => {
+                Response::Reserved { id, body, meta } => {
                     self.stats.op_ct[OP_RESERVE] += 1;
-                    collected.push((id, body));
+                    collected.push(ReservedJob { id, body, meta });
                 }
                 // A body-store read failure is a real fault worth surfacing so
                 // batch clients don't mistake it for an empty queue. Any other

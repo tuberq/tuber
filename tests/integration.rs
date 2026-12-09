@@ -588,6 +588,65 @@ async fn test_reserve_mode_bad_format() {
     c.ckresp("BAD_FORMAT\r\n").await;
 }
 
+/// The fields go after the byte count, so the body is read as before. The
+/// line splits on spaces: tube names and tag keys can't hold one, or `=`.
+#[tokio::test]
+async fn test_reserve_meta() {
+    let srv = TestServer::start().await;
+    let mut c = srv.connect().await;
+    c.mustsend("reserve-meta on\r\n").await;
+    c.ckresp("RESERVE_META on\r\n").await;
+    c.mustsend("use fetch\r\nwatch fetch\r\n").await;
+    c.ckresp("USING fetch\r\n").await;
+    c.ckresp("WATCHING 2\r\n").await;
+    c.mustsend("put 100 0 120 5 grp:import\r\nhello\r\n").await;
+    c.ckresp("INSERTED 1\r\n").await;
+    c.mustsend("reserve\r\n").await;
+    c.ckresp(
+        "RESERVED 1 5 tube=fetch pri=100 delay=0 ttr=120 age=0 reserves=1 timeouts=0 \
+         disconnects=0 releases=0 buries=0 kicks=0 group=import\r\n",
+    )
+    .await;
+    c.ckresp("hello\r\n").await;
+
+    c.mustsend("release 1 100 0\r\nreserve-meta off\r\nreserve\r\n")
+        .await;
+    c.ckresp("RELEASED\r\n").await;
+    c.ckresp("RESERVE_META off\r\n").await;
+    c.ckresp("RESERVED 1 5\r\n").await;
+    c.ckresp("hello\r\n").await;
+}
+
+#[tokio::test]
+async fn test_reserve_meta_on_reserve_batch() {
+    let srv = TestServer::start().await;
+    let mut c = srv.connect().await;
+    c.mustsend("reserve-meta on\r\n").await;
+    c.ckresp("RESERVE_META on\r\n").await;
+    c.put_job(0, 0, 60, "a").await;
+    c.put_job(0, 0, 60, "b").await;
+    c.mustsend("reserve-batch 2\r\n").await;
+    c.ckresp("RESERVED_BATCH 2\r\n").await;
+    for (id, body) in [(1, "a"), (2, "b")] {
+        c.ckresp(&format!(
+            "RESERVED {id} 1 tube=default pri=0 delay=0 ttr=60 age=0 reserves=1 timeouts=0 \
+             disconnects=0 releases=0 buries=0 kicks=0\r\n"
+        ))
+        .await;
+        c.ckresp(&format!("{body}\r\n")).await;
+    }
+}
+
+#[tokio::test]
+async fn test_reserve_meta_bad_format() {
+    let srv = TestServer::start().await;
+    let mut c = srv.connect().await;
+    c.mustsend("reserve-meta yes\r\n").await;
+    c.ckresp("BAD_FORMAT\r\n").await;
+    c.mustsend("reserve-meta\r\n").await;
+    c.ckresp("UNKNOWN_COMMAND\r\n").await;
+}
+
 #[tokio::test]
 async fn test_watch_with_weight() {
     let srv = TestServer::start().await;

@@ -37,6 +37,9 @@ pub struct ConnState {
     watched_at: HashMap<String, u64>,
     next_watch_key: u64,
     pub reserve_mode: ReserveMode,
+    /// Set by `reserve-meta on`: this connection's `RESERVED` lines carry
+    /// the job's stats (`Job::reserve_meta`).
+    pub reserve_meta: bool,
     pub conn_type: u8,
     pub reserved_jobs: Vec<u64>,
     /// Cached *lower bound* on the deadline of every job in `reserved_jobs`.
@@ -68,6 +71,7 @@ impl ConnState {
             watched_at: HashMap::new(),
             next_watch_key: 0,
             reserve_mode: ReserveMode::Fifo,
+            reserve_meta: false,
             conn_type: 0,
             reserved_jobs: Vec::new(),
             min_deadline: None,

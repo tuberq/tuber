@@ -328,6 +328,49 @@ impl Job {
         (self.priority, self.id)
     }
 
+    /// The fields a `RESERVED` line carries after its byte count, for a
+    /// connection that sent `reserve-meta on`: `key=value`, space-separated,
+    /// under `stats-job`'s names and with its values, taken at `now`. Each tag
+    /// follows the counts only when the job has it. Tube names and tag keys
+    /// can't hold a space or `=` (`protocol::is_valid_name_byte`), so a client
+    /// splits the line on spaces, then each field at its first `=`, and finds
+    /// a field by its key. `docs/protocol.md` promises that no key holds a
+    /// space or `=`, no value a space, and that the order isn't fixed: a field
+    /// added here must keep to that.
+    pub fn reserve_meta(&self, now: Instant) -> String {
+        use std::fmt::Write;
+        let mut meta = String::with_capacity(128);
+        let _ = write!(
+            meta,
+            "tube={} pri={} delay={} ttr={} age={} reserves={} timeouts={} disconnects={} \
+             releases={} buries={} kicks={}",
+            self.tube_name,
+            self.priority,
+            self.delay.as_secs(),
+            self.ttr.as_secs(),
+            now.duration_since(self.created_at).as_secs(),
+            self.reserve_ct,
+            self.timeout_ct,
+            self.disconnect_ct,
+            self.release_ct,
+            self.bury_ct,
+            self.kick_ct,
+        );
+        if let Some((key, ttl)) = self.idempotency_key() {
+            let _ = write!(meta, " idempotency-key={key} idempotency-ttl={ttl}");
+        }
+        if let Some(group) = self.group() {
+            let _ = write!(meta, " group={group}");
+        }
+        if let Some(after) = self.after_group() {
+            let _ = write!(meta, " after-group={after}");
+        }
+        if let Some((key, limit)) = self.concurrency_key() {
+            let _ = write!(meta, " concurrency-key={key} concurrency-limit={limit}");
+        }
+        meta
+    }
+
     // --- extension-key accessors (see the `ext` field comment) ---
 
     pub fn idempotency_key(&self) -> Option<&(String, u32)> {
