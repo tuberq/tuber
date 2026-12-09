@@ -32,7 +32,8 @@ pub const REFUSES: i32 = 1;
 /// Exit status: it would lose data, or refuses to start because of damage
 /// that the way past (`--wal-skip-corrupt`) would lose.
 pub const LOSES_DATA: i32 = 2;
-/// Exit status: the check itself couldn't run.
+/// Exit status: the check itself couldn't run, a usage error included
+/// (`cli::run`), since clap's usual 2 would read as `LOSES_DATA`.
 pub const COULD_NOT_CHECK: i32 = 3;
 
 /// The `check` subcommand's flags. Those that change what a start does are

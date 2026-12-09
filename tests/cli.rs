@@ -347,3 +347,26 @@ fn metrics_listen_keeps_metrics_off_the_protocol_address() {
     let seen = metrics_answer_on("127.0.0.2", mport, &[], &["127.0.0.2", "127.0.0.1"]);
     assert_eq!(seen, [true, false], "on 127.0.0.2, not on 127.0.0.1");
 }
+
+/// `tuber check` exits 2 for "would lose data", so a usage error, which
+/// clap exits 2 for, exits 3 there: the check couldn't run. Help is still 0,
+/// and other subcommands keep clap's 2.
+#[test]
+fn check_usage_errors_exit_3_not_would_lose_data() {
+    let run = |args: &[&str]| {
+        let mut cmd = Command::new(bin());
+        cmd.args(args).stdout(Stdio::null()).stderr(Stdio::null());
+        for e in PERSIST_ENVS {
+            cmd.env_remove(e);
+        }
+        cmd.status().unwrap().code()
+    };
+    assert_eq!(
+        run(&["check", "-b", "/nonexistent"]),
+        Some(3),
+        "no --scratch"
+    );
+    assert_eq!(run(&["check", "--no-such-flag"]), Some(3));
+    assert_eq!(run(&["check", "--help"]), Some(0));
+    assert_eq!(run(&["server", "--no-such-flag"]), Some(2));
+}

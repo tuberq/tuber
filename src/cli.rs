@@ -386,7 +386,15 @@ where
     F: FnOnce(&ArgMatches, &mut ServerConfig) -> Result<(), HookError>,
 {
     alias_deprecated_env();
-    let matches = customize(command()).get_matches();
+    let matches = customize(command()).try_get_matches().unwrap_or_else(|e| {
+        // `check` exits 2 for "would lose data", which clap exits with
+        // for a usage error. There the check couldn't run: 3.
+        if e.use_stderr() && std::env::args_os().nth(1).is_some_and(|a| a == "check") {
+            let _ = e.print();
+            std::process::exit(crate::cmd_check::COULD_NOT_CHECK);
+        }
+        e.exit()
+    });
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
