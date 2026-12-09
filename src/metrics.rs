@@ -673,8 +673,56 @@ async fn gather_metrics(beanstalk_addr: &str) -> io::Result<String> {
     }
 
     schedule_metrics(&mut client, &mut out).await?;
+    con_metrics(&mut client, &mut out).await?;
 
     Ok(out)
+}
+
+/// Per-key metrics for the `con:` keys with settings, from `list-cons` and
+/// `stats-con`. Only those: a key named by jobs alone may be one of many
+/// (`con:user-<id>`), and a series each would swamp the scrape.
+async fn con_metrics(client: &mut TuberClient, out: &mut String) -> io::Result<()> {
+    let keys = client.list_cons().await?;
+    if keys.is_empty() {
+        return Ok(());
+    }
+    const FAMILIES: [(&str, &str, &str); 4] = [
+        ("tuber_con_limit", "limit", "The con: key's limit in force"),
+        (
+            "tuber_con_interval_seconds",
+            "interval",
+            "The con: key's interval between starts, 0 for none",
+        ),
+        ("tuber_con_running_jobs", "running", "The con: key's reserved jobs"),
+        ("tuber_con_ready_jobs", "ready", "The con: key's ready jobs"),
+    ];
+    let mut samples: [String; 4] = Default::default();
+    for key in &keys {
+        // Gone since list-cons: skip it.
+        let Ok(yaml) = client.stats_con(key).await else {
+            continue;
+        };
+        let cs = parse_yaml_map(&yaml);
+        let label = format!("key=\"{}\"", escape_label(key));
+        for ((metric, field, _), buf) in FAMILIES.iter().zip(&mut samples) {
+            let Some(val) = cs.get(field) else {
+                continue;
+            };
+            if *field == "interval" {
+                let ms: u64 = val.parse().unwrap_or(0);
+                let secs = ms as f64 / 1000.0;
+                buf.push_str(&format!("{metric}{{{label}}} {secs}\n"));
+            } else {
+                buf.push_str(&format!("{metric}{{{label}}} {val}\n"));
+            }
+        }
+    }
+    for ((metric, _, help), buf) in FAMILIES.iter().zip(&samples) {
+        out.push_str(&format!("# HELP {metric} {help}\n# TYPE {metric} gauge\n"));
+        out.push_str(buf);
+        out.push('\n');
+    }
+    Ok(())
 }
 
 /// Per-entry schedule metrics, from `list-schedules` and `stats-schedule`.

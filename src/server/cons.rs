@@ -49,11 +49,13 @@ impl ServerState {
         Response::Ok(yaml.into_bytes())
     }
 
-    /// The keys with settings.
+    /// The keys with settings. Bare, as `list-tubes` and `list-schedules`
+    /// are, for the readers of those (`client::parse_yaml_list`); a key holds
+    /// only the characters a tube name may.
     pub(super) fn cmd_list_cons(&self) -> Response {
         let mut yaml = "---\n".to_string();
         for (key, _) in self.cons.iter().filter(|(_, k)| k.has_settings()) {
-            yaml.push_str(&format!("- {}\n", Quoted(key)));
+            yaml.push_str(&format!("- {key}\n"));
         }
         Response::Ok(yaml.into_bytes())
     }

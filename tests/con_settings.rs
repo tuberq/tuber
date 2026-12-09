@@ -503,10 +503,52 @@ async fn stats_con_and_list_cons() {
     let body = c.read_ok_body().await;
     let mut keys: Vec<&str> = body.lines().filter_map(|l| l.strip_prefix("- ")).collect();
     keys.sort();
-    assert_eq!(keys, ["\"api\"", "\"zed\""], "{body}");
+    assert_eq!(keys, ["api", "zed"], "{body}");
 
     // Cleared, a key with nothing left has no stats.
     c.ck("con-set zed interval=-", "CON_SET limit=1 interval=0").await;
     c.ck("stats-con zed", "NOT_FOUND").await;
     c.ck("stats-con -bad", "BAD_FORMAT").await;
+}
+
+async fn scrape(port: u16) -> String {
+    let ml = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mport = ml.local_addr().unwrap().port();
+    tokio::spawn(tuber::metrics::serve_with_listener(
+        ml,
+        format!("127.0.0.1:{port}"),
+    ));
+    let mut s = TcpStream::connect(("127.0.0.1", mport)).await.unwrap();
+    s.write_all(b"GET /metrics HTTP/1.1\r\nHost: t\r\n\r\n")
+        .await
+        .unwrap();
+    let mut resp = Vec::new();
+    s.read_to_end(&mut resp).await.unwrap();
+    let resp = String::from_utf8(resp).unwrap();
+    resp.split_once("\r\n\r\n").unwrap().1.to_string()
+}
+
+/// Metrics for the keys with settings, and only those.
+#[tokio::test]
+async fn metrics_show_keys_with_settings() {
+    let srv = TestServer::start().await;
+    let mut c = srv.connect().await;
+    c.ck("con-set api limit=3 interval=1500", "CON_SET limit=3 interval=1500").await;
+    for _ in 0..3 {
+        c.put(0, "con:api").await;
+    }
+    c.put(0, "con:user-42").await;
+    c.reserve_now().await.unwrap();
+
+    let body = scrape(srv.port).await;
+    for line in [
+        "# TYPE tuber_con_limit gauge",
+        "tuber_con_limit{key=\"api\"} 3",
+        "tuber_con_interval_seconds{key=\"api\"} 1.5",
+        "tuber_con_running_jobs{key=\"api\"} 1",
+        "tuber_con_ready_jobs{key=\"api\"} 2",
+    ] {
+        assert!(body.lines().any(|l| l == line), "no {line:?} in\n{body}");
+    }
+    assert!(!body.contains("user-42"), "a key with no settings:\n{body}");
 }
