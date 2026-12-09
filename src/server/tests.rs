@@ -5961,3 +5961,48 @@ fn stats_counts_reserve_meta() {
     let yaml = String::from_utf8(data).unwrap();
     assert!(yaml.contains("\ncmd-reserve-meta: 2\n"), "yaml:\n{yaml}");
 }
+
+fn con_set_cmd(key: &str, limit: Setting<u32>, interval: Setting<Duration>) -> Command {
+    Command::ConSet(ConSet {
+        key: key.into(),
+        limit,
+        interval,
+        if_limit: None,
+        if_interval: None,
+    })
+}
+
+/// The engine's timer is set for the key's last start plus its interval,
+/// and only while a reserve is parked: with none, nothing needs waking.
+#[test]
+fn con_wake_is_the_last_start_plus_the_interval() {
+    let mut s = make_state();
+    let c = register(&mut s);
+    let interval = Duration::from_millis(100);
+    let set = con_set_cmd("k", Setting::Set(2), Setting::Set(interval));
+    s.handle_command(c, set, None);
+    for body in [b"a", b"b"] {
+        s.handle_command(c, put_con_cmd(0, 60, 1, "k", 1), Some(body.to_vec()));
+    }
+    assert!(reserve_now(&mut s, c).is_some());
+    let started = s.cons.get("k").unwrap().last_start.unwrap();
+    assert_eq!(s.cons.next_wake(), Some(started + interval));
+    assert_eq!(s.next_con_wake(), None, "no reserve is parked");
+
+    let worker = register(&mut s);
+    assert_eq!(reserve_now(&mut s, worker), None, "the key is in its interval");
+    let (tx, mut rx) = oneshot::channel();
+    s.add_waiter(worker, tx, None, None);
+    assert_eq!(s.next_con_wake(), Some(started + interval));
+
+    // A wake before the interval ends leaves the reserve parked.
+    s.con_wake();
+    if Instant::now() < started + interval {
+        assert!(rx.try_recv().is_err(), "served before the interval ended");
+    }
+
+    std::thread::sleep((started + interval).saturating_duration_since(Instant::now()));
+    s.con_wake();
+    assert!(matches!(rx.try_recv(), Ok(Response::Reserved { .. })));
+    assert_eq!(s.next_con_wake(), None, "nothing is parked now");
+}

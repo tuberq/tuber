@@ -5434,6 +5434,22 @@ const MAX_BATCH: usize = 512;
 
 /// What an ack counts toward [`MAX_BATCH`]: a `put-batch` reply its jobs,
 /// anything else one.
+/// Send the `RESERVED` replies a reserve woken outside a command deferred in
+/// strict mode (by a tick's TTR expiry or delay promotion, or an interval's
+/// end), fsyncing first so the worker can't hold a job the WAL hasn't
+/// persisted. On fsync failure they get INTERNAL_ERROR instead, rather than
+/// a RESERVED the client can't rely on. Whether there were any.
+fn send_deferred_replies(state: &mut ServerState) -> bool {
+    if state.deferred_replies.is_empty() {
+        return false;
+    }
+    let ok = state.sync_wal();
+    for (tx, r) in state.deferred_replies.drain(..) {
+        let _ = tx.send(if ok { r } else { Response::InternalError });
+    }
+    true
+}
+
 fn ack_weight(resp: &Response) -> usize {
     match resp {
         Response::InsertedBatch(rs) => rs.len().max(1),
@@ -5710,6 +5726,12 @@ async fn serve(listener: TcpListener, mut state: ServerState, max_job_size: u32)
     //     contract as pre-Phase-8.
     let engine_handle = tokio::spawn(async move {
         let mut tick_interval = tokio::time::interval(tick_period);
+        // Wakes the engine when a `con:` key's interval ends while a reserve
+        // is parked (`next_con_wake`). One timer, moved only when the soonest
+        // wake changes, not a new one per message.
+        let con_timer = tokio::time::sleep(Duration::ZERO);
+        tokio::pin!(con_timer);
+        let mut con_timer_at: Option<Instant> = None;
         let mut sigusr1 =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())
                 .expect("failed to register SIGUSR1 handler");
@@ -5717,6 +5739,13 @@ async fn serve(listener: TcpListener, mut state: ServerState, max_job_size: u32)
             Vec::with_capacity(MAX_BATCH);
 
         loop {
+            let wake = state.next_con_wake();
+            if wake != con_timer_at {
+                if let Some(at) = wake {
+                    con_timer.as_mut().reset(tokio::time::Instant::from_std(at));
+                }
+                con_timer_at = wake;
+            }
             tokio::select! {
                 msg = engine_rx.recv() => {
                     let Some(msg) = msg else { break };
@@ -5788,22 +5817,18 @@ async fn serve(listener: TcpListener, mut state: ServerState, max_job_size: u32)
                     // SLA backstop. state.tick() can dirty the WAL via TTR
                     // expiry; pending is always empty here because the recv
                     // arm flushes its own before yielding.
-                    if !state.deferred_replies.is_empty() {
-                        // A tick-driven reserve (TTR expiry or delay promotion
-                        // woke a parked consumer) deferred its RESERVED ack in
-                        // strict mode; fsync before releasing it so the consumer
-                        // can't hold a job the WAL hasn't yet persisted. On fsync
-                        // failure send INTERNAL_ERROR rather than a RESERVED the
-                        // client can't durably rely on.
-                        let ok = state.sync_wal();
-                        for (tx, r) in state.deferred_replies.drain(..) {
-                            let _ = tx.send(if ok { r } else { Response::InternalError });
-                        }
-                    } else if state.wal_sync_due() {
+                    if !send_deferred_replies(&mut state) && state.wal_sync_due() {
                         // Backstop fsync only; acks were already sent
                         // (Immediate) in relaxed mode, so the return is moot.
                         let _ = state.sync_wal();
                     }
+                }
+                _ = &mut con_timer, if con_timer_at.is_some() => {
+                    // A finished timer stays ready: disarm it until the loop
+                    // sets the next wake.
+                    con_timer_at = None;
+                    state.con_wake();
+                    send_deferred_replies(&mut state);
                 }
                 _ = sigusr1.recv() => {
                     tracing::info!("received SIGUSR1, entering drain mode");

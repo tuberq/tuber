@@ -192,6 +192,10 @@ impl ServerState {
         // defined on, not on `Instant`.
         self.fire_due_schedules(jiff::Timestamp::now());
 
+        // Drop the interval wakes that came due with no reserve parked to
+        // take them; this pass serves any that are.
+        self.cons.take_due(now);
+
         // Try to fulfill remaining waiters with newly ready jobs
         self.process_queue();
 

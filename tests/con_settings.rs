@@ -316,7 +316,6 @@ async fn interval_spaces_a_keys_starts_and_holds_up_nothing_else() {
 /// With only the 100 ms tick, a start comes up to 100 ms late; five starts in
 /// a row each within 40 ms of their time would happen about 1% of the time.
 #[tokio::test]
-#[ignore = "needs the engine's interval timer"]
 async fn interval_wakes_a_parked_reserve_on_time() {
     let srv = TestServer::start().await;
     let mut c = srv.connect().await;

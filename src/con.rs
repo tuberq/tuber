@@ -7,7 +7,8 @@
 //! starts of the key's jobs, measured from the last. They're held in memory
 //! only: a restart loses them, and the jobs' `:N` apply again.
 
-use std::collections::{BTreeMap, HashMap};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::time::{Duration, Instant};
 
 use crate::job::Job;
@@ -138,6 +139,12 @@ pub struct ConKeys {
     running_keys: usize,
     /// Keys with a setting, held to `MAX_SETTINGS`.
     with_settings: usize,
+    /// When keys' intervals end, soonest first, for the engine's timer
+    /// (`next_wake`). Every key waiting out an interval has an entry at its
+    /// next start. A later change can leave an entry with no key waiting on
+    /// it, which costs one needless pass over the parked reserves when it
+    /// comes due; `push_wake` rebuilds the heap before those pile up.
+    wakes: BinaryHeap<Reverse<Instant>>,
 }
 
 impl ConKeys {
@@ -223,8 +230,8 @@ impl ConKeys {
     }
 
     /// A job with `key` was reserved at `now`. Its interval, if it has one,
-    /// runs from here: the next start this returns.
-    pub fn acquire(&mut self, key: &str, now: Instant) -> Option<Instant> {
+    /// runs from here.
+    pub fn acquire(&mut self, key: &str, now: Instant) {
         if let Some(k) = self.keys.get_mut(key) {
             k.running += 1;
             if k.running == 1 {
@@ -232,7 +239,9 @@ impl ConKeys {
             }
             if k.interval.is_some() {
                 k.last_start = Some(now);
-                return k.next_start();
+                if let Some(at) = k.next_start() {
+                    self.push_wake(at);
+                }
             }
         } else {
             self.keys.insert(
@@ -244,7 +253,6 @@ impl ConKeys {
             );
             self.running_keys += 1;
         }
-        None
     }
 
     /// A reservation of a job with `key` ended.
@@ -306,6 +314,10 @@ impl ConKeys {
             k.last_start = None;
         }
         let (limit, interval) = in_force(k);
+        // A changed interval moves the key's next start, earlier or later.
+        if let Some(at) = k.next_start() {
+            self.push_wake(at);
+        }
         match (had_settings, has_settings) {
             (false, true) => self.with_settings += 1,
             (true, false) => self.with_settings -= 1,
@@ -313,6 +325,38 @@ impl ConKeys {
         }
         self.remove_if_idle(&cs.key);
         SetOutcome::Set { limit, interval }
+    }
+
+    /// When the soonest interval ends, if any key is waiting one out.
+    pub fn next_wake(&self) -> Option<Instant> {
+        self.wakes.peek().map(|&Reverse(at)| at)
+    }
+
+    /// Drop the wakes due by `now`: whether there were any, so that a parked
+    /// reserve may now start.
+    pub fn take_due(&mut self, now: Instant) -> bool {
+        let mut due = false;
+        while self.wakes.peek().is_some_and(|&Reverse(at)| at <= now) {
+            self.wakes.pop();
+            due = true;
+        }
+        due
+    }
+
+    /// Wake the engine at `at`. Once stale entries outnumber the keys that
+    /// could be waiting, as a run of `con-set`s on one key would leave, the
+    /// heap is rebuilt from the keys' next starts, so it never holds more
+    /// than about twice the keys with settings.
+    fn push_wake(&mut self, at: Instant) {
+        self.wakes.push(Reverse(at));
+        if self.wakes.len() > 2 * self.with_settings + 64 {
+            self.wakes = self
+                .keys
+                .values()
+                .filter_map(ConKey::next_start)
+                .map(Reverse)
+                .collect();
+        }
     }
 
     fn remove_if_idle(&mut self, key: &str) {
@@ -343,7 +387,9 @@ mod tests {
         cons.set(&set("k", Setting::Set(2), Setting::Set(interval)));
         let t0 = Instant::now();
         assert!(!cons.blocked("k", 1, t0));
-        assert_eq!(cons.acquire("k", t0), Some(t0 + interval), "the next start");
+        assert_eq!(cons.next_wake(), None);
+        cons.acquire("k", t0);
+        assert_eq!(cons.next_wake(), Some(t0 + interval), "the next start");
         assert!(cons.blocked("k", 1, t0 + Duration::from_millis(499)));
         assert!(!cons.blocked("k", 1, t0 + interval));
 
@@ -358,6 +404,12 @@ mod tests {
             cons.get("k").unwrap().next_start(),
             Some(t0 + Duration::from_millis(100))
         );
+        assert_eq!(cons.next_wake(), Some(t0 + Duration::from_millis(100)));
+        assert!(!cons.take_due(t0 + Duration::from_millis(99)));
+        assert!(cons.take_due(t0 + Duration::from_millis(100)));
+        assert_eq!(cons.next_wake(), Some(t0 + interval), "the stale one");
+        assert!(cons.take_due(t0 + interval));
+        assert_eq!(cons.next_wake(), None);
 
         // Cleared, the start is forgotten.
         cons.set(&set("k", Setting::Keep, Setting::Clear));
@@ -375,6 +427,25 @@ mod tests {
         cons.acquire("k", t0);
         assert!(cons.blocked("k", 1, t0 - Duration::from_secs(1)));
         assert_eq!(cons.get("k").unwrap().interval_left(t0), MAX_INTERVAL);
+    }
+
+    /// A run of `con-set`s on one key leaves stale wakes behind; the heap is
+    /// rebuilt before they pile up.
+    #[test]
+    fn wakes_stay_bounded() {
+        let mut cons = ConKeys::default();
+        cons.set(&set("k", Setting::Set(1), Setting::Set(MAX_INTERVAL)));
+        let t0 = Instant::now();
+        cons.acquire("k", t0);
+        for i in 1..10_000u64 {
+            let interval = Setting::Set(Duration::from_millis(1000 + i));
+            cons.set(&set("k", Setting::Keep, interval));
+        }
+        assert!(cons.wakes.len() <= 2 + 64, "{} wakes", cons.wakes.len());
+        // Stale entries may come first; the key's own is still there.
+        let next = cons.get("k").unwrap().next_start().unwrap();
+        assert!(cons.wakes.iter().any(|&Reverse(at)| at == next));
+        assert!(cons.next_wake().unwrap() <= next);
     }
 
     #[test]
