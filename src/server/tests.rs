@@ -3218,7 +3218,7 @@ fn test_reserve_batch_partial_wins_over_body_store_error() {
     match resp {
         Response::ReservedBatch(jobs) => {
             assert_eq!(jobs.len(), 1, "only the healthy job should be returned");
-            assert_eq!(jobs[0].0, 1);
+            assert_eq!(jobs[0].id, 1);
         }
         other => panic!("expected RESERVED_BATCH with one job, got {other:?}"),
     }
@@ -4705,7 +4705,11 @@ fn a_large_response_does_not_leave_its_buffer_behind() {
     let mut buf = Vec::with_capacity(256);
     let mut wire = Vec::new();
     let body = vec![b'x'; 1024 * 1024];
-    let resp = Response::ReservedBatch(vec![(1, body.clone(), None)]);
+    let resp = Response::ReservedBatch(vec![ReservedJob {
+        id: 1,
+        body: body.clone(),
+        meta: None,
+    }]);
     rt.block_on(send_response(&mut wire, &mut buf, &resp)).unwrap();
 
     assert_eq!(&wire[wire.len() - body.len() - 2..wire.len() - 2], &body[..]);
@@ -5534,7 +5538,7 @@ fn put_batch_fills_a_waiting_reserve_batch() {
     match rx.try_recv() {
         Ok(Response::ReservedBatch(got)) => {
             assert_eq!(
-                got.iter().map(|(id, ..)| *id).collect::<Vec<_>>(),
+                got.iter().map(|job| job.id).collect::<Vec<_>>(),
                 [1, 2, 3]
             );
         }
@@ -5850,9 +5854,10 @@ fn reserve_meta_goes_on_every_job_of_a_reserve_batch() {
     ) {
         Response::ReservedBatch(jobs) => {
             assert_eq!(jobs.len(), 2);
-            for (_, _, meta) in &jobs {
+            for job in &jobs {
                 assert!(
-                    meta.as_deref()
+                    job.meta
+                        .as_deref()
                         .is_some_and(|m| m.starts_with("tube=default ")),
                     "{jobs:?}"
                 );
@@ -5884,7 +5889,7 @@ fn reserve_meta_goes_on_a_parked_reserve_s_job() {
             assert_eq!(jobs.len(), 1);
             assert!(
                 jobs[0]
-                    .2
+                    .meta
                     .as_deref()
                     .is_some_and(|m| m.starts_with("tube=default "))
             );

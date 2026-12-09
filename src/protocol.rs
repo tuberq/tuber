@@ -152,9 +152,14 @@ pub struct BatchJob {
     pub body: Vec<u8>,
 }
 
-/// One job of a `RESERVED_BATCH`: as `Response::Reserved`, its id, body
-/// and fields.
-pub type ReservedJob = (u64, Vec<u8>, Option<String>);
+/// One job of a `RESERVED_BATCH`, holding what `Response::Reserved` does.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReservedJob {
+    pub id: u64,
+    pub body: Vec<u8>,
+    /// As `Response::Reserved`'s.
+    pub meta: Option<String>,
+}
 
 /// Responses sent back to the client.
 #[derive(Debug, Clone, PartialEq)]
@@ -264,9 +269,9 @@ impl Response {
             Response::NotIgnored => buf.extend_from_slice(b"NOT_IGNORED\r\n"),
             Response::ReservedBatch(jobs) => {
                 let _ = write!(buf, "RESERVED_BATCH {}\r\n", jobs.len());
-                for (id, body, meta) in jobs {
-                    write_job_line(buf, "RESERVED", *id, body.len(), meta.as_deref());
-                    buf.extend_from_slice(body);
+                for job in jobs {
+                    write_job_line(buf, "RESERVED", job.id, job.body.len(), job.meta.as_deref());
+                    buf.extend_from_slice(&job.body);
                     buf.extend_from_slice(b"\r\n");
                 }
             }
@@ -1661,11 +1666,19 @@ mod tests {
         assert!(parse_command("reserve-batch 5 10 1").is_err());
     }
 
+    fn reserved(id: u64, body: &[u8], meta: Option<&str>) -> ReservedJob {
+        ReservedJob {
+            id,
+            body: body.to_vec(),
+            meta: meta.map(Into::into),
+        }
+    }
+
     #[test]
     fn test_response_reserved_batch_serialize() {
         let resp = Response::ReservedBatch(vec![
-            (1, b"hello".to_vec(), None),
-            (2, b"world".to_vec(), None),
+            reserved(1, b"hello", None),
+            reserved(2, b"world", None),
         ]);
         let out = resp.serialize();
         let expected = b"RESERVED_BATCH 2\r\nRESERVED 1 5\r\nhello\r\nRESERVED 2 5\r\nworld\r\n";
@@ -1682,8 +1695,8 @@ mod tests {
         };
         assert_eq!(resp.serialize(), b"RESERVED 1 5 tube=a pri=0\r\nhello\r\n");
         let resp = Response::ReservedBatch(vec![
-            (1, b"hello".to_vec(), Some("tube=a".into())),
-            (2, b"world".to_vec(), Some("tube=b".into())),
+            reserved(1, b"hello", Some("tube=a")),
+            reserved(2, b"world", Some("tube=b")),
         ]);
         assert_eq!(
             resp.serialize(),

@@ -1229,6 +1229,14 @@ fn deserialize_full_job(data: &[u8], version: u32) -> Result<(WalRecord, usize),
     let delay = Duration::from_nanos(delay_nanos);
     let ttr = Duration::from_nanos(ttr_nanos);
     let now = Instant::now();
+    // How long ago the job was put, by the wall clock the record keeps. The
+    // job's age and its remaining delay both count from then, from the same
+    // `now`, so a delayed job still becomes ready `delay` after its put.
+    let now_epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(created_at_epoch);
+    let since_put = Duration::from_secs(now_epoch.saturating_sub(created_at_epoch));
 
     let (replay_state, deadline_at) = match state {
         // Reserved jobs replay as Ready
@@ -1237,17 +1245,14 @@ fn deserialize_full_job(data: &[u8], version: u32) -> Result<(WalRecord, usize),
             // Replay with the *remaining* delay, not the full original delay,
             // so a delayed job doesn't reset its countdown on every restart
             // (a 1h-delay job restarted at t=59m would otherwise wait another
-            // full hour). For an initial delayed put, created_at_epoch is when
-            // the delay started; subtract the elapsed wall-clock. A later
-            // release/kick-to-delayed is superseded on replay by its v7
-            // StateChange record, which carries its own change_epoch_secs — see
-            // the StateChange replay arm.
-            let now_epoch = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(created_at_epoch);
-            let elapsed = Duration::from_secs(now_epoch.saturating_sub(created_at_epoch));
-            (JobState::Delayed, Some(now + delay.saturating_sub(elapsed)))
+            // full hour). For an initial delayed put, the delay started at the
+            // put. A later release/kick-to-delayed is superseded on replay by
+            // its v7 StateChange record, which carries its own
+            // change_epoch_secs — see the StateChange replay arm.
+            (
+                JobState::Delayed,
+                Some(now + delay.saturating_sub(since_put)),
+            )
         }
         _ => (state, None),
     };
@@ -1261,6 +1266,11 @@ fn deserialize_full_job(data: &[u8], version: u32) -> Result<(WalRecord, usize),
     job.state = replay_state;
     job.deadline_at = deadline_at;
     job.created_at_epoch = created_at_epoch;
+    // `age` counts from the put, not from this replay (`stats-job`,
+    // `stats-tube`'s oldest ages, `reserve-meta`). An Instant can't reach back
+    // past its clock's start, the boot on macOS, so a job older than that
+    // counts its age from now.
+    job.created_at = now.checked_sub(since_put).unwrap_or(now);
     job.reserve_ct = reserve_ct;
     job.timeout_ct = timeout_ct;
     job.release_ct = release_ct;
@@ -3214,6 +3224,45 @@ mod tests {
             ));
         } else {
             panic!("expected FullJob");
+        }
+    }
+
+    /// A replayed job's age counts from its put, not from the replay, so
+    /// `stats-job`, `stats-tube` and `reserve-meta` give the right age after a
+    /// restart. A job still delayed becomes ready `delay` after its put, so on
+    /// its first reserve `age - delay` can't be below 0.
+    #[test]
+    fn test_replayed_job_keeps_its_age() {
+        let now_epoch = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        // Ready; delayed past its delay; still delayed (put 500 s ago, 600 s).
+        for (delay, put_ago) in [(0, 3600), (60, 3600), (600, 500)] {
+            let mut job = Job::new(
+                1,
+                0,
+                Duration::from_secs(delay),
+                Duration::from_secs(30),
+                Vec::new(),
+                "t".to_string(),
+            );
+            job.body = BodyRef::new_inline(b"x".to_vec());
+            job.created_at_epoch = now_epoch - put_ago;
+            let record = serialize_full_job(&job);
+            let (WalRecord::FullJob(j), _) = deserialize_record(&record, WAL_VERSION).unwrap()
+            else {
+                panic!("expected FullJob");
+            };
+            let age = Instant::now().duration_since(j.created_at).as_secs();
+            assert!(
+                (put_ago - 1..=put_ago + 1).contains(&age),
+                "delay {delay}: age {age}, put {put_ago} s ago"
+            );
+            if put_ago < delay {
+                let ready_after_put = j.deadline_at.unwrap().duration_since(j.created_at);
+                assert_eq!(ready_after_put, Duration::from_secs(delay));
+            }
         }
     }
 

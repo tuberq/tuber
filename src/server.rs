@@ -4415,7 +4415,7 @@ impl ServerState {
             match self.do_reserve(conn_id, jid) {
                 Response::Reserved { id, body, meta } => {
                     self.stats.op_ct[OP_RESERVE] += 1;
-                    collected.push((id, body, meta));
+                    collected.push(ReservedJob { id, body, meta });
                 }
                 // A body-store read failure is a real fault worth surfacing so
                 // batch clients don't mistake it for an empty queue. Any other
