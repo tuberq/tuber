@@ -47,8 +47,8 @@ Returns server-wide statistics in YAML format.
 Each is the cumulative count since server start:
 
 `cmd-put`, `cmd-put-batch`, `cmd-reserve`, `cmd-reserve-with-timeout`,
-`cmd-reserve-batch`, `cmd-reserve-mode`, `cmd-delete`, `cmd-delete-batch`,
-`cmd-release`, `cmd-bury`, `cmd-kick`, `cmd-touch`,
+`cmd-reserve-batch`, `cmd-reserve-mode`, `cmd-reserve-meta`, `cmd-delete`,
+`cmd-delete-batch`, `cmd-release`, `cmd-bury`, `cmd-kick`, `cmd-touch`,
 `cmd-touch-all`, `cmd-use`, `cmd-watch`, `cmd-ignore`,
 `cmd-stats`, `cmd-stats-job`, `cmd-stats-tube`,
 `cmd-peek`, `cmd-peek-ready`, `cmd-peek-delayed`, `cmd-peek-buried`,

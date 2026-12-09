@@ -1,5 +1,9 @@
 # Changes
 
+## Unreleased
+
+**`reserve-meta on` puts the job's stats on `RESERVED`, so a worker needn't ask `stats-job`** ([#1](https://github.com/tuberq/tuber/issues/1)). A worker watching several tubes had to send `stats-job` for every job to learn which tube it came from, and again for the counts that retry logic needs: the Ruby gem's `process!` does both. Once a connection sends `reserve-meta on`, every job it's handed, by `reserve`, `reserve-with-timeout`, `reserve-job` or in a `RESERVED_BATCH`, carries `key=value` fields after the byte count: `RESERVED 42 5 tube=fetch pri=100 delay=0 ttr=120 age=31 reserves=3 timeouts=0 disconnects=0 releases=2 buries=0 kicks=0 group=import`. The byte count is still the body's alone. The names and values are `stats-job`'s, and each tag (`idempotency-key`, `group`, `after-group`, `concurrency-key`, with the TTL and limit) is sent only when the job has it. Tube names and tag keys can't hold a space or `=`, so the line splits on spaces, and each field at its `=`. It's off until a connection asks, so beanstalkd clients see the replies they always did, and beanstalkd or an older tuber answers `UNKNOWN_COMMAND`, which tells a client it won't get the fields. `stats` counts the command as `cmd-reserve-meta`. No WAL change.
+
 ## v0.19.0
 
 **Upgrading from 0.18.0 needs nothing on disk.** The WAL (v9) and TOAST (v2) formats are unchanged, so rolling back is starting the older image. Two changes can be seen from outside: an empty text field in `stats` and `stats-job` is now `""`, where it was bare, so a YAML reader gets an empty string where it got null; and `--name` (`TUBER_NAME`) now refuses a control character, `"`, `\` and five Unicode characters at startup, so check the name before upgrading. From 0.16.0 or older, follow 0.17.0's upgrade note below: start once with `--migrate-wal`.

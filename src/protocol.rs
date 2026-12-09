@@ -28,6 +28,11 @@ pub enum Command {
     ReserveMode {
         mode: String,
     },
+    /// `reserve-meta on|off`: whether this connection's `RESERVED` lines
+    /// carry the job's stats after the byte count.
+    ReserveMeta {
+        on: bool,
+    },
     Delete {
         id: u64,
     },
@@ -147,6 +152,10 @@ pub struct BatchJob {
     pub body: Vec<u8>,
 }
 
+/// One job of a `RESERVED_BATCH`: as `Response::Reserved`, its id, body
+/// and fields.
+pub type ReservedJob = (u64, Vec<u8>, Option<String>);
+
 /// Responses sent back to the client.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Response {
@@ -155,7 +164,13 @@ pub enum Response {
     BuriedId(u64),
     Buried,
     Using(String),
-    Reserved { id: u64, body: Vec<u8> },
+    /// `meta` is the job's fields (`Job::reserve_meta`) for a connection
+    /// that sent `reserve-meta on`, sent after the byte count.
+    Reserved {
+        id: u64,
+        body: Vec<u8>,
+        meta: Option<String>,
+    },
     DeadlineSoon,
     TimedOut,
     Deleted,
@@ -172,7 +187,9 @@ pub enum Response {
     NotFound,
     Watching(usize),
     NotIgnored,
-    ReservedBatch(Vec<(u64, Vec<u8>)>),
+    ReservedBatch(Vec<ReservedJob>),
+    /// Reply to `reserve-meta`: `RESERVE_META on` or `RESERVE_META off`.
+    ReserveMeta(bool),
     DeletedBatch { deleted: u32, not_found: u32 },
     /// Reply to `put-batch`: what `put` would have answered for each job
     /// tried, in order. A refusal is always last, since it stops the batch;
@@ -209,13 +226,12 @@ impl Response {
     /// go out without being copied in behind the line. The body is followed
     /// by `\r\n`.
     pub fn split_body(&self, head: &mut Vec<u8>) -> Option<&[u8]> {
-        use std::io::Write;
-        let (word, id, body) = match self {
-            Response::Reserved { id, body } => ("RESERVED", id, body),
-            Response::Found { id, body } => ("FOUND", id, body),
+        let (word, id, body, meta) = match self {
+            Response::Reserved { id, body, meta } => ("RESERVED", id, body, meta.as_deref()),
+            Response::Found { id, body } => ("FOUND", id, body, None),
             _ => return None,
         };
-        let _ = write!(head, "{word} {id} {}\r\n", body.len());
+        write_job_line(head, word, *id, body.len(), meta);
         Some(body)
     }
 
@@ -248,11 +264,14 @@ impl Response {
             Response::NotIgnored => buf.extend_from_slice(b"NOT_IGNORED\r\n"),
             Response::ReservedBatch(jobs) => {
                 let _ = write!(buf, "RESERVED_BATCH {}\r\n", jobs.len());
-                for (id, body) in jobs {
-                    let _ = write!(buf, "RESERVED {id} {}\r\n", body.len());
+                for (id, body, meta) in jobs {
+                    write_job_line(buf, "RESERVED", *id, body.len(), meta.as_deref());
                     buf.extend_from_slice(body);
                     buf.extend_from_slice(b"\r\n");
                 }
+            }
+            Response::ReserveMeta(on) => {
+                let _ = write!(buf, "RESERVE_META {}\r\n", if *on { "on" } else { "off" });
             }
             Response::DeletedBatch { deleted, not_found } => {
                 let _ = write!(buf, "DELETED_BATCH {deleted} {not_found}\r\n");
@@ -297,6 +316,18 @@ impl Response {
         self.serialize_into(&mut buf);
         buf
     }
+}
+
+/// The line before a job body: `<word> <id> <bytes>`, then a reserve's
+/// fields, if it has them, then `\r\n`. The byte count is the body's alone.
+fn write_job_line(buf: &mut Vec<u8>, word: &str, id: u64, len: usize, meta: Option<&str>) {
+    use std::io::Write;
+    let _ = write!(buf, "{word} {id} {len}");
+    if let Some(meta) = meta {
+        buf.push(b' ');
+        buf.extend_from_slice(meta.as_bytes());
+    }
+    buf.extend_from_slice(b"\r\n");
 }
 
 fn is_valid_name_byte(b: u8) -> bool {
@@ -363,6 +394,12 @@ pub fn parse_command(line: &str) -> Result<Command, Response> {
         Ok(Command::ReserveMode {
             mode: rest.to_string(),
         })
+    } else if let Some(rest) = line.strip_prefix("reserve-meta ") {
+        match rest {
+            "on" => Ok(Command::ReserveMeta { on: true }),
+            "off" => Ok(Command::ReserveMeta { on: false }),
+            _ => Err(Response::BadFormat),
+        }
     } else if let Some(rest) = line.strip_prefix("reserve-with-timeout ") {
         parse_reserve_with_timeout(rest)
     } else if let Some(rest) = line.strip_prefix("reserve-job ") {
@@ -1341,6 +1378,27 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_reserve_meta() {
+        assert_eq!(
+            parse_command("reserve-meta on"),
+            Ok(Command::ReserveMeta { on: true })
+        );
+        assert_eq!(
+            parse_command("reserve-meta off"),
+            Ok(Command::ReserveMeta { on: false })
+        );
+        for line in [
+            "reserve-meta yes",
+            "reserve-meta ON",
+            "reserve-meta on off",
+            "reserve-meta ",
+        ] {
+            assert_eq!(parse_command(line), Err(Response::BadFormat), "{line:?}");
+        }
+        assert_eq!(parse_command("reserve-meta"), Err(Response::UnknownCommand));
+    }
+
+    #[test]
     fn test_parse_flush_tube() {
         assert_eq!(
             parse_command("flush-tube foo").unwrap(),
@@ -1605,10 +1663,40 @@ mod tests {
 
     #[test]
     fn test_response_reserved_batch_serialize() {
-        let resp = Response::ReservedBatch(vec![(1, b"hello".to_vec()), (2, b"world".to_vec())]);
+        let resp = Response::ReservedBatch(vec![
+            (1, b"hello".to_vec(), None),
+            (2, b"world".to_vec(), None),
+        ]);
         let out = resp.serialize();
         let expected = b"RESERVED_BATCH 2\r\nRESERVED 1 5\r\nhello\r\nRESERVED 2 5\r\nworld\r\n";
         assert_eq!(out, expected);
+    }
+
+    /// The fields go after the byte count, which still counts only the body.
+    #[test]
+    fn test_response_reserved_with_meta_serialize() {
+        let resp = Response::Reserved {
+            id: 1,
+            body: b"hello".to_vec(),
+            meta: Some("tube=a pri=0".into()),
+        };
+        assert_eq!(resp.serialize(), b"RESERVED 1 5 tube=a pri=0\r\nhello\r\n");
+        let resp = Response::ReservedBatch(vec![
+            (1, b"hello".to_vec(), Some("tube=a".into())),
+            (2, b"world".to_vec(), Some("tube=b".into())),
+        ]);
+        assert_eq!(
+            resp.serialize(),
+            b"RESERVED_BATCH 2\r\nRESERVED 1 5 tube=a\r\nhello\r\nRESERVED 2 5 tube=b\r\nworld\r\n"
+        );
+        assert_eq!(
+            Response::ReserveMeta(true).serialize(),
+            b"RESERVE_META on\r\n"
+        );
+        assert_eq!(
+            Response::ReserveMeta(false).serialize(),
+            b"RESERVE_META off\r\n"
+        );
     }
 
     #[test]
