@@ -319,6 +319,8 @@ pub enum ChangeAction {
     Cut { at: u64, dropped: u64 },
     /// Moved aside whole, as `.corrupt`.
     SetAside,
+    /// Replayed without, left where it is: moving it aside failed.
+    Skipped,
     /// Removed: it held nothing.
     Removed,
     /// Its torn file header written again.
@@ -336,6 +338,10 @@ impl std::fmt::Display for StartupChange {
                 write!(f, "cut at byte {at}, dropping the {dropped} bytes past it")?
             }
             ChangeAction::SetAside => write!(f, "set aside as .corrupt")?,
+            ChangeAction::Skipped => write!(
+                f,
+                "left in place and replayed without, as setting it aside failed"
+            )?,
             ChangeAction::Removed => write!(f, "removed")?,
             ChangeAction::HeaderRewritten => write!(f, "header written again")?,
             ChangeAction::EndsEarly => write!(f, "the bodies past its end are gone")?,
@@ -2538,6 +2544,28 @@ impl Wal {
 
     // --- Replay ---
 
+    /// With `skip_corrupt`, replay goes on without a damaged segment: move
+    /// it aside as `.corrupt`. `found` completes "segment <path> ...". If
+    /// the move fails, it stays where it is, still skipped: lost either way.
+    fn set_aside_damaged(&mut self, path: &Path, found: String) {
+        let action = match quarantine_corrupt_segment(path) {
+            Ok(dest) => {
+                tracing::error!("WAL: segment {path:?} {found}; quarantined to {dest:?}");
+                ChangeAction::SetAside
+            }
+            Err(e) => {
+                tracing::error!("WAL: segment {path:?} {found}; quarantine failed: {e}");
+                ChangeAction::Skipped
+            }
+        };
+        self.startup_changes.push(StartupChange {
+            path: path.to_path_buf(),
+            found,
+            action,
+            lost: true,
+        });
+    }
+
     /// Rebuild job state from the WAL. Returns `(jobs, next_job_id,
     /// idempotency tombstones, orphaned body ids, buried order)`. The
     /// buried order lists every job that ends replay in `Buried` state, in
@@ -2625,28 +2653,7 @@ impl Wal {
                             older,
                         ));
                     }
-                    match quarantine_corrupt_segment(path) {
-                        Ok(dest) => {
-                            tracing::error!(
-                                "WAL: unreadable segment {:?} ({}); quarantined to {:?}",
-                                path,
-                                e,
-                                dest
-                            );
-                            self.startup_changes.push(StartupChange {
-                                path: path.clone(),
-                                found: format!("is unreadable ({e})"),
-                                action: ChangeAction::SetAside,
-                                lost: true,
-                            });
-                        }
-                        Err(re) => tracing::error!(
-                            "WAL: unreadable segment {:?} ({}); quarantine failed: {}",
-                            path,
-                            e,
-                            re
-                        ),
-                    }
+                    self.set_aside_damaged(path, format!("is unreadable ({e})"));
                     removed_seqs.push(*seq);
                     continue;
                 }
@@ -2725,28 +2732,7 @@ impl Wal {
                             older,
                         ));
                     }
-                    match quarantine_corrupt_segment(path) {
-                        Ok(dest) => {
-                            tracing::error!(
-                                "WAL: bad header in {:?} ({}); quarantined to {:?}",
-                                path,
-                                e,
-                                dest
-                            );
-                            self.startup_changes.push(StartupChange {
-                                path: path.clone(),
-                                found: format!("has a bad header ({e})"),
-                                action: ChangeAction::SetAside,
-                                lost: true,
-                            });
-                        }
-                        Err(re) => tracing::error!(
-                            "WAL: bad header in {:?} ({}); quarantine failed: {}",
-                            path,
-                            e,
-                            re
-                        ),
-                    }
+                    self.set_aside_damaged(path, format!("has a bad header ({e})"));
                     removed_seqs.push(*seq);
                     continue;
                 }
@@ -4805,6 +4791,38 @@ mod tests {
         );
         // GC must not choke on the (now untracked) quarantined file.
         wal.gc();
+    }
+
+    #[test]
+    fn test_replay_skip_corrupt_records_a_segment_it_could_not_set_aside() {
+        // A directory at the `.corrupt` path fails the move. Replay still
+        // goes on without the segment, so what it held is lost, and
+        // `tuber check` must hear of it.
+        let dir = tempfile::tempdir().unwrap();
+        write_one_record_per_segment(dir.path());
+        let seg1 = segment(dir.path(), 1);
+        OpenOptions::new()
+            .write(true)
+            .open(&seg1)
+            .unwrap()
+            .set_len(3)
+            .unwrap();
+        fs::create_dir(corrupt_sidecar_path(&seg1)).unwrap();
+
+        let config = WalConfig {
+            skip_corrupt: true,
+            ..WalConfig::default()
+        };
+        let mut wal = Wal::open(dir.path(), config).unwrap();
+        let (jobs, ..) = wal.replay().unwrap();
+        assert!(!jobs.contains_key(&1));
+        assert!(seg1.exists(), "left in place");
+        let [change] = wal.startup_changes() else {
+            panic!("{:?}", wal.startup_changes());
+        };
+        assert_eq!(change.path, seg1);
+        assert_eq!(change.action, ChangeAction::Skipped);
+        assert!(change.lost);
     }
 
     #[test]

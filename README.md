@@ -792,7 +792,7 @@ tuber check -b <dir> --scratch <dir> [OPTIONS]
 | `-z`, `--max-job-size`, `--max-jobs-size`, `--migrate-wal`, `--wal-skip-corrupt` | as for `tuber server`, env vars included | The server's settings that change what a start does, so a check run with the server's environment checks the start it would make |
 | `--compare` | — | A running server's address, whose `stats` counts go beside the report's |
 
-It exits 0 if the start opens cleanly, 1 if it refuses and nothing is lost (a newer tuber's directory, one that needs `--migrate-wal`, or a job set past `--max-jobs-size`), 2 if it would lose data (damage that stops it, or that `--wal-skip-corrupt` would drop, or jobs whose bodies are gone), and 3 if the check couldn't run, a usage error included (clap's usual 2 would read as lost data). A refusal for `--migrate-wal` still migrates the copy, so the counts show the result.
+It exits 0 if the start opens cleanly, 1 if it refuses and nothing is lost (a newer tuber's directory, one that needs `--migrate-wal`, or a job set past `--max-jobs-size`), 2 if it would lose data (damage that stops it, or that `--wal-skip-corrupt` would drop, or jobs whose bodies are gone), and 3 if the check couldn't run: a usage error (clap's usual 2 would read as lost data), or a start on the copy that failed for any other reason, a full scratch filesystem say. A refusal for `--migrate-wal` still migrates the copy, so the counts show the result.
 
 ```bash
 $ docker run --rm -v tuber-data:/data:ro -v /scratch:/scratch \

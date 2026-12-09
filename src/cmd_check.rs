@@ -15,7 +15,9 @@
 
 use std::fs::{self, File};
 use std::io;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
 use clap::Args;
@@ -23,7 +25,9 @@ use clap::Args;
 use crate::body_store::{TOAST_VERSION, TOAST_VERSION_NO_HEADER_CRC};
 use crate::outln;
 use crate::server::{CheckConfig, StartupCheck};
-use crate::wal::{Damaged, WAL_VERSION, WAL_VERSION_MIN, Wal, WalConfig, format_bytes};
+use crate::wal::{
+    Damaged, NewerFormat, WAL_VERSION, WAL_VERSION_MIN, Wal, WalConfig, format_bytes,
+};
 
 /// Exit status: it opens cleanly.
 pub const OPENS: i32 = 0;
@@ -33,7 +37,9 @@ pub const REFUSES: i32 = 1;
 /// that the way past (`--wal-skip-corrupt`) would lose.
 pub const LOSES_DATA: i32 = 2;
 /// Exit status: the check itself couldn't run, a usage error included
-/// (`cli::run`), since clap's usual 2 would read as `LOSES_DATA`.
+/// (`cli::run`), since clap's usual 2 would read as `LOSES_DATA`, and a
+/// start on the copy that failed for want of what the check gave it, such
+/// as scratch space.
 pub const COULD_NOT_CHECK: i32 = 3;
 
 /// The `check` subcommand's flags. Those that change what a start does are
@@ -93,6 +99,7 @@ pub struct CheckArgs {
 
 /// Run the check, print the report, and return the exit status.
 pub async fn run(args: CheckArgs) -> i32 {
+    use tokio::signal::unix::{SignalKind, signal};
     if args.verbose > 0 {
         crate::telemetry::init(if args.verbose == 1 {
             tracing::Level::INFO
@@ -100,9 +107,43 @@ pub async fn run(args: CheckArgs) -> i32 {
             tracing::Level::DEBUG
         });
     }
-    let mut report = Report::default();
-    let status = match check(&args, &mut report) {
-        Ok(status) => status,
+    // Before the copy exists, so no signal finds it unguarded.
+    let (mut int, mut term) = match (
+        signal(SignalKind::interrupt()),
+        signal(SignalKind::terminate()),
+    ) {
+        (Ok(int), Ok(term)) => (int, term),
+        (Err(e), _) | (_, Err(e)) => {
+            crate::errln!("tuber check: {e}");
+            return COULD_NOT_CHECK;
+        }
+    };
+    let signo = tokio::select! {
+        status = check_and_report(args) => return status,
+        _ = int.recv() => libc::SIGINT,
+        _ = term.recv() => libc::SIGTERM,
+    };
+    // Exiting doesn't run `Copy`'s drop, and the start may still be
+    // running: remove the copy here, then die of the signal, as a shell
+    // running this in a script expects.
+    remove_copy();
+    unsafe {
+        libc::signal(signo, libc::SIG_DFL);
+        libc::raise(signo);
+    }
+    128 + signo
+}
+
+async fn check_and_report(args: CheckArgs) -> i32 {
+    // On a thread of its own, so `run` can answer a signal meanwhile.
+    let work = tokio::task::spawn_blocking(move || {
+        let mut report = Report::default();
+        let outcome = check(&args, &mut report);
+        (args, report, outcome)
+    });
+    let done = work.await.map_err(|e| e.to_string());
+    let (args, mut report, status) = match done.and_then(|(a, r, outcome)| Ok((a, r, outcome?))) {
+        Ok(done) => done,
         Err(e) => {
             crate::errln!("tuber check: {e}");
             return COULD_NOT_CHECK;
@@ -150,7 +191,7 @@ fn check(args: &CheckArgs, report: &mut Report) -> Result<i32, String> {
             source.display()
         ));
     }
-    let _lock = share_lock(source)?;
+    let lock = share_lock(source)?;
 
     report.line(
         "Binary",
@@ -168,6 +209,8 @@ fn check(args: &CheckArgs, report: &mut Report) -> Result<i32, String> {
     let started = Instant::now();
     let bytes = copy_dir(source, &copy.0, true)
         .map_err(|e| format!("copying {} to {}: {e}", source.display(), copy.0.display()))?;
+    // The source isn't read again, so a server may start on it now.
+    drop(lock);
     report.line(
         "Directory",
         format!(
@@ -207,7 +250,7 @@ fn check(args: &CheckArgs, report: &mut Report) -> Result<i32, String> {
             );
             versions
         }
-        Err(e) => return Ok(refused(report, &e, &in_source)),
+        Err(e) => return stopped(report, &e, &in_source),
     };
     let needs_migrate = versions.filter(|v| v.newest < WAL_VERSION).map(|v| v.min);
 
@@ -221,7 +264,7 @@ fn check(args: &CheckArgs, report: &mut Report) -> Result<i32, String> {
     });
     let check = match outcome {
         Ok(check) => check,
-        Err(e) => return Ok(refused(report, &e, &in_source)),
+        Err(e) => return stopped(report, &e, &in_source),
     };
     let took = started.elapsed().as_secs_f64();
 
@@ -250,20 +293,31 @@ fn check(args: &CheckArgs, report: &mut Report) -> Result<i32, String> {
     Ok(status)
 }
 
-/// Report a start that stopped with `err`, and return its exit status.
-fn refused(report: &mut Report, err: &io::Error, in_source: &dyn Fn(&str) -> String) -> i32 {
-    let (verdict, status) = if err.get_ref().is_some_and(|e| e.is::<Damaged>()) {
+/// Report a start that stopped with `err`, and return its exit status;
+/// `Err` when what stopped it was the copy, not the directory.
+fn stopped(
+    report: &mut Report,
+    err: &io::Error,
+    in_source: &dyn Fn(&str) -> String,
+) -> Result<i32, String> {
+    let msg = in_source(&err.to_string());
+    let inner = err.get_ref();
+    let (verdict, status) = if inner.is_some_and(|e| e.is::<Damaged>()) {
         ("would lose data", LOSES_DATA)
-    } else {
-        // A newer tuber's segment (`wal::NewerFormat`), the memory budget,
-        // or anything else a start stops at without losing what's on disk.
+    } else if inner.is_some_and(|e| e.is::<NewerFormat>())
+        || err.kind() == io::ErrorKind::OutOfMemory
+    {
+        // A newer tuber's segment, or a job set past --max-jobs-size. The
+        // --migrate-wal gate is the other refusal, which a start on the
+        // copy never reaches: `check` migrates it.
         ("refuses", REFUSES)
+    } else {
+        // Not something a start refuses on a directory: it failed on the
+        // copy, e.g. on a full scratch filesystem, so nothing was checked.
+        return Err(format!("the start on the copy failed: {msg}"));
     };
-    report.line(
-        "Startup",
-        format!("{verdict}: {}", in_source(&err.to_string())),
-    );
-    status
+    report.line("Startup", format!("{verdict}: {msg}"));
+    Ok(status)
 }
 
 fn write_counts(report: &mut Report, check: &StartupCheck, in_source: &dyn Fn(&str) -> String) {
@@ -370,18 +424,42 @@ fn share_lock(dir: &Path) -> Result<Option<File>, String> {
 /// The copy, removed when dropped.
 struct Copy(PathBuf);
 
+/// The copy's path, while it exists, for whichever of `Copy`'s drop and a
+/// signal (`run`) comes first to remove.
+static COPY: Mutex<Option<PathBuf>> = Mutex::new(None);
+
 impl Copy {
     fn new(path: PathBuf) -> Result<Self, String> {
+        let mut copy = COPY.lock().unwrap_or_else(PoisonError::into_inner);
         fs::create_dir(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        *copy = Some(path.clone());
         Ok(Copy(path))
     }
 }
 
 impl Drop for Copy {
     fn drop(&mut self) {
-        if let Err(e) = fs::remove_dir_all(&self.0) {
-            crate::errln!("tuber check: removing the copy {}: {e}", self.0.display());
+        remove_copy();
+    }
+}
+
+/// Remove the copy, if it's still there.
+fn remove_copy() {
+    // Held while removing, so a signal meanwhile waits for it to finish.
+    let mut copy = COPY.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(path) = copy.take() else {
+        return;
+    };
+    // On a signal the start may still be adding files, failing a pass.
+    let mut removed = fs::remove_dir_all(&path);
+    for _ in 0..3 {
+        if removed.is_ok() {
+            break;
         }
+        removed = fs::remove_dir_all(&path);
+    }
+    if let Err(e) = removed {
+        crate::errln!("tuber check: removing the copy {}: {e}", path.display());
     }
 }
 
@@ -398,7 +476,13 @@ fn copy_dir(from: &Path, to: &Path, top: bool) -> io::Result<u64> {
         if entry.file_type()?.is_dir() {
             folders.push(name);
         } else if !(top && name == "lock") {
-            bytes += fs::copy(entry.path(), to.join(&name))?;
+            let copy = to.join(&name);
+            bytes += fs::copy(entry.path(), &copy)?;
+            // It keeps the source's mode, and a start opens segments to
+            // write: a read-only source's (0444) would fail it.
+            let mut perms = fs::metadata(&copy)?.permissions();
+            perms.set_mode(perms.mode() | 0o200);
+            fs::set_permissions(&copy, perms)?;
         }
     }
     for name in folders {

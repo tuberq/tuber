@@ -3188,10 +3188,14 @@ async fn test_check_reports_a_clean_directory_as_its_server_counted_it() {
     let stats = {
         let srv = TestServer::start_with_wal(dir.path()).await;
         let mut c = srv.connect().await;
+        // Too big to keep inline, so the start opens TOAST's segment, which
+        // a read-only source's mode mustn't stop on the copy.
+        let body = "a".repeat(300);
         for tube in ["fetch", "fetch", "mail"] {
             c.mustsend(&format!("use {tube}\r\n")).await;
             c.readline().await;
-            c.mustsend("put 0 0 60 1\r\na\r\n").await;
+            c.mustsend(&format!("put 0 0 60 {}\r\n{body}\r\n", body.len()))
+                .await;
             c.readline().await;
         }
         c.mustsend("put 0 3600 60 1\r\nb\r\n").await;
@@ -3217,6 +3221,10 @@ async fn test_check_reports_a_clean_directory_as_its_server_counted_it() {
     };
 
     let before = dir_snapshot(dir.path());
+    assert!(
+        before.keys().any(|p| p.ends_with("toast/body.000000")),
+        "{before:?}"
+    );
     set_read_only(dir.path(), true);
     let (code, report) = run_check(dir.path(), &[]).await;
     set_read_only(dir.path(), false);
@@ -3363,6 +3371,59 @@ async fn test_check_names_a_damaged_older_segment_and_what_skipping_it_drops() {
         report_line(&report, "Jobs"),
         "3 (ready 3, reserved 0, delayed 0, held 0, buried 0)"
     );
+}
+
+#[tokio::test]
+async fn test_check_names_a_damaged_toast_segment_and_what_skipping_it_drops() {
+    // Body 3 of 10's length is damaged, in a segment sealed before the
+    // newest: a start stops there, and past it loses the bodies from 3 on.
+    let dir = tempfile::tempdir().unwrap();
+    let seg = ten_toast_jobs_in_an_older_segment(dir.path()).await;
+    let len_field = toast_record(2) + 8;
+    let mut data = std::fs::read(&seg).unwrap();
+    data[len_field..len_field + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    std::fs::write(&seg, &data).unwrap();
+
+    let (code, report) = run_check(dir.path(), &[]).await;
+    assert_eq!(code, 2, "{report}");
+    let startup = report_line(&report, "Startup");
+    assert!(startup.starts_with("would lose data"), "{report}");
+    assert!(startup.contains(seg.to_str().unwrap()), "{report}");
+    assert!(startup.contains("--wal-skip-corrupt"), "{report}");
+
+    let (code, report) = run_check(dir.path(), &["--wal-skip-corrupt"]).await;
+    assert_eq!(code, 2, "{report}");
+    let changes = report_line(&report, "Changes");
+    assert!(changes.contains(seg.to_str().unwrap()), "{report}");
+    assert!(
+        changes.contains(&format!("cut at byte {}", toast_record(2))),
+        "{report}"
+    );
+    assert!(
+        report_line(&report, "Bodies").starts_with("8 missing"),
+        "{report}"
+    );
+    assert_eq!(
+        report_line(&report, "Jobs"),
+        "2 (ready 2, reserved 0, delayed 0, held 0, buried 0)"
+    );
+    assert!(std::fs::read(&seg).unwrap() == data, "checked on a copy");
+}
+
+#[tokio::test]
+async fn test_check_cannot_check_a_start_that_fails_on_the_copy() {
+    // A start fails, not on damage or a refusal: the check can't say what
+    // a start would do. A file where TOAST's folder goes stands in for a
+    // scratch filesystem filling up.
+    let dir = tempfile::tempdir().unwrap();
+    ten_toast_jobs(dir.path()).await;
+    let toast = dir.path().join("toast");
+    std::fs::remove_dir_all(&toast).unwrap();
+    std::fs::write(&toast, b"").unwrap();
+
+    let (code, report) = run_check(dir.path(), &[]).await;
+    assert_eq!(code, 3, "{report}");
+    assert!(report.contains("the start on the copy failed"), "{report}");
 }
 
 #[tokio::test]
