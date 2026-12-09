@@ -172,6 +172,23 @@ Maps naturally onto the existing connection type bitmask (`CONN_TYPE_PRODUCER`, 
 - Token revocation mid-session: re-validate on a timer, or just let tokens expire naturally?
 - Should unauthenticated mode remain the default (auth only when `--oidc-issuer` is set)?
 
+### `job-history <id>`
+
+Shows what happened to one job, in order: when each reserve, timeout, disconnect, release, bury and kick happened, and which connection held the job. `stats-job` already gives the counts, and issue #1 would put them on `RESERVED`. This adds when each event happened and who held the job, which is how a bad worker host shows up.
+
+```
+$ tuber job-history 48213
+2026-12-09T05:02:12Z  reserve    worker 10.0.4.7:51234
+2026-12-09T05:02:42Z  timeout    ttr 30s
+2026-12-09T05:02:43Z  reserve    worker 10.0.4.9:51240
+2026-12-09T05:02:44Z  bury
+```
+
+- **Record history only once a job leaves the normal path.** Put → reserve → delete records nothing. The first timeout, disconnect, release, bury or kick gives the job a small ring in `JobExt`: the last ~8 events, each a time, the event and the connection address. The reserve that led to it is filled in from the job's current reservation. Memory grows with the number of troubled jobs, not with all jobs, and counts against `--max-jobs-size`. A ring per tube of recent events wouldn't work: on a busy tube it holds seconds of history, and the job you look up has usually been failing for an hour.
+- **In memory only**, like `disconnects`: no WAL change, and the history is gone after a restart.
+- **A cheaper first step** is an INFO line for each such event, giving job id, tube, event and connection address. Today a TTR timeout is only counted (`src/server/tick.rs`). These events are rare enough to log, the lines survive restarts in the log pipeline, and they can be grepped.
+- **The reply** is a YAML list like `list-tubes`. tuber-tui could show it beside a buried job.
+
 ## Known Pain Points (C version) That Rust Helps With
 
 - **Monotonic time** ([#166](https://github.com/beanstalkd/beanstalkd/issues/166)) — `tokio::time::Instant` avoids DST/clock-skew issues

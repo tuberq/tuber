@@ -48,20 +48,27 @@ space, never dangling references. Orphans are reclaimed on the next replay.
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 |  'T'  'W'  'A'  'L'  |     version (u32)     |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|      flags (u32)      |
+|   generation (u32)    |
 +-+-+-+-+-+-+-+-+-+-+-+-+
 ```
 
-| Offset | Size | Field     | Value                                      |
-|--------|------|-----------|--------------------------------------------|
-| 0      | 4    | magic     | `TWAL` (`0x5457414C`)                      |
-| 4      | 4    | version   | `9` (u32 LE) — current; v3–v8 still readable |
-| 8      | 4    | flags     | `0` — reserved for future use              |
+| Offset | Size | Field      | Value                                      |
+|--------|------|------------|--------------------------------------------|
+| 0      | 4    | magic      | `TWAL` (`0x5457414C`)                      |
+| 4      | 4    | version    | `9` (u32 LE) — current; v3–v8 still readable |
+| 8      | 4    | generation | Replication lineage (u32 LE); `0` for a log never promoted |
 
 **Total: 12 bytes**
 
-The `flags` field is reserved for forward compatibility. Currently written as
-zero and ignored on read.
+The third word was `flags` through v9: reserved, written as 0 and ignored on
+read. It now holds the replication generation. `Wal::promote` bumps it and
+rolls onto a segment stamped with the new value, so segments written before
+the latest promotion can be told apart (`ee/docs/replication.md`, "Cutover and
+generations"). Reusing the word needed no version bump, since every earlier
+segment already reads as generation 0, the right answer for a log that has
+never been promoted. If a segment's generation is lower than an earlier
+segment's, replay logs an ERROR and replays it anyway. The word is taken, so
+it can't hold capability flags.
 
 ## Record Types
 
@@ -570,7 +577,7 @@ This prevents multiple tuber instances from writing to the same WAL.
 | 6       | 12 bytes    | FullJob body field becomes a 1-byte `body_kind` discriminant followed by inline (`body_len u32` + bytes) or external (`body_id u64`). Small bodies stay inline; only larger bodies go to TOAST. Per-record kind decouples the on-disk format from the runtime threshold. v3–v5 reads still supported (v3/v4 via `--migrate-wal`). |
 | 7       | 12 bytes    | StateChange payload gains `change_epoch_secs` (u64), so a delayed job replays with its remaining delay. |
 | 8       | 12 bytes    | Tombstone (0x03) and IdMark (0x04) records. A cooldown no longer depends on its job's FullJob record surviving GC, and job ids never go backwards. Deletes write `expiry_epoch_secs = 0`. Startup on an older WAL needs `--migrate-wal`; an older tuber can't read v8 segments. |
-| 9       | 12 bytes    | ToastMark (0x05) records the TOAST recovery point, so startup tells a torn TOAST tail from corruption. FullJob body kind 0x02 carries the TOAST body's CRC32. ScheduleSet (0x06) and ScheduleFired (0x07) hold the recurring schedules, which were two files beside the WAL. Startup on an older WAL needs `--migrate-wal`. An older tuber sets a v9 newest segment aside as `.corrupt` and starts without it, and refuses an older one. The header's `flags` word is still written as 0 and ignored on read. |
+| 9       | 12 bytes    | ToastMark (0x05) records the TOAST recovery point, so startup tells a torn TOAST tail from corruption. FullJob body kind 0x02 carries the TOAST body's CRC32. ScheduleSet (0x06) and ScheduleFired (0x07) hold the recurring schedules, which were two files beside the WAL. Startup on an older WAL needs `--migrate-wal`. An older tuber sets a v9 newest segment aside as `.corrupt` and starts without it, and refuses an older one. The header's third word, `flags`, was still written as 0 and ignored on read. It later became the replication generation with no version change (see File Header). |
 
 ---
 

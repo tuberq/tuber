@@ -506,7 +506,8 @@ reserve-mode fifo|weighted|weighted-fair\r\n  # USING <mode> | BAD_FORMAT
 # body's alone. Tags appear only when set. Split on spaces, then at the first
 # `=`; values never hold a space. Find fields by key, not position, and ignore
 # keys you don't know.
-reserve-meta on|off\r\n               # RESERVE_META on|off | UNKNOWN_COMMAND (beanstalkd)
+reserve-meta on|off\r\n               # RESERVE_META on|off; any other reply means no fields
+                                      # (older tuber: UNKNOWN_COMMAND; beanstalkd: BAD_FORMAT)
 # RESERVED 42 5 tube=fetch pri=100 delay=0 ttr=120 age=31 reserves=3 timeouts=0
 #   disconnects=0 releases=2 buries=0 kicks=0 group=import   (one line)
 

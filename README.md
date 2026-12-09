@@ -898,7 +898,7 @@ Tuber is a deliberately small, focused queue server. It is **not** for you if yo
 
 - **Single-node only.** No clustering, sharding, or replication. Capacity is bounded by one host's RAM and disk.
 - **No high availability.** A crashed server is down until it restarts. Replay can take minutes on a large WAL — the [readiness signal](#readiness--health-checks) lets orchestrators wait, but there's no automatic failover.
-- **No authentication or TLS.** Like beanstalkd, the protocol is plaintext and unauthenticated. Run it on a trusted network, or front it with a TLS-terminating tunnel (e.g. WireGuard, stunnel).
+- **No authentication or TLS.** Like beanstalkd, the protocol is plaintext and unauthenticated. Run it on a trusted network, or front it with a TLS-terminating tunnel (e.g. WireGuard, stunnel). Both have been designed but not built: authentication through a forward-auth proxy, with tuber itself doing no cryptography ([`docs/auth.md`](docs/auth.md)), and built-in TLS, evaluated and deferred because a VPN covers it ([`docs/future/tls-key-pinning.md`](docs/future/tls-key-pinning.md)).
 - **Ephemeral without `-b`.** Without the binlog directory, all jobs are lost on restart. Fine for transient workloads; not fine for anything you'd be sad to lose.
 - **No multi-tenancy.** Tubes are namespaces, not security boundaries — any connection can `use`/`watch` any tube.
 

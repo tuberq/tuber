@@ -281,9 +281,11 @@ Off until the connection sends `reserve-meta on`, so a beanstalkd client never
 sees them.
 
 Response: `RESERVE_META on\r\n` or `RESERVE_META off\r\n`, or `BAD_FORMAT\r\n`
-for anything else. beanstalkd, and a tuber without the command, answer
-`UNKNOWN_COMMAND`, so a client learns from the reply whether it will get the
-stats.
+for anything else. A tuber without the command answers `UNKNOWN_COMMAND`.
+beanstalkd answers `BAD_FORMAT`: it matches commands by prefix, so it reads
+the line as a `reserve` with extra text after it, and refuses it before
+reserving anything. **Treat any reply but `RESERVE_META on` as "no fields"**,
+rather than looking for a particular error.
 
 Once it's on, every job handed over, by `reserve`, `reserve-with-timeout`,
 `reserve-job` or in a `RESERVED_BATCH`, carries `key=value` fields after the
