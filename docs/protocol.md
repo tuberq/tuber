@@ -16,7 +16,7 @@ Optional extension tags (space-separated, after `<bytes>`):
 | `idp:<key>` or `idp:<key>:<ttl>` | Idempotency key. Deduplicates within the tube — if a live job with the same key exists, returns the original ID and state. Optional TTL (seconds) keeps deduplicating after the job is deleted, unless it was buried when deleted (by `delete` or `flush-buried`). |
 | `grp:<name>` | Assign the job to a named group for fan-out/fan-in. |
 | `aft:<name>` | Hold the job until all jobs in the named group are deleted. The group is checked when the job is put, or when its delay is up; once released, the job isn't held again. A put that would make groups wait on each other is refused (`BAD_FORMAT CYCLE`, below). |
-| `con:<key>` or `con:<key>:<N>` | Concurrency key. Limits parallel reservations sharing this key, in any tube. Default limit is 1. Jobs with different limits for one key get the smallest declared by any of them that is ready or reserved. |
+| `con:<key>` or `con:<key>:<N>` | Concurrency key. Limits parallel reservations sharing this key, in any tube. Default limit is 1. Jobs with different limits for one key get the smallest declared by any of them that is ready or reserved. A limit set with [`con-set`](#concurrency-key-commands) overrides `:N`, and an interval set there spaces the key's starts. `:N` is deprecated: set the limit on the key instead. |
 
 Responses:
 - `INSERTED <id>\r\n` — new job created
@@ -301,8 +301,11 @@ hello
   `reserves` includes this reserve. Every line has `tube`, `pri`, `delay`,
   `ttr`, `age`, `reserves`, `timeouts`, `disconnects`, `releases`, `buries` and
   `kicks`, and each tag the job was put with: `idempotency-key` and
-  `idempotency-ttl`, `group`, `after-group`, `concurrency-key` and
-  `concurrency-limit`. A tag the job doesn't have is left out.
+  `idempotency-ttl`, `group`, `after-group`, and `concurrency-key` with
+  `concurrency-limit` and `concurrency-interval`. A tag the job doesn't have
+  is left out. `concurrency-limit` and `concurrency-interval` (ms, 0 for none)
+  are the key's values in force (`con-set`), not the job's own `:N`, so a
+  worker whose job makes several requests can pace them from the reply.
 - **Split the line on spaces, then each field at its first `=`.** No key holds
   a space or `=`, and no value holds a space. Today's values are numbers, tube
   names and tag keys, which can't, and a field added later will keep to that:
@@ -417,6 +420,95 @@ Response: `OK <bytes>\r\n<yaml>\r\n`, one `- <owner> <name>` line per entry.
 Response: `OK <bytes>\r\n<yaml>\r\n` or `NOT_FOUND\r\n`. Fields are in
 [statistics.md](statistics.md#schedule-stats-stats-schedule-owner-name).
 
+## Concurrency Key Commands
+
+A `con:` key's settings live in the server, set at runtime, not on its jobs:
+a **limit** on how many of its jobs are reserved at once, and an
+**interval**, the least time between reserves of its jobs, across every tube
+and worker. Scraping a site at one request every 5 s is `interval=5000`; at
+2 a second, with up to 4 at once, `limit=4 interval=500`.
+
+**Settings are held in memory only, in this release.** A restart clears
+them, and so does a replica's promotion: limits go back to the jobs' `:N`,
+and there's no interval until something sets one again. Have apps send
+their settings on every connect with `if-limit=-` / `if-interval=-` (below),
+which puts them back after a restart without undoing anything tuned by hand.
+They're kept in the WAL from its next format version.
+
+What applies to a key:
+
+- **Limit:** the key's `limit` setting if it has one, overriding every job's
+  `:N`, up or down. Otherwise the strictest `:N` among its ready and reserved
+  jobs, 1 if none declares one. `limit=0` pauses the key: running jobs carry
+  on, and none of its jobs start.
+- **Interval:** the key's `interval` setting if it has one, measured from its
+  last reserve; otherwise none. Nothing saves up while a key is idle, so
+  there are no bursts. A reserve counts when it's made, whatever then
+  happens to the job: a re-reserve after a release or timeout counts again.
+- **Both hold.** With `limit=2 interval=1000`, the second job starts 1 s
+  after the first; the next waits until one finishes *and* 1 s has passed
+  since the last start. A key's rate is whichever is slower: `1000 /
+  interval` starts a second, or `limit` divided by how long its jobs take.
+  Setting only an interval leaves the limit rule in place, so on jobs with no
+  `:N` a long job still runs one at a time.
+
+A key waiting out its interval is blocked the way a full one is: `reserve`
+steps past it to other jobs, `reserve-batch` takes at most one of its jobs
+per interval, and `reserve-job` on one of its jobs answers `NOT_FOUND`. A
+parked reserve starts the moment the interval ends. Each key waiting out an
+interval adds about 90 ns to every reserve that has to step past it, and a
+start costs a few such passes: 300 keys at `interval=1000` take about 2% of
+a core, and 1,000 keys at `interval=500` about half of one.
+
+### con-set \<key\> [limit=\<n\>] [interval=\<ms\>] [if-limit=\<n\>] [if-interval=\<ms\>]\r\n
+
+Set or clear a key's settings. Each field may appear once, in any order, and
+at least one of `limit` and `interval` must. A setting not named is left as
+it is; `-` clears it. `interval` runs from 1 to 86,400,000 ms (a day), and
+`interval=0` means the same as `interval=-`. A change applies to the next
+reserve, and a raised limit or a shorter interval starts a parked reserve
+at once.
+
+`if-limit` and `if-interval` make it a compare-and-set: change nothing
+unless the value in force, as `reserve-meta` and `stats-con` report it, is
+the one given. `-` expects no setting. The checks are all or nothing. That
+way ten workers throttled at once don't each double the interval: each sends
+the value it saw, and all but the first get `CON_CHANGED` with the value to
+retry from.
+
+```
+con-set shopify limit=4 interval=500
+CON_SET limit=4 interval=500
+con-set shopify interval=1000 if-interval=500
+CON_SET limit=4 interval=1000
+con-set shopify interval=1000 if-interval=500
+CON_CHANGED limit=4 interval=1000
+con-set shopify interval=500 if-interval=-
+CON_CHANGED limit=4 interval=1000
+```
+
+Responses:
+- `CON_SET limit=<n> interval=<ms>\r\n` — applied; the key's limit and
+  interval in force now (`interval=0` for none)
+- `CON_CHANGED limit=<n> interval=<ms>\r\n` — an `if-` check failed;
+  nothing changed, and these are the current values
+- `OUT_OF_MEMORY\r\n` — 10,000 keys already have settings. Clearing one
+  always works.
+- `BAD_FORMAT\r\n` — a bad key, field or value, a field twice, or no
+  setting
+
+### stats-con \<key\>\r\n
+
+Response: `OK <bytes>\r\n<yaml>\r\n`, or `NOT_FOUND\r\n` for a key with no
+settings and no ready or reserved jobs. Fields are in
+[statistics.md](statistics.md#con-key-stats-stats-con-key).
+
+### list-cons\r\n
+
+The keys with settings, one `- <key>` line each, as `list-tubes` lists tubes.
+
+Response: `OK <bytes>\r\n<yaml>\r\n`
+
 ## Other Commands
 
 ### peek \<id\>\r\n / peek-ready\r\n / peek-delayed\r\n / peek-buried\r\n / peek-reserved\r\n
@@ -504,6 +596,8 @@ Close the connection.
 | Default max job size | 1 MiB (1048576 bytes) — beanstalkd's default is 65535 |
 | Max possible job size | 1GB |
 | Max jobs in `put-batch`, `reserve-batch`, `delete-batch` | 1000 each |
+| Max `con:` keys with settings | 10,000 |
+| `con-set` interval | 1 ms to 1 day (86,400,000 ms) |
 | Max `put-batch` frame | 16 MiB, or one max-size job and its line if larger |
 | Urgent priority threshold | < 1024 |
 | Default TTR | 1 second |

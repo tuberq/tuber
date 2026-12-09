@@ -304,6 +304,17 @@ Up to 3 `con:api` jobs can be reserved simultaneously. `con:key` (no `:N`) defau
 
 If jobs sharing a key declare different limits, the strictest wins: the key's limit is the smallest declared by any of its ready or reserved jobs. So a job that asked for one at a time never runs beside another, and after a deploy raises a key's limit, it takes effect once the jobs declaring the old one are done. A delayed job tightens the limit once it's due, an `aft:` job once its group completes, and a buried one once it's kicked.
 
+#### Settings on the key
+
+`con-set` gives a key a limit, overriding every job's `:N` at once, up or down, and an interval: the least time, in milliseconds, between starts of its jobs, across every tube and worker. For scraping a site that allows 2 requests a second, 4 at a time:
+
+```text
+con-set shopify limit=4 interval=500
+CON_SET limit=4 interval=500
+```
+
+The jobs then name only the key (`con:shopify`). While the key waits out its interval, `reserve` hands out other jobs, and a parked reserve starts the moment the interval ends. `limit=0` pauses the key. `if-interval=<ms>` makes it a compare-and-set, so a worker that sees a 429 can back off without ten workers each doubling the interval. `stats-con <key>` and `list-cons` show the settings, and `reserve-meta` reports them on each job. **In this release they're held in memory only**, so a restart clears them: have apps send theirs on connect with `if-limit=-` / `if-interval=-`, which leaves values tuned by hand alone. See [`docs/protocol.md`](docs/protocol.md#concurrency-key-commands).
+
 **A key is shared across tubes, so give it one limit everywhere.** A single plain `con:k` job, put from any tube or app, holds every `con:k` job to one at a time for as long as it's ready or reserved, including while its tube is paused.
 
 Burying or releasing-with-delay a job frees its concurrency slot immediately — the slot is only held while the job is reserved. Delayed jobs don't occupy a slot until they become ready and are reserved. Use `stats-job <id>` to check a job's current state if reserves are unexpectedly blocked.

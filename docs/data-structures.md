@@ -60,10 +60,28 @@ HashMap instead, which is cleaner.
 A tube's ready jobs. Untagged jobs sit in one `IndexHeap`. Jobs with a `con:`
 key sit in a `BTreeSet` ordered by key and then `(priority, job_id)`, and each
 key's best job also sits in a second `IndexHeap`, `heads`. Whether a key is
-blocked depends only on the key (its reservations against its limit), so a
-reserve walks `heads` best-first and passes one entry per blocked key, never a
-key's whole backlog. `heads` keeps blocked keys too: a key's slots are shared by
-every tube, so checking at reserve time spares each tube from tracking them.
+blocked depends only on the key (its reservations against its limit, and its
+interval), so a reserve walks `heads` best-first and passes one entry per
+blocked key, never a key's whole backlog. `heads` keeps blocked keys too: a
+key's slots are shared by every tube, so checking at reserve time spares each
+tube from tracking them. A key waiting out an interval is blocked with nothing
+running, so those can outnumber the jobs in flight; each costs a reserve about
+90 ns.
+
+## ConKeys
+
+Every `con:` key with something running, declared or set, one `ConKey` each in
+a `HashMap`, so a reserve asks one table whether a key is blocked. An entry
+holds the key's reservations, the limits its ready and reserved jobs declare
+(limit → jobs declaring it, so the strictest is the first), its `con-set`
+limit and interval, and the time of its last reserve while it has an
+interval. It goes once it holds none of them.
+
+Beside the table, a `BinaryHeap` of the times keys' intervals end, for the
+engine's timer. A reserve on a key with an interval pushes its next start, and
+a `con-set` pushes the key's moved one; an entry left stale costs one pass over
+the parked reserves when it comes due. Once the heap holds more than twice the
+keys with settings, it's rebuilt from the keys' next starts.
 
 ## Tube
 

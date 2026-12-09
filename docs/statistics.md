@@ -239,7 +239,8 @@ Returns per-job statistics in YAML format.
 | `group` | Group name (empty if none) |
 | `after-group` | After-group dependency (empty if none) |
 | `concurrency-key` | Concurrency key (empty if none) |
-| `concurrency-limit` | The limit this job declared. The key's limit is the smallest declared by its ready and reserved jobs |
+| `concurrency-limit` | The key's limit in force: its `con-set` limit, or else the smallest `:N` declared by its ready and reserved jobs and this one (0 if no key) |
+| `concurrency-interval` | The key's `con-set` interval in ms (0 if none, or no key) |
 | `file` | WAL file sequence number (0 if no WAL) |
 
 ## Group Stats (`stats-group <name>`)
@@ -263,6 +264,21 @@ query time, so they always reflect current state without depending on
 counter bookkeeping at every transition. Field names are intentionally
 bare (no `current-jobs-` prefix) since `stats-group` is a tuber
 extension and has no beanstalkd-client compatibility surface.
+
+## Con Key Stats (`stats-con <key>`)
+
+One `con:` key, in YAML. `NOT_FOUND` for a key with no settings and no ready
+or reserved jobs. Times are in milliseconds, as `con-set` takes them.
+
+| Field | Description |
+|---|---|
+| `key` | The key |
+| `limit` | The limit in force: the `con-set` limit, or else the smallest `:N` its ready and reserved jobs declare, 1 if none |
+| `limit-set` | `true` if the limit comes from `con-set`, `false` if from the jobs |
+| `interval` | The `con-set` interval (0 if none) |
+| `interval-left` | Until the interval lets another job start (0 if it can now) |
+| `running` | The key's reserved jobs |
+| `ready` | The key's ready jobs, in any tube |
 
 ## Schedule Stats (`stats-schedule <owner> <name>`)
 
@@ -348,6 +364,18 @@ Each has a `tube` label:
 | `tuber_tube_processing_time_p99{tube="..."}` | Processing time p99 |
 | `tuber_tube_queue_time_ewma{tube="..."}` | Queue time EWMA |
 | `tuber_tube_idp_dedups_total{tube="...",state="..."}` | `idp:` dedups by state of the job matched (`ready`, `reserved`, `delayed`, `buried`, `deleted`). Alert on `state="buried"` rising |
+
+### Per-key metrics
+
+For each `con:` key with settings (`list-cons`), with a `key` label. Keys
+named only by jobs are left out, since there may be one per user:
+
+| Metric | Description |
+|---|---|
+| `tuber_con_limit{key="..."}` | The limit in force |
+| `tuber_con_interval_seconds{key="..."}` | The interval between starts (0 for none) |
+| `tuber_con_running_jobs{key="..."}` | Reserved jobs |
+| `tuber_con_ready_jobs{key="..."}` | Ready jobs |
 
 ### Per-schedule metrics
 
