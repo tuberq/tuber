@@ -3117,3 +3117,312 @@ async fn test_put_batch_survives_restart_at_sync_zero() {
         c.ckresp(&format!("INSERTED {id} READY\r\n")).await;
     }
 }
+
+// --- tuber check ---
+
+/// Run `tuber check -b <dir>` with `extra` args, its copy in a scratch
+/// folder of its own, and check it removed the copy. Returns the exit code
+/// and what it printed, stdout then stderr.
+async fn run_check(dir: &Path, extra: &[&str]) -> (i32, String) {
+    let scratch = tempfile::tempdir().unwrap();
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_tuber"))
+        .args(["check", "-b", dir.to_str().unwrap()])
+        .args(["--scratch", scratch.path().to_str().unwrap()])
+        .args(extra)
+        .env_remove("TUBER_BINLOG_DIR")
+        .env_remove("TUBER_WAL_SKIP_CORRUPT")
+        .env_remove("TUBER_MIGRATE_WAL")
+        .output()
+        .await
+        .unwrap();
+    let left: Vec<_> = std::fs::read_dir(scratch.path()).unwrap().collect();
+    assert!(left.is_empty(), "the copy was left behind: {left:?}");
+    let mut report = String::from_utf8_lossy(&out.stdout).into_owned();
+    report.push_str(&String::from_utf8_lossy(&out.stderr));
+    (out.status.code().expect("exited"), report)
+}
+
+/// The rest of the report's line for `field`, e.g. "Jobs".
+fn report_line<'a>(report: &'a str, field: &str) -> &'a str {
+    report
+        .lines()
+        .find_map(|l| l.strip_prefix(field).filter(|rest| rest.starts_with(' ')))
+        .unwrap_or_else(|| panic!("no {field} line in:\n{report}"))
+        .trim()
+}
+
+/// `key: value` from a `stats` reply.
+fn stat(stats: &str, key: &str) -> u64 {
+    stats
+        .lines()
+        .find_map(|l| l.strip_prefix(&format!("{key}: ")))
+        .unwrap_or_else(|| panic!("no {key} in:\n{stats}"))
+        .parse()
+        .unwrap()
+}
+
+/// Make everything under `dir` read-only, or writable again, as a
+/// read-only mount would.
+fn set_read_only(dir: &Path, read_only: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut paths: Vec<PathBuf> = dir_snapshot(dir).into_keys().collect();
+    paths.push(dir.to_path_buf());
+    // Folders last when locking, first when unlocking, so each is reachable.
+    if !read_only {
+        paths.reverse();
+    }
+    for path in paths {
+        let mode = match (path.is_dir(), read_only) {
+            (true, true) => 0o555,
+            (true, false) => 0o755,
+            (false, true) => 0o444,
+            (false, false) => 0o644,
+        };
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn test_check_reports_a_clean_directory_as_its_server_counted_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let stats = {
+        let srv = TestServer::start_with_wal(dir.path()).await;
+        let mut c = srv.connect().await;
+        for tube in ["fetch", "fetch", "mail"] {
+            c.mustsend(&format!("use {tube}\r\n")).await;
+            c.readline().await;
+            c.mustsend("put 0 0 60 1\r\na\r\n").await;
+            c.readline().await;
+        }
+        c.mustsend("put 0 3600 60 1\r\nb\r\n").await;
+        c.readline().await;
+        c.mustsend("put 0 0 60 1 idp:KEY:3600\r\nc\r\n").await;
+        c.ckresp("INSERTED 5\r\n").await;
+        c.mustsend("reserve-job 5\r\n").await;
+        c.readline().await;
+        c.readline().await;
+        c.mustsend("bury 5 0\r\n").await;
+        c.ckresp("BURIED\r\n").await;
+        c.mustsend("put 0 0 60 1 idp:GONE:3600\r\nd\r\n").await;
+        c.ckresp("INSERTED 6\r\n").await;
+        c.mustsend("delete 6\r\n").await;
+        c.ckresp("DELETED\r\n").await;
+        c.mustsend("stats\r\n").await;
+        let stats = c.read_ok_body().await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(c);
+        let _ = srv.shutdown();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        stats
+    };
+
+    let before = dir_snapshot(dir.path());
+    set_read_only(dir.path(), true);
+    let (code, report) = run_check(dir.path(), &[]).await;
+    set_read_only(dir.path(), false);
+    assert!(
+        dir_snapshot(dir.path()) == before,
+        "the directory was changed"
+    );
+
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report_line(&report, "Startup"), "opens cleanly");
+    assert_eq!(report_line(&report, "Changes"), "none");
+    assert_eq!(
+        report_line(&report, "Jobs"),
+        format!(
+            "{} (ready {}, reserved {}, delayed {}, held {}, buried {})",
+            stat(&stats, "current-jobs-ready")
+                + stat(&stats, "current-jobs-reserved")
+                + stat(&stats, "current-jobs-delayed")
+                + stat(&stats, "current-jobs-held")
+                + stat(&stats, "current-jobs-buried"),
+            stat(&stats, "current-jobs-ready"),
+            stat(&stats, "current-jobs-reserved"),
+            stat(&stats, "current-jobs-delayed"),
+            stat(&stats, "current-jobs-held"),
+            stat(&stats, "current-jobs-buried"),
+        )
+    );
+    assert_eq!(
+        report_line(&report, "Jobs"),
+        "5 (ready 3, reserved 0, delayed 1, held 0, buried 1)"
+    );
+    assert_eq!(report_line(&report, "Cooldowns"), "1");
+    assert_eq!(
+        report_line(&report, "Tubes"),
+        stat(&stats, "current-tubes").to_string()
+    );
+}
+
+#[tokio::test]
+async fn test_check_reports_a_crash_s_torn_tail_but_opens_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let seg = ten_toast_jobs(dir.path()).await;
+    let mut data = std::fs::read(&seg).unwrap();
+    data.extend_from_slice(&[0xAB; 7]);
+    std::fs::write(&seg, &data).unwrap();
+
+    let (code, report) = run_check(dir.path(), &[]).await;
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report_line(&report, "Startup"), "opens cleanly");
+    let changes = report_line(&report, "Changes");
+    assert!(changes.contains("body.000000"), "{report}");
+    assert!(changes.contains("7 bytes"), "{report}");
+    assert!(changes.contains("what a crash leaves"), "{report}");
+    assert_eq!(
+        report_line(&report, "Jobs"),
+        "10 (ready 10, reserved 0, delayed 0, held 0, buried 0)"
+    );
+}
+
+#[tokio::test]
+async fn test_check_says_a_newer_tuber_s_directory_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    write_wal_one_record_per_segment(dir.path());
+    set_wal_segment_version(dir.path(), 4, tuber::wal::WAL_VERSION + 1);
+
+    let (code, report) = run_check(dir.path(), &[]).await;
+    assert_eq!(code, 1, "{report}");
+    let startup = report_line(&report, "Startup");
+    assert!(startup.starts_with("refuses:"), "{report}");
+    assert!(
+        startup.contains("binlog.000004 was written by a newer tuber"),
+        "{report}"
+    );
+}
+
+#[tokio::test]
+async fn test_check_calls_a_version_no_tuber_wrote_damage() {
+    // Past NEWER_FORMAT_SPAN: damage, which loses data either way.
+    let dir = tempfile::tempdir().unwrap();
+    write_wal_one_record_per_segment(dir.path());
+    let version = tuber::wal::WAL_VERSION + tuber::wal::NEWER_FORMAT_SPAN + 1;
+    set_wal_segment_version(dir.path(), 3, version);
+
+    let (code, report) = run_check(dir.path(), &[]).await;
+    assert_eq!(code, 2, "{report}");
+    let startup = report_line(&report, "Startup");
+    assert!(startup.starts_with("would lose data:"), "{report}");
+    assert!(
+        startup.contains("binlog.000003 has a bad header"),
+        "{report}"
+    );
+
+    // Job 1's delete was in segment 3.
+    let (code, report) = run_check(dir.path(), &["--wal-skip-corrupt"]).await;
+    assert_eq!(code, 2, "{report}");
+    assert!(
+        report_line(&report, "Startup").starts_with("would lose data"),
+        "{report}"
+    );
+    let changes = report_line(&report, "Changes");
+    assert!(changes.contains("binlog.000003"), "{report}");
+    assert!(changes.contains("set aside"), "{report}");
+    assert_eq!(
+        report_line(&report, "Jobs"),
+        "3 (ready 3, reserved 0, delayed 0, held 0, buried 0)"
+    );
+}
+
+#[tokio::test]
+async fn test_check_names_a_damaged_older_segment_and_what_skipping_it_drops() {
+    let dir = tempfile::tempdir().unwrap();
+    write_wal_one_record_per_segment(dir.path());
+    let seg = corrupt_wal_segment(dir.path(), 3);
+    let len = std::fs::metadata(&seg).unwrap().len();
+
+    let (code, report) = run_check(dir.path(), &[]).await;
+    assert_eq!(code, 2, "{report}");
+    let startup = report_line(&report, "Startup");
+    assert!(startup.starts_with("would lose data:"), "{report}");
+    assert!(
+        startup.contains("binlog.000003 has a corrupt record"),
+        "{report}"
+    );
+
+    let (code, report) = run_check(dir.path(), &["--wal-skip-corrupt"]).await;
+    assert_eq!(code, 2, "{report}");
+    let changes = report_line(&report, "Changes");
+    assert!(
+        changes.contains("binlog.000003 has a corrupt record"),
+        "{report}"
+    );
+    // Cut at the damaged record, whatever came before it.
+    let at: u64 = changes
+        .split("cut at byte ")
+        .nth(1)
+        .and_then(|rest| rest.split(',').next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("no cut in {report}"));
+    assert!(
+        changes.contains(&format!("dropping the {} bytes past it", len - at)),
+        "{report}"
+    );
+    assert_eq!(
+        report_line(&report, "Jobs"),
+        "3 (ready 3, reserved 0, delayed 0, held 0, buried 0)"
+    );
+}
+
+#[tokio::test]
+async fn test_check_counts_jobs_whose_bodies_are_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let seg = ten_toast_jobs(dir.path()).await;
+    std::fs::remove_file(&seg).unwrap();
+
+    let (code, report) = run_check(dir.path(), &[]).await;
+    assert_eq!(code, 2, "{report}");
+    assert!(
+        report_line(&report, "Startup").starts_with("would lose data"),
+        "{report}"
+    );
+    assert!(
+        report_line(&report, "Bodies").starts_with("10 missing"),
+        "{report}"
+    );
+    assert_eq!(
+        report_line(&report, "Jobs"),
+        "0 (ready 0, reserved 0, delayed 0, held 0, buried 0)"
+    );
+}
+
+#[tokio::test]
+async fn test_check_says_an_older_wal_needs_migrate_wal_and_shows_the_result() {
+    let dir = tempfile::tempdir().unwrap();
+    write_v7_wal_with_cooldown(dir.path(), 1);
+
+    let (code, report) = run_check(dir.path(), &[]).await;
+    assert_eq!(code, 1, "{report}");
+    let startup = report_line(&report, "Startup");
+    assert!(
+        startup.starts_with("refuses: needs --migrate-wal"),
+        "{report}"
+    );
+    assert!(startup.contains("v7"), "{report}");
+    assert_eq!(
+        report_line(&report, "Cooldowns"),
+        "1",
+        "migrated on the copy"
+    );
+
+    let (code, report) = run_check(dir.path(), &["--migrate-wal"]).await;
+    assert_eq!(code, 0, "{report}");
+    assert!(
+        report_line(&report, "Startup").starts_with("opens cleanly"),
+        "{report}"
+    );
+    assert_eq!(report_line(&report, "Cooldowns"), "1");
+}
+
+#[tokio::test]
+async fn test_check_refuses_a_directory_a_running_server_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = TestServer::start_with_wal(dir.path()).await;
+
+    let (code, report) = run_check(dir.path(), &[]).await;
+    assert_eq!(code, 3, "{report}");
+    assert!(report.contains("running"), "{report}");
+    assert!(report.contains("snapshot"), "{report}");
+    drop(srv);
+}

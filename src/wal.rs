@@ -50,7 +50,8 @@ const WAL_MAGIC: &[u8; 4] = b"TWAL";
 ///   WAL too, from two files beside it: a schedule set record holds one
 ///   owner's entries, and a schedule fired record one entry's last fire.
 pub const WAL_VERSION: u32 = 9;
-const WAL_VERSION_MIN: u32 = 3; // Oldest version we can still read
+/// The oldest WAL version this binary reads.
+pub const WAL_VERSION_MIN: u32 = 3;
 
 // v6 body_kind discriminant values
 const BODY_KIND_INLINE: u8 = 0x00;
@@ -266,6 +267,83 @@ impl std::error::Error for NewerFormat {}
 impl From<NewerFormat> for io::Error {
     fn from(e: NewerFormat) -> Self {
         io::Error::other(e)
+    }
+}
+
+/// Damage that stops startup: a WAL or TOAST segment that holds what was
+/// once durable and can't be read whole. The message names the segment and
+/// the way forward. Inside the `io::Error` that [`Wal::replay`] and
+/// [`BodyStore::open_with_recovery_point`] return, so `tuber check` can tell
+/// it from a refusal that loses nothing.
+///
+/// [`BodyStore::open_with_recovery_point`]: crate::body_store::BodyStore::open_with_recovery_point
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Damaged(pub String);
+
+impl std::fmt::Display for Damaged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Damaged {}
+
+impl From<Damaged> for io::Error {
+    fn from(e: Damaged) -> Self {
+        io::Error::other(e)
+    }
+}
+
+/// Something a start did to a WAL or TOAST file beyond reading it. The
+/// server logs each as it happens; [`Wal::startup_changes`] and
+/// [`BodyStore::startup_changes`] keep them for `tuber check`.
+///
+/// [`BodyStore::startup_changes`]: crate::body_store::BodyStore::startup_changes
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartupChange {
+    pub path: PathBuf,
+    /// What was found, as the log says it, e.g. "has a corrupt record at
+    /// offset 120 of 300 bytes (...)".
+    pub found: String,
+    pub action: ChangeAction,
+    /// Whether what went had been durable. False only for what a crash
+    /// leaves: a torn tail, or a segment created just before it.
+    pub lost: bool,
+}
+
+/// What a start did to a file ([`StartupChange`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeAction {
+    /// Cut at byte `at`, dropping the `dropped` bytes past it. A damaged
+    /// segment's copy is kept as `.corrupt` first, if it could be.
+    Cut { at: u64, dropped: u64 },
+    /// Moved aside whole, as `.corrupt`.
+    SetAside,
+    /// Removed: it held nothing.
+    Removed,
+    /// Its torn file header written again.
+    HeaderRewritten,
+    /// Left as it is: it ends before the TOAST recovery point, so the
+    /// bodies that were past its end are gone.
+    EndsEarly,
+}
+
+impl std::fmt::Display for StartupChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}: ", self.path.display(), self.found)?;
+        match self.action {
+            ChangeAction::Cut { at, dropped } => {
+                write!(f, "cut at byte {at}, dropping the {dropped} bytes past it")?
+            }
+            ChangeAction::SetAside => write!(f, "set aside as .corrupt")?,
+            ChangeAction::Removed => write!(f, "removed")?,
+            ChangeAction::HeaderRewritten => write!(f, "header written again")?,
+            ChangeAction::EndsEarly => write!(f, "the bodies past its end are gone")?,
+        }
+        if !self.lost {
+            write!(f, " (what a crash leaves)")?;
+        }
+        Ok(())
     }
 }
 
@@ -1424,7 +1502,7 @@ fn damaged_segment_error(path: &Path, damage: &str, older: bool) -> io::Error {
     } else {
         ""
     };
-    io::Error::other(format!(
+    Damaged(format!(
         "WAL segment {} {damage}. {why}Replaying past the damage would lose the \
          changes recorded there: a lost delete brings its job back, and a lost put \
          loses its job. \
@@ -1434,13 +1512,14 @@ fn damaged_segment_error(path: &Path, damage: &str, older: bool) -> io::Error {
         path.display(),
         corrupt_sidecar_path(path).display(),
     ))
+    .into()
 }
 
 /// The error that stops a `--wal-skip-corrupt` replay at a damaged older
 /// segment it can't keep a copy of. Cutting the segment without one would
 /// destroy the records past the damage, which may still be recoverable.
 fn uncopied_segment_error(path: &Path, damage: &str, err: &io::Error) -> io::Error {
-    io::Error::other(format!(
+    Damaged(format!(
         "WAL segment {} {damage}. --wal-skip-corrupt replays the records before the \
          damage and cuts the segment there, but couldn't keep a copy of it as {} first \
          ({err}), and cutting it without one would destroy the records past the damage. \
@@ -1449,6 +1528,7 @@ fn uncopied_segment_error(path: &Path, damage: &str, err: &io::Error) -> io::Err
         path.display(),
         corrupt_sidecar_path(path).display(),
     ))
+    .into()
 }
 
 fn write_header(w: &mut impl Write, generation: u32) -> io::Result<()> {
@@ -1625,6 +1705,8 @@ pub struct Wal {
     toast_mark: Option<DurablePoint>,
     /// The schedules the last replay found, until taken.
     replayed_schedules: ReplayedSchedules,
+    /// What the last replay did to segments beyond reading them.
+    startup_changes: Vec<StartupChange>,
     /// Optional tap on the write path; see [`WalObserver`]. Absent in
     /// normal operation — a `None` check is the whole hot-path cost.
     observer: Option<Box<dyn WalObserver>>,
@@ -1755,6 +1837,7 @@ impl Wal {
             body_store: None,
             toast_mark: None,
             replayed_schedules: ReplayedSchedules::default(),
+            startup_changes: Vec::new(),
             observer: None,
             generation: 0,
             lock_fd: Some(lock_fd),
@@ -2410,6 +2493,12 @@ impl Wal {
         std::mem::take(&mut self.replayed_schedules)
     }
 
+    /// What the last [`Wal::replay`] did to segments beyond reading them:
+    /// each one it cut, set aside or removed, in order.
+    pub fn startup_changes(&self) -> &[StartupChange] {
+        &self.startup_changes
+    }
+
     /// Drop the reference a record holds on its segment, once what it
     /// records has ended (an expired cooldown) or been rewritten elsewhere.
     pub fn release_record(&mut self, record: RecordRef) {
@@ -2537,12 +2626,20 @@ impl Wal {
                         ));
                     }
                     match quarantine_corrupt_segment(path) {
-                        Ok(dest) => tracing::error!(
-                            "WAL: unreadable segment {:?} ({}); quarantined to {:?}",
-                            path,
-                            e,
-                            dest
-                        ),
+                        Ok(dest) => {
+                            tracing::error!(
+                                "WAL: unreadable segment {:?} ({}); quarantined to {:?}",
+                                path,
+                                e,
+                                dest
+                            );
+                            self.startup_changes.push(StartupChange {
+                                path: path.clone(),
+                                found: format!("is unreadable ({e})"),
+                                action: ChangeAction::SetAside,
+                                lost: true,
+                            });
+                        }
                         Err(re) => tracing::error!(
                             "WAL: unreadable segment {:?} ({}); quarantine failed: {}",
                             path,
@@ -2595,12 +2692,23 @@ impl Wal {
                     // evidence and logging at ERROR.
                     if data.len() < HEADER_SIZE && *seq == newest_seq {
                         match fs::remove_file(path) {
-                            Ok(()) => tracing::info!(
-                                "WAL: removed empty segment {:?} ({} bytes, no header — \
-                                 created just before a crash, holds no records)",
-                                path,
-                                data.len(),
-                            ),
+                            Ok(()) => {
+                                tracing::info!(
+                                    "WAL: removed empty segment {:?} ({} bytes, no header — \
+                                     created just before a crash, holds no records)",
+                                    path,
+                                    data.len(),
+                                );
+                                self.startup_changes.push(StartupChange {
+                                    path: path.clone(),
+                                    found: format!(
+                                        "is {} bytes, shorter than its header",
+                                        data.len()
+                                    ),
+                                    action: ChangeAction::Removed,
+                                    lost: false,
+                                });
+                            }
                             Err(re) => tracing::warn!(
                                 "WAL: failed to remove empty segment {:?}: {}",
                                 path,
@@ -2618,12 +2726,20 @@ impl Wal {
                         ));
                     }
                     match quarantine_corrupt_segment(path) {
-                        Ok(dest) => tracing::error!(
-                            "WAL: bad header in {:?} ({}); quarantined to {:?}",
-                            path,
-                            e,
-                            dest
-                        ),
+                        Ok(dest) => {
+                            tracing::error!(
+                                "WAL: bad header in {:?} ({}); quarantined to {:?}",
+                                path,
+                                e,
+                                dest
+                            );
+                            self.startup_changes.push(StartupChange {
+                                path: path.clone(),
+                                found: format!("has a bad header ({e})"),
+                                action: ChangeAction::SetAside,
+                                lost: true,
+                            });
+                        }
                         Err(re) => tracing::error!(
                             "WAL: bad header in {:?} ({}); quarantine failed: {}",
                             path,
@@ -2908,6 +3024,17 @@ impl Wal {
                         {
                             tracing::warn!("WAL: failed to truncate {:?}: {}", path, te);
                         }
+                        // In the newest, what a crash leaves (replay can't
+                        // tell a torn tail from damage there).
+                        self.startup_changes.push(StartupChange {
+                            path: path.clone(),
+                            found: damage,
+                            action: ChangeAction::Cut {
+                                at: offset as u64,
+                                dropped: (data.len() - offset) as u64,
+                            },
+                            lost: older,
+                        });
                         break;
                     }
                 }

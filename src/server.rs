@@ -4761,6 +4761,80 @@ impl Default for StateConfig<'_> {
     }
 }
 
+/// The settings of the start [`check_startup`] runs: those of a server's
+/// that change what startup does.
+pub struct CheckConfig<'a> {
+    pub dir: &'a Path,
+    pub max_job_size: u32,
+    /// `--max-jobs-size`: replay refuses a job set larger in memory.
+    pub max_job_bytes: Option<u64>,
+    pub migrate_wal: bool,
+    pub wal_skip_corrupt: bool,
+}
+
+/// What a start on a WAL directory gave, for `tuber check`.
+#[derive(Debug)]
+pub struct StartupCheck {
+    /// What WAL replay and opening TOAST did to segments, in order.
+    pub changes: Vec<crate::wal::StartupChange>,
+    pub jobs: usize,
+    /// As `stats` counts them.
+    pub ready: u64,
+    pub reserved: u64,
+    pub delayed: u64,
+    pub held: u64,
+    pub buried: u64,
+    pub cooldowns: usize,
+    pub tubes: usize,
+    pub schedule_owners: usize,
+    pub schedule_entries: usize,
+    /// Jobs dropped because TOAST lacks their bodies, or holds others.
+    pub missing_bodies: u64,
+    /// TOAST bodies dropped: of jobs the WAL saw deleted, then of no job.
+    pub orphan_bodies: u64,
+    pub stranded_bodies: u64,
+}
+
+/// Start on `cfg.dir` as `tuber server -b` would, up to serving, and say
+/// what that gave. The directory is changed as a start changes it, so
+/// `tuber check` runs this on a copy. An error is what the server would
+/// stop with.
+pub fn check_startup(cfg: CheckConfig<'_>) -> io::Result<StartupCheck> {
+    let state = build_state(StateConfig {
+        max_job_size: cfg.max_job_size,
+        max_job_bytes: cfg.max_job_bytes,
+        // Only puts are refused for disk: a start never is.
+        max_storage_bytes: Some(u64::MAX),
+        wal_dir: Some(cfg.dir),
+        migrate_wal: cfg.migrate_wal,
+        wal_skip_corrupt: cfg.wal_skip_corrupt,
+        ..StateConfig::default()
+    })?;
+    let mut changes = Vec::new();
+    if let Some(wal) = &state.wal {
+        changes.extend_from_slice(wal.startup_changes());
+    }
+    if let Some(body_store) = &state.body_store {
+        changes.extend_from_slice(body_store.startup_changes());
+    }
+    Ok(StartupCheck {
+        changes,
+        jobs: state.jobs.len(),
+        ready: state.ready_ct,
+        reserved: state.stats.reserved_ct,
+        delayed: state.tubes.values().map(|t| t.delay.len() as u64).sum(),
+        held: state.tubes.values().map(|t| t.stat.held_ct).sum(),
+        buried: state.stats.buried_ct,
+        cooldowns: state.cooldown_expiry.len(),
+        tubes: state.tubes.len(),
+        schedule_owners: state.schedules.owners().count(),
+        schedule_entries: state.schedules.len(),
+        missing_bodies: state.stats.recovered_missing_bodies,
+        orphan_bodies: state.stats.reclaimed_orphan_bodies,
+        stranded_bodies: state.stats.reclaimed_stranded_bodies,
+    })
+}
+
 /// Build ServerState, replaying the WAL if `wal_dir` is set.
 ///
 /// On a large binlog this can take seconds to minutes and allocate

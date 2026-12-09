@@ -457,6 +457,11 @@ stops startup with a message suggesting `--wal-skip-corrupt`, which would
 start without it. Starting one of those on a directory a later tuber has
 written to can lose jobs, and bring deleted ones back.
 
+To find out before switching, run the binary you're switching to as
+`tuber check -b <dir> --scratch <dir>` (0.21.0 and later). It runs the
+start on a copy and reports this refusal, a `--migrate-wal` gate, damage,
+and what the start would cut or set aside; see the README's Check section.
+
 ### Corruption handling
 
 A crash can only damage the **newest** segment: it cuts the last writes

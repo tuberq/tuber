@@ -1,0 +1,408 @@
+//! CLI `check` command: what a start on a WAL directory would do, found by
+//! running one on a copy ([#17](https://github.com/tuberq/tuber/issues/17)).
+//!
+//! A start changes the directory: it cuts torn tails, sets damaged segments
+//! aside, removes empty ones and writes a new segment. A read-only mode
+//! would need a dry run on each of those paths, so this copies the
+//! directory instead and runs the server's own startup on the copy
+//! (`server::check_startup`), which also exercises the code a real start
+//! runs. `fs::copy` clones a file where the filesystem can (APFS, btrfs,
+//! XFS), so a copy beside the directory costs little there.
+//!
+//! The source is only read: opened, copied, and its `lock` taken shared, so
+//! a running server, which holds it exclusively, is refused rather than
+//! copied mid-write, and a server can't start on it during the copy.
+
+use std::fs::{self, File};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use clap::Args;
+
+use crate::body_store::{TOAST_VERSION, TOAST_VERSION_NO_HEADER_CRC};
+use crate::outln;
+use crate::server::{CheckConfig, StartupCheck};
+use crate::wal::{Damaged, WAL_VERSION, WAL_VERSION_MIN, Wal, WalConfig, format_bytes};
+
+/// Exit status: it opens cleanly.
+pub const OPENS: i32 = 0;
+/// Exit status: it refuses to start, and nothing is lost.
+pub const REFUSES: i32 = 1;
+/// Exit status: it would lose data, or refuses to start because of damage
+/// that the way past (`--wal-skip-corrupt`) would lose.
+pub const LOSES_DATA: i32 = 2;
+/// Exit status: the check itself couldn't run.
+pub const COULD_NOT_CHECK: i32 = 3;
+
+/// The `check` subcommand's flags. Those that change what a start does are
+/// the server's, env vars included, so a check run where the server runs
+/// checks the start it would make.
+#[derive(Args, Debug)]
+pub struct CheckArgs {
+    /// WAL directory to check. Only read: the start runs on a copy.
+    #[arg(short = 'b', long, env = "TUBER_BINLOG_DIR")]
+    pub binlog_dir: PathBuf,
+
+    /// Folder to copy the WAL directory into, outside it; the copy is
+    /// removed afterwards. On the same filesystem, where it can clone
+    /// files, the copy costs little; elsewhere it takes the directory's
+    /// size.
+    #[arg(long)]
+    pub scratch: PathBuf,
+
+    /// As for `tuber server`: the largest job body.
+    #[arg(
+        short = 'z',
+        long,
+        default_value_t = crate::job::JOB_DATA_SIZE_LIMIT_DEFAULT,
+        value_parser = crate::cli::parse_max_job_size,
+        env = "TUBER_MAX_JOB_SIZE"
+    )]
+    pub max_job_size: u32,
+
+    /// As for `tuber server`: a start refuses a job set larger in memory.
+    /// 0 for unlimited.
+    #[arg(
+        long,
+        default_value_t = crate::job::JOBS_SIZE_LIMIT_DEFAULT,
+        value_parser = crate::server::parse_bytes,
+        env = "TUBER_MAX_JOBS_SIZE"
+    )]
+    pub max_jobs_size: u64,
+
+    /// As for `tuber server`. Without it, an older WAL is reported as a
+    /// refusal, and the copy is migrated anyway, to show the result.
+    #[arg(long, env = "TUBER_MIGRATE_WAL")]
+    pub migrate_wal: bool,
+
+    /// As for `tuber server`: start past damage, without what it held.
+    #[arg(long, env = "TUBER_WAL_SKIP_CORRUPT")]
+    pub wal_skip_corrupt: bool,
+
+    /// A running server whose `stats` to put beside the counts, e.g. the
+    /// one whose snapshot this is.
+    #[arg(long)]
+    pub compare: Option<String>,
+
+    /// Show the start's log (-V for info, -VV for debug)
+    #[arg(short = 'V', action = clap::ArgAction::Count)]
+    pub verbose: u8,
+}
+
+/// Run the check, print the report, and return the exit status.
+pub async fn run(args: CheckArgs) -> i32 {
+    if args.verbose > 0 {
+        crate::telemetry::init(if args.verbose == 1 {
+            tracing::Level::INFO
+        } else {
+            tracing::Level::DEBUG
+        });
+    }
+    let mut report = Report::default();
+    let status = match check(&args, &mut report) {
+        Ok(status) => status,
+        Err(e) => {
+            crate::errln!("tuber check: {e}");
+            return COULD_NOT_CHECK;
+        }
+    };
+    if let Some(addr) = &args.compare {
+        report.line("Compare", compare(addr).await);
+    }
+    if let Err(e) = outln!("{}", report.0.trim_end()) {
+        crate::errln!("tuber check: {e}");
+        return COULD_NOT_CHECK;
+    }
+    status
+}
+
+/// The report: one `Field      value` line per field.
+#[derive(Default)]
+struct Report(String);
+
+impl Report {
+    fn line(&mut self, field: &str, value: impl std::fmt::Display) {
+        // Continuation lines line up under the first.
+        let value = value.to_string().replace('\n', "\n           ");
+        self.0.push_str(&format!("{field:<10} {value}\n"));
+    }
+}
+
+/// Copy, start, and report; `Err` when the check itself can't run.
+fn check(args: &CheckArgs, report: &mut Report) -> Result<i32, String> {
+    let source = &args.binlog_dir;
+    if !source.is_dir() {
+        return Err(format!("{} is not a directory", source.display()));
+    }
+    if !args.scratch.is_dir() {
+        return Err(format!(
+            "--scratch {} is not a directory",
+            args.scratch.display()
+        ));
+    }
+    let canonical = |p: &Path| fs::canonicalize(p).map_err(|e| format!("{}: {e}", p.display()));
+    if canonical(&args.scratch)?.starts_with(canonical(source)?) {
+        return Err(format!(
+            "--scratch {} is inside {}: put the copy outside the directory it copies",
+            args.scratch.display(),
+            source.display()
+        ));
+    }
+    let _lock = share_lock(source)?;
+
+    report.line(
+        "Binary",
+        format!(
+            "tuber {}, writes WAL v{WAL_VERSION} (reads v{WAL_VERSION_MIN}-v{WAL_VERSION}) and \
+             TOAST v{TOAST_VERSION} (reads v{TOAST_VERSION_NO_HEADER_CRC}-v{TOAST_VERSION})",
+            env!("CARGO_PKG_VERSION")
+        ),
+    );
+
+    let copy = Copy::new(
+        args.scratch
+            .join(format!("tuber-check-{}", std::process::id())),
+    )?;
+    let started = Instant::now();
+    let bytes = copy_dir(source, &copy.0, true)
+        .map_err(|e| format!("copying {} to {}: {e}", source.display(), copy.0.display()))?;
+    report.line(
+        "Directory",
+        format!(
+            "{}, copied to {} in {:.1} s ({})",
+            source.display(),
+            copy.0.display(),
+            started.elapsed().as_secs_f64(),
+            format_bytes(bytes)
+        ),
+    );
+    // Paths in what the start says are the copy's; name the source's.
+    let in_source =
+        |text: &str| text.replace(&copy.0.display().to_string(), &source.display().to_string());
+
+    // The format gate, first, as a start has it: a refusal only without
+    // --migrate-wal. The copy is migrated either way, to show the result.
+    let versions = match Wal::open(&copy.0, WalConfig::default()) {
+        Ok(wal) => {
+            let versions = wal.format_versions().map_err(|e| e.to_string())?;
+            report.line(
+                "WAL",
+                match versions {
+                    None => "no segments yet".to_string(),
+                    Some(v) => format!(
+                        "{} segment{}, {}, v{}{}",
+                        wal.file_count(),
+                        if wal.file_count() == 1 { "" } else { "s" },
+                        format_bytes(wal.total_disk_bytes()),
+                        v.newest,
+                        if v.min < v.newest {
+                            format!(" (oldest v{})", v.min)
+                        } else {
+                            String::new()
+                        }
+                    ),
+                },
+            );
+            versions
+        }
+        Err(e) => return Ok(refused(report, &e, &in_source)),
+    };
+    let needs_migrate = versions.filter(|v| v.newest < WAL_VERSION).map(|v| v.min);
+
+    let started = Instant::now();
+    let outcome = crate::server::check_startup(CheckConfig {
+        dir: &copy.0,
+        max_job_size: args.max_job_size,
+        max_job_bytes: (args.max_jobs_size != 0).then_some(args.max_jobs_size),
+        migrate_wal: args.migrate_wal || needs_migrate.is_some(),
+        wal_skip_corrupt: args.wal_skip_corrupt,
+    });
+    let check = match outcome {
+        Ok(check) => check,
+        Err(e) => return Ok(refused(report, &e, &in_source)),
+    };
+    let took = started.elapsed().as_secs_f64();
+
+    let loses_data = check.missing_bodies > 0 || check.changes.iter().any(|c| c.lost);
+    let (startup, status) = match needs_migrate {
+        _ if loses_data => (
+            "would lose data: it starts, but without what Changes and Bodies list".to_string(),
+            LOSES_DATA,
+        ),
+        Some(v) if !args.migrate_wal => (
+            format!(
+                "refuses: needs --migrate-wal (the WAL holds v{v} segments). With it, it \
+                 starts with what follows"
+            ),
+            REFUSES,
+        ),
+        Some(v) => (
+            format!("opens cleanly, migrating v{v} segments (--migrate-wal)"),
+            OPENS,
+        ),
+        None => ("opens cleanly".to_string(), OPENS),
+    };
+    report.line("Startup", startup);
+    report.line("Took", format!("{took:.1} s to start"));
+    write_counts(report, &check, &in_source);
+    Ok(status)
+}
+
+/// Report a start that stopped with `err`, and return its exit status.
+fn refused(report: &mut Report, err: &io::Error, in_source: &dyn Fn(&str) -> String) -> i32 {
+    let (verdict, status) = if err.get_ref().is_some_and(|e| e.is::<Damaged>()) {
+        ("would lose data", LOSES_DATA)
+    } else {
+        // A newer tuber's segment (`wal::NewerFormat`), the memory budget,
+        // or anything else a start stops at without losing what's on disk.
+        ("refuses", REFUSES)
+    };
+    report.line(
+        "Startup",
+        format!("{verdict}: {}", in_source(&err.to_string())),
+    );
+    status
+}
+
+fn write_counts(report: &mut Report, check: &StartupCheck, in_source: &dyn Fn(&str) -> String) {
+    let changes: Vec<String> = check
+        .changes
+        .iter()
+        .map(|c| in_source(&c.to_string()))
+        .collect();
+    report.line(
+        "Changes",
+        if changes.is_empty() {
+            "none".to_string()
+        } else {
+            changes.join("\n")
+        },
+    );
+    report.line(
+        "Jobs",
+        format!(
+            "{} (ready {}, reserved {}, delayed {}, held {}, buried {})",
+            check.jobs, check.ready, check.reserved, check.delayed, check.held, check.buried
+        ),
+    );
+    report.line("Cooldowns", check.cooldowns);
+    report.line(
+        "Schedules",
+        format!(
+            "{} entries of {} owners",
+            check.schedule_entries, check.schedule_owners
+        ),
+    );
+    report.line("Tubes", check.tubes);
+    report.line(
+        "Bodies",
+        format!(
+            "{} missing (their jobs dropped), {} of deleted jobs and {} of no job reclaimed",
+            check.missing_bodies, check.orphan_bodies, check.stranded_bodies
+        ),
+    );
+}
+
+/// The running server's counts, as `stats` gives them, or why not.
+async fn compare(addr: &str) -> String {
+    let stats = async {
+        let mut client = crate::client::TuberClient::connect(addr).await?;
+        client.stats().await
+    };
+    match stats.await {
+        Ok(stats) => {
+            let map = crate::client::parse_yaml_map(&stats);
+            let n = |key: &str| {
+                map.get(key)
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0)
+            };
+            let fields = ["ready", "reserved", "delayed", "held", "buried"];
+            let counts: Vec<u64> = fields
+                .iter()
+                .map(|f| n(&format!("current-jobs-{f}")))
+                .collect();
+            format!(
+                "{addr} reports {} jobs (ready {}, reserved {}, delayed {}, held {}, buried {})",
+                counts.iter().sum::<u64>(),
+                counts[0],
+                counts[1],
+                counts[2],
+                counts[3],
+                counts[4],
+            )
+        }
+        Err(e) => format!("{addr}: {e}"),
+    }
+}
+
+/// Take `dir`'s lock shared, without creating it, for as long as the
+/// returned file is held. A running server holds it exclusively, and is
+/// refused: a copy taken while it writes can show torn tails or missing
+/// segments that aren't damage.
+fn share_lock(dir: &Path) -> Result<Option<File>, String> {
+    use std::os::unix::io::AsRawFd;
+    let path = dir.join("lock");
+    let file = match File::open(&path) {
+        Ok(file) => file,
+        // No server has run here, so none is running.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
+    if ret != 0 {
+        let e = io::Error::last_os_error();
+        return Err(if e.kind() == io::ErrorKind::WouldBlock {
+            format!(
+                "{} is in use: a running tuber holds its lock. Stop it, or check a copy of \
+                 the directory made while it was stopped, or a filesystem snapshot",
+                dir.display()
+            )
+        } else {
+            format!("{}: {e}", path.display())
+        });
+    }
+    Ok(Some(file))
+}
+
+/// The copy, removed when dropped.
+struct Copy(PathBuf);
+
+impl Copy {
+    fn new(path: PathBuf) -> Result<Self, String> {
+        fs::create_dir(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(Copy(path))
+    }
+}
+
+impl Drop for Copy {
+    fn drop(&mut self) {
+        if let Err(e) = fs::remove_dir_all(&self.0) {
+            crate::errln!("tuber check: removing the copy {}: {e}", self.0.display());
+        }
+    }
+}
+
+/// Copy `from`'s files into the folder `to`, then its folders, so the WAL's
+/// segments are copied before TOAST's. The top folder's `lock` stays behind.
+/// Returns the bytes copied.
+fn copy_dir(from: &Path, to: &Path, top: bool) -> io::Result<u64> {
+    let mut bytes = 0;
+    let mut folders = Vec::new();
+    let mut entries: Vec<_> = fs::read_dir(from)?.collect::<Result<_, _>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let name = entry.file_name();
+        if entry.file_type()?.is_dir() {
+            folders.push(name);
+        } else if !(top && name == "lock") {
+            bytes += fs::copy(entry.path(), to.join(&name))?;
+        }
+    }
+    for name in folders {
+        fs::create_dir(to.join(&name))?;
+        bytes += copy_dir(&from.join(&name), &to.join(&name), false)?;
+    }
+    Ok(bytes)
+}
