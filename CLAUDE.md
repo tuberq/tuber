@@ -103,6 +103,8 @@ Tuber extensions beyond standard beanstalkd:
 
 Responses are text, e.g. `INSERTED <id>\r\n`, `RESERVED <id> <bytes>\r\n`, `DELETED\r\n`, `NOT_FOUND\r\n`, `BAD_FORMAT\r\n`. Two budget-exhausted responses: `OUT_OF_MEMORY\r\n` (in-RAM cap from `--max-jobs-size`) and `OUT_OF_STORAGE\r\n` (combined disk cap from `--max-storage-bytes`). A `put` that would close a cycle of groups waiting on each other gets `BAD_FORMAT CYCLE\r\n` (`Response::Cycle`; `ServerState::closes_cycle`, which searches `GroupState::waits_on` and its inverse `group_waiters` from both ends).
 
+Stats replies (`stats`, `stats-job`, `stats-tube`, `stats-group`, `stats-schedule`) are flat YAML, `key: value` lines after `---`. Every text field (a key, a name, `id` in `stats`, the uname fields, a schedule's spec and tags) goes out through `server::Quoted`: double-quoted, so every YAML reader keeps it a string (a `12345` key, a `yes` group), with anything that would need an escape, or that a YAML reader refuses or folds, sent as `?` (`server::unquotable`), so a reply holds no escapes and stripping the quotes gives the value; empty is `""`. Numbers, booleans, a job's `state` and `stats-schedule`'s RFC 3339 times stay bare, and so do the `- name` lines of `list-tubes`, which tuber's own `parse_yaml_list` and tuber-tui read without stripping quotes. `--name` refuses the same characters (`cli::parse_name`), rather than have them changed to `?`.
+
 ## Testing Strategy
 
 Port tests from `tmp/test*.c`:

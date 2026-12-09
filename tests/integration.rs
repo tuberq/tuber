@@ -1350,9 +1350,13 @@ async fn test_put_with_idempotency_key() {
 
     c.mustsend("stats-job 1\r\n").await;
     let body = c.read_ok_body().await;
-    assert!(body.contains("idempotency-key: abc123"), "body: {}", body);
     assert!(
-        body.contains("group: \n"),
+        body.contains("idempotency-key: \"abc123\""),
+        "body: {}",
+        body
+    );
+    assert!(
+        body.contains("group: \"\"\n"),
         "group should be empty, body: {}",
         body
     );
@@ -1369,10 +1373,10 @@ async fn test_put_with_all_extensions() {
 
     c.mustsend("stats-job 1\r\n").await;
     let body = c.read_ok_body().await;
-    assert!(body.contains("idempotency-key: k1"), "body: {}", body);
-    assert!(body.contains("group: g1"), "body: {}", body);
-    assert!(body.contains("after-group: g0"), "body: {}", body);
-    assert!(body.contains("concurrency-key: c1"), "body: {}", body);
+    assert!(body.contains("idempotency-key: \"k1\""), "body: {}", body);
+    assert!(body.contains("group: \"g1\""), "body: {}", body);
+    assert!(body.contains("after-group: \"g0\""), "body: {}", body);
+    assert!(body.contains("concurrency-key: \"c1\""), "body: {}", body);
 }
 
 #[tokio::test]
@@ -1385,8 +1389,8 @@ async fn test_put_with_extensions_order_independent() {
 
     c.mustsend("stats-job 1\r\n").await;
     let body = c.read_ok_body().await;
-    assert!(body.contains("idempotency-key: k1"), "body: {}", body);
-    assert!(body.contains("concurrency-key: c1"), "body: {}", body);
+    assert!(body.contains("idempotency-key: \"k1\""), "body: {}", body);
+    assert!(body.contains("concurrency-key: \"c1\""), "body: {}", body);
 }
 
 #[tokio::test]
@@ -1417,7 +1421,7 @@ async fn test_put_without_extensions_still_works() {
 
     c.mustsend("stats-job 1\r\n").await;
     let body = c.read_ok_body().await;
-    assert!(body.contains("idempotency-key: \n"), "body: {}", body);
+    assert!(body.contains("idempotency-key: \"\"\n"), "body: {}", body);
 }
 
 // ---------------------------------------------------------------------------
@@ -1523,10 +1527,19 @@ async fn test_stats_format_complete() {
         }
     }
 
+    // The text fields are quoted, so YAML keeps them strings.
+    let quoted = |line: &str| {
+        let val = line.split_once(": ").unwrap().1;
+        val.strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .unwrap_or_else(|| panic!("should be quoted: '{}'", line))
+            .to_string()
+    };
+
     // id should be 16-char hex
     for line in body.lines() {
         if line.starts_with("id:") {
-            let val = line.split(':').nth(1).unwrap().trim();
+            let val = quoted(line);
             assert_eq!(val.len(), 16, "id should be 16 chars, got: '{}'", val);
             assert!(
                 val.chars().all(|c| c.is_ascii_hexdigit()),
@@ -1540,11 +1553,13 @@ async fn test_stats_format_complete() {
     for field in &["hostname:", "os:", "platform:"] {
         for line in body.lines() {
             if line.starts_with(field) {
-                let val = line.split(':').nth(1).unwrap().trim();
-                assert!(!val.is_empty(), "{} should be non-empty", field);
+                assert!(!quoted(line).is_empty(), "{} should be non-empty", field);
             }
         }
     }
+
+    // No --name: an empty string, not a bare (null) value.
+    assert!(body.contains("\nname: \"\"\n"), "stats:\n{}", body);
 
     // binlog-* fields should be 0 when WAL disabled
     assert!(
@@ -2580,9 +2595,9 @@ async fn test_group_stats_job_fields() {
 
     c.mustsend("stats-job 1\r\n").await;
     let body = c.read_ok_body().await;
-    assert!(body.contains("group: mygrp"), "group missing: {}", body);
+    assert!(body.contains("group: \"mygrp\""), "group missing: {}", body);
     assert!(
-        body.contains("after-group: othergrp"),
+        body.contains("after-group: \"othergrp\""),
         "after-group missing: {}",
         body
     );
@@ -2990,7 +3005,7 @@ async fn test_concurrency_stats_job_field() {
     c.mustsend("stats-job 1\r\n").await;
     let body = c.read_ok_body().await;
     assert!(
-        body.contains("concurrency-key: testkey"),
+        body.contains("concurrency-key: \"testkey\""),
         "concurrency-key missing: {}",
         body
     );

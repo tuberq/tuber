@@ -3395,7 +3395,7 @@ impl ServerState {
         let yaml = format!(
             "---\n\
              id: {}\n\
-             tube: \"{}\"\n\
+             tube: {}\n\
              state: {}\n\
              pri: {}\n\
              age: {}\n\
@@ -3417,7 +3417,7 @@ impl ServerState {
              concurrency-key: {}\n\
              concurrency-limit: {}\n",
             job.id,
-            job.tube_name,
+            Quoted(&job.tube_name),
             job.state.as_str(),
             job.priority,
             age,
@@ -3432,17 +3432,13 @@ impl ServerState {
             job.release_ct,
             job.bury_ct,
             job.kick_ct,
-            job.idempotency_key()
-                .map(|(k, _)| k.as_str())
-                .unwrap_or(""),
+            Quoted(job.idempotency_key().map(|(k, _)| k.as_str()).unwrap_or("")),
             job.idempotency_key()
                 .map(|(_, ttl)| *ttl)
                 .unwrap_or(0),
-            job.group().map(|s| s.as_str()).unwrap_or(""),
-            job.after_group().map(|s| s.as_str()).unwrap_or(""),
-            job.concurrency_key()
-                .map(|(k, _)| k.as_str())
-                .unwrap_or(""),
+            Quoted(job.group().map(|s| s.as_str()).unwrap_or("")),
+            Quoted(job.after_group().map(|s| s.as_str()).unwrap_or("")),
+            Quoted(job.concurrency_key().map(|(k, _)| k.as_str()).unwrap_or("")),
             job.concurrency_key().map(|(_, l)| *l).unwrap_or(0),
         );
         Response::Ok(yaml.into_bytes())
@@ -3496,7 +3492,7 @@ impl ServerState {
 
         let yaml = format!(
             "---\n\
-             name: \"{}\"\n\
+             name: {}\n\
              current-jobs-urgent: {}\n\
              current-jobs-ready: {}\n\
              current-jobs-reserved: {}\n\
@@ -3541,7 +3537,7 @@ impl ServerState {
              total-idp-dedups-delayed: {}\n\
              total-idp-dedups-buried: {}\n\
              total-idp-dedups-deleted: {}\n",
-            tube.name,
+            Quoted(&tube.name),
             tube.stat.urgent_ct,
             tube.ready.len(),
             tube.stat.reserved_ct,
@@ -3611,13 +3607,13 @@ impl ServerState {
 
         let yaml = format!(
             "---\n\
-             name: \"{}\"\n\
+             name: {}\n\
              ready: {}\n\
              reserved: {}\n\
              delayed: {}\n\
              buried: {}\n\
              waiting-jobs: {}\n",
-            group_name,
+            Quoted(group_name),
             ready,
             reserved,
             delayed,
@@ -3758,7 +3754,7 @@ impl ServerState {
              current-waiting: {}\n\
              total-connections: {}\n\
              pid: {}\n\
-             version: \"tuber {}\"\n\
+             version: {}\n\
              rusage-utime: {}\n\
              rusage-stime: {}\n\
              rusage-maxrss: {}\n\
@@ -3858,7 +3854,7 @@ impl ServerState {
             self.stats.waiting_ct,
             self.stats.total_connections,
             std::process::id(),
-            env!("CARGO_PKG_VERSION"),
+            Quoted(concat!("tuber ", env!("CARGO_PKG_VERSION"))),
             rusage_utime,
             rusage_stime,
             rusage_maxrss,
@@ -3908,11 +3904,11 @@ impl ServerState {
             // Counted against max-jobs-size alongside current-jobs-size.
             self.schedules.bytes(),
             if self.drain_mode { "true" } else { "false" },
-            self.instance_id,
-            self.name.as_deref().unwrap_or(""),
-            self.hostname,
-            self.os,
-            self.platform,
+            Quoted(&self.instance_id),
+            Quoted(self.name.as_deref().unwrap_or("")),
+            Quoted(&self.hostname),
+            Quoted(&self.os),
+            Quoted(&self.platform),
         );
         Response::Ok(yaml.into_bytes())
     }
@@ -4607,6 +4603,42 @@ impl ServerState {
         }
     }
 
+}
+
+/// A text field of a stats reply, as a double-quoted YAML string, so that a
+/// YAML reader keeps it a string: bare, `12345` reads as a number, `yes` as a
+/// boolean, `2026-12-09` as a date. Empty is `""`. A character that would need
+/// an escape, or that a YAML reader refuses or reads differently, goes out as
+/// `?` (`unquotable`), so a reply holds no escapes: what's between the quotes
+/// is the value, and a reader that strips them reads it right.
+struct Quoted<'a>(&'a str);
+
+/// A character `Quoted` sends as `?`, and `--name` refuses (`cli::parse_name`):
+/// `"` and `\`, which a double-quoted string would have to escape; a control
+/// character, which could end the line (U+0085 is a YAML 1.1 line break, and
+/// Psych folds it to a space); U+FFFE and U+FFFF, which Psych and PyYAML
+/// refuse, failing the whole reply; U+2028 and U+2029, line breaks in YAML
+/// 1.1; and U+FEFF, a byte order mark, which YAML 1.2 doesn't allow inside a
+/// document. Names and keys can't hold any of them
+/// (`protocol::is_valid_name_byte`), so only `uname()` or a name set in code
+/// reaches the `?`.
+pub(crate) fn unquotable(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '"' | '\\' | '\u{2028}' | '\u{2029}' | '\u{feff}' | '\u{fffe}' | '\u{ffff}'
+        )
+}
+
+impl std::fmt::Display for Quoted<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use std::fmt::Write;
+        f.write_char('"')?;
+        for c in self.0.chars() {
+            f.write_char(if unquotable(c) { '?' } else { c })?;
+        }
+        f.write_char('"')
+    }
 }
 
 /// Parse a human-readable byte count (`1g`, `500M`, `100k`, or raw bytes) into u64.

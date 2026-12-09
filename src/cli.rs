@@ -28,6 +28,20 @@ fn parse_max_job_size(s: &str) -> Result<u32, String> {
     Ok(n)
 }
 
+/// `--name` comes back as one quoted line of `stats`, which sends a character
+/// it can't carry as `?` (`server::unquotable`): a control character, `"`, `\`,
+/// and a few Unicode line breaks and noncharacters. Refused at startup
+/// instead, so the name isn't changed behind the operator's back.
+fn parse_name(s: &str) -> Result<String, String> {
+    match s.chars().find(|&c| crate::server::unquotable(c)) {
+        Some(c) => Err(format!(
+            "instance name {s:?} holds {c:?}: it can't hold control characters, quotes, \
+             backslashes, or U+2028, U+2029, U+FEFF, U+FFFE or U+FFFF"
+        )),
+        None => Ok(s.to_string()),
+    }
+}
+
 /// Parse a human-readable duration (e.g. `0`, `50ms`, `1s`, `2m`) into a `Duration`.
 /// `0` (with or without a unit) means "fsync on every write".
 /// Minimal ms/s/m/h parser so we don't pull in a new dep.
@@ -235,7 +249,7 @@ pub struct ServerArgs {
     pub metrics_listen: Option<String>,
 
     /// Instance name
-    #[arg(long, env = "TUBER_NAME")]
+    #[arg(long, env = "TUBER_NAME", value_parser = parse_name)]
     pub name: Option<String>,
 }
 
@@ -595,6 +609,22 @@ mod tests {
         };
         let server = matches.subcommand_matches("server").unwrap().clone();
         (server_args, server)
+    }
+
+    #[test]
+    fn a_name_with_a_control_character_quote_or_backslash_is_refused() {
+        for name in ["a\nb", "eu \"1\"", "eu\\1", "eu\u{feff}1"] {
+            let err = command_with_a_server_flag()
+                .try_get_matches_from(["tuber", "server", "--name", name])
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("can't hold control characters"),
+                "{err}"
+            );
+        }
+
+        let (args, _) = parse_server(&["tuber", "server", "--name", "worker 1 (eu) café"]);
+        assert_eq!(args.name.as_deref(), Some("worker 1 (eu) café"));
     }
 
     #[test]
