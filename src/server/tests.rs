@@ -6071,3 +6071,43 @@ fn con_interval_scan_cost() {
         eprintln!("{k:>6} keys in their interval: reserve {reserve:?}, wake {wake:?}");
     }
 }
+
+/// A put whose job a parked reserve can't take (its key blocked, or it's
+/// delayed) doesn't walk the tube's blocked keys to find that out; one it
+/// can take does, and is handed over.
+#[test]
+fn a_put_nobody_can_take_skips_the_pass_over_parked_workers() {
+    let mut s = make_state();
+    let producer = register(&mut s);
+    let paused = con_set_cmd("k", Setting::Set(0), Setting::Keep);
+    s.handle_command(producer, paused, None);
+    let worker = register(&mut s);
+    let (tx, mut rx) = oneshot::channel();
+    s.add_waiter(worker, tx, None, None);
+
+    let n = tubes_looked_at(|| {
+        let put = put_con_cmd(0, 60, 1, "k", 1);
+        s.handle_command(producer, put, Some(b"a".to_vec()));
+        s.handle_command(producer, put_cmd(0, 60, 60, 1), Some(b"b".to_vec()));
+        let batch = Command::PutBatch {
+            count: 1,
+            bytes: 0,
+            jobs: vec![BatchJob {
+                pri: 0,
+                delay: 0,
+                ttr: 60,
+                ext: JobExt {
+                    concurrency_key: Some(("k".into(), 1)),
+                    ..JobExt::default()
+                },
+                body: b"c".to_vec(),
+            }],
+        };
+        s.handle_command(producer, batch, None);
+    });
+    assert_eq!(n, 0, "puts nobody could take searched {n} tubes");
+    assert!(rx.try_recv().is_err());
+
+    s.handle_command(producer, put_cmd(5, 0, 60, 1), Some(b"d".to_vec()));
+    assert!(matches!(rx.try_recv(), Ok(Response::Reserved { id: 4, .. })));
+}

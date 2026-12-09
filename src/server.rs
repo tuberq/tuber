@@ -1716,10 +1716,22 @@ impl ServerState {
         ext: JobExt,
     ) -> Response {
         let resp = self.add_job(producer, &tube_name, pri, delay, ttr, body, ext);
-        if matches!(resp, Response::Inserted(_)) {
+        if let Response::Inserted(id) = resp
+            && self.reservable_now(id)
+        {
             self.serve_waiters(Some(&tube_name));
         }
         resp
+    }
+
+    /// Whether a parked reserve could take job `id` now: it's ready, and its
+    /// `con:` key, if it has one, isn't blocked. A put adds only its own job,
+    /// and a job's `:N` can only lower its key's limit (a limit setting
+    /// ignores it), so when this is false a put has given a parked reserve
+    /// nothing new, and needn't walk the blocked keys to find that out.
+    fn reservable_now(&self, id: u64) -> bool {
+        self.jobs.get(&id).is_some_and(|j| j.state == JobState::Ready)
+            && !self.is_concurrency_blocked(id, Instant::now())
     }
 
     /// `put-batch`: each job through [`ServerState::add_job`] in order,
@@ -1779,7 +1791,13 @@ impl ServerState {
             }
             return Response::InternalError;
         }
-        if inserted {
+        // As for a single put: only a job a parked reserve could take now
+        // calls for a pass. Checked after the whole batch, since a later
+        // job's :N can lower an earlier one's limit.
+        let reservable = replies
+            .iter()
+            .any(|r| matches!(r, Response::Inserted(id) if self.reservable_now(*id)));
+        if reservable {
             self.serve_waiters(Some(&tube_name));
         }
         Response::InsertedBatch(replies)
