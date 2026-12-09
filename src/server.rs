@@ -4808,7 +4808,9 @@ fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
 
         // Open the WAL first so we can peek at file format versions before
         // doing any TOAST/body-store work — that way a refusal returns
-        // cleanly with no on-disk side effects.
+        // cleanly with no on-disk side effects. Opening it refuses a segment
+        // a newer tuber wrote (`wal::NewerFormat`): a rollback mustn't take
+        // it for damage.
         let mut wal = Wal::open(
             dir,
             crate::wal::WalConfig {

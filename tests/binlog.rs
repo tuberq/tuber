@@ -2485,6 +2485,212 @@ async fn test_server_refuses_damage_in_a_newest_toast_segment_sealed_before_the_
     );
 }
 
+/// Every file and folder under `dir`, files with their bytes, so a test can
+/// check that a refused start left the directory exactly as it found it.
+fn dir_snapshot(dir: &Path) -> std::collections::BTreeMap<PathBuf, Option<Vec<u8>>> {
+    let mut found = std::collections::BTreeMap::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for entry in std::fs::read_dir(&d).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                found.insert(path.clone(), None);
+                todo.push(path);
+            } else {
+                found.insert(path.clone(), Some(std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+    found
+}
+
+/// Give WAL segment `seq` the header a tuber writing format `version` would.
+fn set_wal_segment_version(dir: &Path, seq: u64, version: u32) {
+    let seg = dir.join(format!("binlog.{seq:06}"));
+    let mut data = std::fs::read(&seg).unwrap();
+    data[4..8].copy_from_slice(&version.to_le_bytes());
+    std::fs::write(&seg, &data).unwrap();
+}
+
+/// Start a server on `dir` with `extra` args, expecting it to refuse
+/// because a newer tuber wrote `segment`, in `format`. Checks the message
+/// and that nothing under `dir` changed.
+async fn assert_refused_as_newer(dir: &Path, extra: &[&str], segment: &str, format: &str) {
+    let before = dir_snapshot(dir);
+    let (status, log) = server_exit(dir, extra)
+        .await
+        .expect("the server started on a directory a newer tuber wrote");
+    assert!(!status.success(), "{status:?}\n{log}");
+    assert!(
+        log.contains(&format!(
+            "{segment} was written by a newer tuber ({format})"
+        )),
+        "{log}"
+    );
+    assert!(
+        log.contains("Start the newer version, or restore the backup taken before upgrading."),
+        "{log}"
+    );
+    assert!(
+        log.contains("If no newer tuber has run on this directory, the header is damaged"),
+        "{log}"
+    );
+    // Not the damage message, whose way out would start without the segment.
+    assert!(!log.contains("--wal-skip-corrupt"), "{log}");
+    assert!(dir_snapshot(dir) == before, "the directory was changed");
+}
+
+/// The format a WAL one version ahead of this binary's would be in.
+fn next_wal_format() -> String {
+    let v = tuber::wal::WAL_VERSION;
+    format!("WAL v{}; this binary reads v3-v{v}", v + 1)
+}
+
+#[tokio::test]
+async fn test_server_refuses_a_newest_wal_segment_a_newer_tuber_wrote() {
+    // A rollback: the newer tuber's first segment is the newest. Taken for
+    // damage, it was quarantined and the server came up without its records.
+    let dir = tempfile::tempdir().unwrap();
+    write_wal_one_record_per_segment(dir.path());
+    set_wal_segment_version(dir.path(), 4, tuber::wal::WAL_VERSION + 1);
+
+    assert_refused_as_newer(dir.path(), &[], "binlog.000004", &next_wal_format()).await;
+}
+
+#[tokio::test]
+async fn test_server_refuses_an_older_wal_segment_a_newer_tuber_wrote() {
+    // Taken for damage, an older one stopped startup, but the message
+    // suggested --wal-skip-corrupt, which would start without it.
+    let dir = tempfile::tempdir().unwrap();
+    write_wal_one_record_per_segment(dir.path());
+    set_wal_segment_version(dir.path(), 3, tuber::wal::WAL_VERSION + 1);
+
+    assert_refused_as_newer(dir.path(), &[], "binlog.000003", &next_wal_format()).await;
+}
+
+#[tokio::test]
+async fn test_wal_skip_corrupt_still_refuses_a_wal_segment_a_newer_tuber_wrote() {
+    // The switch is for damage, and this isn't damage.
+    let dir = tempfile::tempdir().unwrap();
+    write_wal_one_record_per_segment(dir.path());
+    set_wal_segment_version(dir.path(), 4, tuber::wal::WAL_VERSION + 1);
+
+    assert_refused_as_newer(
+        dir.path(),
+        &["--wal-skip-corrupt"],
+        "binlog.000004",
+        &next_wal_format(),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_refusing_a_newer_wal_segment_leaves_toast_untouched() {
+    // The newer tuber's segment holds only its header, so the recovery point
+    // the WAL names is an older segment's. Past it, plant a torn tail, which
+    // opening TOAST would cut away.
+    let dir = tempfile::tempdir().unwrap();
+    let toast_seg = ten_toast_jobs(dir.path()).await;
+    let mut data = std::fs::read(&toast_seg).unwrap();
+    data.extend_from_slice(&[0xAB; 7]);
+    std::fs::write(&toast_seg, &data).unwrap();
+    let newest = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| {
+            let name = e.unwrap().file_name().into_string().unwrap();
+            name.strip_prefix("binlog.")?.parse::<u64>().ok()
+        })
+        .max()
+        .unwrap();
+    let segment = format!("binlog.{:06}", newest + 1);
+    let mut header = Vec::from(*b"TWAL");
+    header.extend_from_slice(&(tuber::wal::WAL_VERSION + 1).to_le_bytes());
+    header.extend_from_slice(&0u32.to_le_bytes());
+    std::fs::write(dir.path().join(&segment), header).unwrap();
+
+    assert_refused_as_newer(dir.path(), &[], &segment, &next_wal_format()).await;
+}
+
+#[tokio::test]
+async fn test_a_newest_wal_segment_shorter_than_its_header_is_still_removed() {
+    // What a crash leaves between creating a segment and writing its header,
+    // even one that got as far as a newer version: it holds no records.
+    let dir = tempfile::tempdir().unwrap();
+    write_wal_one_record_per_segment(dir.path());
+    let mut partial = Vec::from(*b"TWAL");
+    partial.extend_from_slice(&(tuber::wal::WAL_VERSION + 1).to_le_bytes());
+    let seg = dir.path().join("binlog.000005");
+    std::fs::write(&seg, partial).unwrap();
+
+    let found = peek_ten(dir.path(), &[]).await;
+    let ids: Vec<u64> = found.iter().map(|(id, _)| *id).collect();
+    assert_eq!(ids, vec![2, 3]);
+    assert!(!seg.exists(), "the empty segment is removed");
+    let corrupt: Vec<_> = dir_snapshot(dir.path())
+        .into_keys()
+        .filter(|p| p.to_string_lossy().contains(".corrupt"))
+        .collect();
+    assert!(corrupt.is_empty(), "quarantined: {corrupt:?}");
+}
+
+#[tokio::test]
+async fn test_a_wal_version_no_tuber_could_have_written_is_damage() {
+    // Bytes 4..8 garbled, the magic intact: no newer tuber, so the
+    // damage path, which --wal-skip-corrupt can get past.
+    let dir = tempfile::tempdir().unwrap();
+    write_wal_one_record_per_segment(dir.path());
+    let version = tuber::wal::WAL_VERSION + tuber::wal::NEWER_FORMAT_SPAN + 1;
+    set_wal_segment_version(dir.path(), 3, version);
+
+    let (status, log) = server_exit(dir.path(), &[])
+        .await
+        .expect("the server started on a damaged WAL instead of refusing");
+    assert!(!status.success(), "{status:?}\n{log}");
+    assert!(log.contains("binlog.000003 has a bad header"), "{log}");
+    assert!(log.contains("--wal-skip-corrupt"), "{log}");
+    assert!(!log.contains("newer tuber"), "{log}");
+
+    // Job 1's delete was in segment 3, so job 1 is back.
+    let found = peek_ten(dir.path(), &["--wal-skip-corrupt"]).await;
+    let ids: Vec<u64> = found.iter().map(|(id, _)| *id).collect();
+    assert_eq!(ids, vec![1, 2, 3]);
+}
+
+#[tokio::test]
+async fn test_a_toast_version_no_tuber_could_have_written_is_damage() {
+    // It stopped startup with or without --wal-skip-corrupt, as "TOAST bad
+    // version". Now it's damage like a bad magic, which the switch moves aside.
+    let dir = tempfile::tempdir().unwrap();
+    ten_toast_jobs_then_an_empty_segment(dir.path(), 0x0900_0000).await;
+    let seg = dir.path().join("toast").join("body.000001");
+
+    let (status, log) = server_exit(dir.path(), &[])
+        .await
+        .expect("the server started on a damaged TOAST segment instead of refusing");
+    assert!(!status.success(), "{status:?}\n{log}");
+    assert!(log.contains("body.000001 has a bad file header"), "{log}");
+    assert!(log.contains("--wal-skip-corrupt"), "{log}");
+    assert!(seg.exists(), "segment left as found");
+
+    let found = peek_ten(dir.path(), &["--wal-skip-corrupt"]).await;
+    assert_eq!(found.len(), 10, "{found:?}");
+    assert!(!seg.exists(), "the damaged segment is moved aside");
+    let mut aside = seg.into_os_string();
+    aside.push(".corrupt");
+    assert!(Path::new(&aside).exists(), "the damaged segment is kept");
+}
+
+#[tokio::test]
+async fn test_server_refuses_a_toast_segment_a_newer_tuber_wrote() {
+    // TOAST refused it already, as "TOAST bad version: 3".
+    let dir = tempfile::tempdir().unwrap();
+    ten_toast_jobs_then_an_empty_segment(dir.path(), 3).await;
+    let format = "TOAST v3; this binary reads v1-v2";
+
+    assert_refused_as_newer(dir.path(), &[], "body.000001", format).await;
+    assert_refused_as_newer(dir.path(), &["--wal-skip-corrupt"], "body.000001", format).await;
+}
+
 /// Wait up to 5 s for WAL segment `seq` to be garbage-collected.
 async fn wal_segment_collected(dir: &Path, seq: u64) -> bool {
     let seg = dir.join(format!("binlog.{seq:06}"));

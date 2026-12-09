@@ -207,6 +207,68 @@ impl std::fmt::Display for WalError {
     }
 }
 
+/// How far above the newest version this binary reads a segment's header
+/// can be and still be taken for a newer tuber's ([`NewerFormat`]). A
+/// version further up is no version a tuber could have written, so it's
+/// damage, which `--wal-skip-corrupt` can get past. At one format version a
+/// release, this lasts for years.
+pub const NEWER_FORMAT_SPAN: u32 = 16;
+
+/// Whether `version`, from a segment header, is one a newer tuber than this
+/// one, reading up to `newest`, could have written.
+pub(crate) fn written_by_a_newer_tuber(version: u32, newest: u32) -> bool {
+    version
+        .checked_sub(newest)
+        .is_some_and(|ahead| (1..=NEWER_FORMAT_SPAN).contains(&ahead))
+}
+
+/// A segment a newer tuber wrote: a whole header with the store's magic and
+/// a format version up to [`NEWER_FORMAT_SPAN`] above the newest this binary
+/// reads. That isn't damage (a crash leaves a header cut short, not one from
+/// the future), and replaying
+/// past it would lose its records, so startup refuses it before touching
+/// any segment, `--wal-skip-corrupt` or not. [`Wal::open`] returns it for a
+/// WAL segment and [`BodyStore::open_with_recovery_point`] for a TOAST one,
+/// as an `io::Error` it can be taken back out of with
+/// `err.get_ref().and_then(|e| e.downcast_ref::<NewerFormat>())`.
+///
+/// [`BodyStore::open_with_recovery_point`]: crate::body_store::BodyStore::open_with_recovery_point
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewerFormat {
+    /// `"WAL"` or `"TOAST"`.
+    pub store: &'static str,
+    pub segment: PathBuf,
+    /// The segment's version.
+    pub version: u32,
+    /// The versions this binary reads.
+    pub reads: std::ops::RangeInclusive<u32>,
+}
+
+impl std::fmt::Display for NewerFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{store} segment {} was written by a newer tuber ({store} v{}; this binary \
+             reads v{}-v{}). Start the newer version, or restore the backup taken before \
+             upgrading. If no newer tuber has run on this directory, the header is damaged: \
+             move the segment aside to start without its records.",
+            self.segment.display(),
+            self.version,
+            self.reads.start(),
+            self.reads.end(),
+            store = self.store,
+        )
+    }
+}
+
+impl std::error::Error for NewerFormat {}
+
+impl From<NewerFormat> for io::Error {
+    fn from(e: NewerFormat) -> Self {
+        io::Error::other(e)
+    }
+}
+
 // --- WAL record types ---
 
 /// The format versions of a WAL directory's segments (`Wal::format_versions`).
@@ -1907,7 +1969,7 @@ impl Wal {
             }
         }
 
-        self.generation = self.scan_generation()?;
+        self.generation = self.scan_headers()?;
         Ok(())
     }
 
@@ -1921,8 +1983,12 @@ impl Wal {
     /// promotion cannot make this process continue the regression. Replay
     /// logs that anomaly; this makes sure it doesn't compound. Costs one
     /// 12-byte read per segment at startup, the same shape as
-    /// `min_format_version`.
-    fn scan_generation(&self) -> io::Result<u32> {
+    /// `format_versions`.
+    ///
+    /// This is the first read of the headers, so it's also where a segment a
+    /// newer tuber wrote is refused ([`NewerFormat`]), before any segment
+    /// has been touched.
+    fn scan_headers(&self) -> io::Result<u32> {
         use std::io::Read;
         let mut max = 0u32;
         for f in self.files.iter() {
@@ -1937,8 +2003,20 @@ impl Wal {
             if file.read_exact(&mut buf).is_err() {
                 continue;
             }
-            if let Ok((_version, generation)) = read_header(&buf) {
-                max = max.max(generation);
+            match read_header(&buf) {
+                Ok((_version, generation)) => max = max.max(generation),
+                Err(WalError::BadVersion(version))
+                    if written_by_a_newer_tuber(version, WAL_VERSION) =>
+                {
+                    return Err(NewerFormat {
+                        store: "WAL",
+                        segment: f.path.clone(),
+                        version,
+                        reads: WAL_VERSION_MIN..=WAL_VERSION,
+                    }
+                    .into());
+                }
+                Err(_) => {}
             }
         }
         Ok(max)
@@ -2486,7 +2564,7 @@ impl Wal {
                     // older binary, or two directories merged. The records
                     // themselves are still valid, so replay them: refusing
                     // to start would turn a detectable anomaly into an
-                    // outage, and `scan_generation` has already made sure
+                    // outage, and `scan_headers` has already made sure
                     // this process won't extend the regression.
                     if segment_generation < last_generation {
                         tracing::error!(
@@ -3648,6 +3726,49 @@ mod tests {
         buf.extend_from_slice(&99u32.to_le_bytes());
         buf.extend_from_slice(&0u32.to_le_bytes()); // flags
         assert!(matches!(read_header(&buf), Err(WalError::BadVersion(99))));
+    }
+
+    #[test]
+    fn test_open_refuses_a_segment_a_newer_tuber_wrote() {
+        let tmp = tempfile::tempdir().unwrap();
+        let seg = tmp.path().join("binlog.000007");
+        let mut header = Vec::from(*WAL_MAGIC);
+        header.extend_from_slice(&(WAL_VERSION + 1).to_le_bytes());
+        header.extend_from_slice(&0u32.to_le_bytes());
+        fs::write(&seg, &header).unwrap();
+
+        let err = Wal::open(tmp.path(), WalConfig::default()).err().unwrap();
+        let newer = err.get_ref().and_then(|e| e.downcast_ref::<NewerFormat>());
+        let expected = NewerFormat {
+            store: "WAL",
+            segment: seg.clone(),
+            version: WAL_VERSION + 1,
+            reads: WAL_VERSION_MIN..=WAL_VERSION,
+        };
+        assert_eq!(newer, Some(&expected), "{err}");
+        assert_eq!(fs::read(&seg).unwrap(), header);
+    }
+
+    #[test]
+    fn test_only_versions_a_tuber_could_have_written_count_as_newer() {
+        let newest = WAL_VERSION;
+        assert!(!written_by_a_newer_tuber(newest, newest));
+        assert!(!written_by_a_newer_tuber(WAL_VERSION_MIN, newest));
+        assert!(written_by_a_newer_tuber(newest + 1, newest));
+        assert!(written_by_a_newer_tuber(newest + NEWER_FORMAT_SPAN, newest));
+        assert!(!written_by_a_newer_tuber(
+            newest + NEWER_FORMAT_SPAN + 1,
+            newest
+        ));
+        assert!(!written_by_a_newer_tuber(u32::MAX, newest));
+
+        // Past the span, opening leaves the header to replay, as damage.
+        let tmp = tempfile::tempdir().unwrap();
+        let mut header = Vec::from(*WAL_MAGIC);
+        header.extend_from_slice(&(newest + NEWER_FORMAT_SPAN + 1).to_le_bytes());
+        header.extend_from_slice(&0u32.to_le_bytes());
+        fs::write(tmp.path().join("binlog.000001"), &header).unwrap();
+        assert!(Wal::open(tmp.path(), WalConfig::default()).is_ok());
     }
 
     #[test]
