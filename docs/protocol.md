@@ -298,12 +298,15 @@ hello
 - **The keys and values are `stats-job`'s**, taken as the job is reserved, so
   `reserves` includes this reserve. Every line has `tube`, `pri`, `delay`,
   `ttr`, `age`, `reserves`, `timeouts`, `disconnects`, `releases`, `buries` and
-  `kicks`, then each tag the job was put with: `idempotency-key` and
+  `kicks`, and each tag the job was put with: `idempotency-key` and
   `idempotency-ttl`, `group`, `after-group`, `concurrency-key` and
   `concurrency-limit`. A tag the job doesn't have is left out.
-- **Split the line on spaces, then each field at its first `=`.** Tube names
-  and tag keys can't hold either.
-- **Ignore keys you don't know.** More may be added.
+- **Split the line on spaces, then each field at its first `=`.** No key holds
+  a space or `=`, and no value holds a space. Today's values are numbers, tube
+  names and tag keys, which can't, and a field added later will keep to that:
+  a time, say, is sent as epoch seconds or `2026-12-09T05:02:12Z`.
+- **Find fields by key, not by position.** They come in no fixed order, and
+  more may be added. Ignore keys you don't know.
 - `disconnects` is kept in memory only, so it starts again at 0 when the server
   restarts. With `-b`, the other counts and `age` survive a restart.
 - `delay` is the job's latest delay: the put's, or the last `release`'s. So on a

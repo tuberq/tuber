@@ -333,7 +333,10 @@ impl Job {
     /// under `stats-job`'s names and with its values, taken at `now`. Each tag
     /// follows the counts only when the job has it. Tube names and tag keys
     /// can't hold a space or `=` (`protocol::is_valid_name_byte`), so a client
-    /// splits the line on spaces, then each field at its first `=`.
+    /// splits the line on spaces, then each field at its first `=`, and finds
+    /// a field by its key. `docs/protocol.md` promises that no key holds a
+    /// space or `=`, no value a space, and that the order isn't fixed: a field
+    /// added here must keep to that.
     pub fn reserve_meta(&self, now: Instant) -> String {
         use std::fmt::Write;
         let mut meta = String::with_capacity(128);
