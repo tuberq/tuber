@@ -6006,3 +6006,68 @@ fn con_wake_is_the_last_start_plus_the_interval() {
     assert!(matches!(rx.try_recv(), Ok(Response::Reserved { .. })));
     assert_eq!(s.next_con_wake(), None, "nothing is parked now");
 }
+
+/// `k` keys, each with one ready job at priority 0 and waiting out a
+/// day-long interval with nothing running, so a reserve has to step past
+/// every one of them to reach any other job.
+fn keys_in_their_interval(k: usize) -> (ServerState, u64) {
+    let mut s = make_state();
+    let c = register(&mut s);
+    for i in 0..k {
+        let key = format!("site-{i}");
+        let set = con_set_cmd(&key, Setting::Set(10), Setting::Set(crate::con::MAX_INTERVAL));
+        s.handle_command(c, set, None);
+        for body in [b"a", b"b"] {
+            s.handle_command(c, put_con_cmd(0, 60, 1, &key, 1), Some(body.to_vec()));
+        }
+        let id = reserve_now(&mut s, c).unwrap();
+        s.handle_command(c, Command::Delete { id }, None);
+    }
+    (s, c)
+}
+
+/// How long a reserve takes to step past keys waiting out their intervals,
+/// and a timer wake with workers parked behind them. Prints; run with
+/// `cargo test --release --lib con_interval_scan_cost -- --ignored --nocapture`.
+///
+/// On an M-series Mac, 2026-12-09: about 90 ns a key, linear, for both. 100
+/// keys 8 µs, 1,000 keys 90 µs, 10,000 keys 1.2 ms. Each job of a key with
+/// an interval costs about two and a half walks (the wake that starts it,
+/// the pass after that finds nothing, the worker's next reserve), so 1,000
+/// keys at `interval=5000` spend about 45 ms of CPU a second, and at
+/// `interval=500` about 450 ms.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn con_interval_scan_cost() {
+    for k in [100, 1_000, 10_000] {
+        // One reserve, stepping past `k` blocked keys to a free job behind
+        // them.
+        let (mut s, c) = keys_in_their_interval(k);
+        const ROUNDS: u32 = 200;
+        let mut spent = Duration::ZERO;
+        for _ in 0..ROUNDS {
+            s.handle_command(c, put_cmd(1, 0, 60, 1), Some(b"x".to_vec()));
+            let t = Instant::now();
+            let id = reserve_now(&mut s, c).expect("the free job");
+            spent += t.elapsed();
+            s.handle_command(c, Command::Delete { id }, None);
+        }
+        let reserve = spent / ROUNDS;
+
+        // A timer wake with 50 reserves parked and nothing for them: every
+        // waited tube walks every blocked key.
+        let (mut s, _) = keys_in_their_interval(k);
+        for _ in 0..50 {
+            let w = register(&mut s);
+            let (tx, rx) = oneshot::channel();
+            std::mem::forget(rx);
+            s.add_waiter(w, tx, None, None);
+        }
+        let t = Instant::now();
+        for _ in 0..ROUNDS {
+            s.process_queue();
+        }
+        let wake = t.elapsed() / ROUNDS;
+        eprintln!("{k:>6} keys in their interval: reserve {reserve:?}, wake {wake:?}");
+    }
+}
