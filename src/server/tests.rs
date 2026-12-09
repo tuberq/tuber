@@ -1,4 +1,5 @@
 use super::*;
+use crate::con::{ConSet, Setting};
 use std::collections::BTreeMap;
 
 fn make_state() -> ServerState {
@@ -1102,10 +1103,11 @@ fn test_parked_worker_gets_job_put_behind_deep_con_backlog() {
 /// The best reservable job in `tube` by exhaustive search: the smallest
 /// (pri, id) among its ready jobs whose `con:` key has a free slot.
 fn brute_force_best_unblocked(s: &ServerState, tube: &str) -> Option<u64> {
+    let now = Instant::now();
     s.jobs
         .values()
         .filter(|j| j.state == JobState::Ready && &*j.tube_name == tube)
-        .filter(|j| !s.is_concurrency_blocked(j.id))
+        .filter(|j| !s.is_concurrency_blocked(j.id, now))
         .map(|j| j.ready_key())
         .min()
         .map(|(_, id)| id)
@@ -1114,10 +1116,12 @@ fn brute_force_best_unblocked(s: &ServerState, tube: &str) -> Option<u64> {
 #[test]
 fn test_find_best_unblocked_matches_brute_force_under_random_ops() {
     // Random puts, reserves, deletes, releases, buries, kicks, delays coming
-    // due, idp: priority upgrades, aft: promotions, disconnects and flushes
-    // across two tubes sharing con: keys. After every step, each tube's pick
-    // must equal an exhaustive search, and its ready count must match the
-    // jobs in Ready.
+    // due, idp: priority upgrades, aft: promotions, disconnects, flushes and
+    // con-sets across two tubes sharing con: keys. After every step, each
+    // tube's pick must equal an exhaustive search, and its ready count must
+    // match the jobs in Ready. Intervals are a day, so a key that starts a
+    // job stays blocked until its interval is cleared, never flipping between
+    // the pick and the search.
     const TUBES: [&str; 2] = ["default", "other"];
     const KEYS: [&str; 4] = ["a", "b", "c", "d"];
 
@@ -1160,6 +1164,28 @@ fn test_find_best_unblocked_matches_brute_force_under_random_ops() {
             let any_held = |next: &mut dyn FnMut(u64) -> u64| {
                 (!held.is_empty()).then(|| held[next(held.len() as u64) as usize])
             };
+            if next(30) == 0 {
+                let limit = match next(4) {
+                    0 => Setting::Clear,
+                    1 => Setting::Keep,
+                    _ => Setting::Set(next(4) as u32),
+                };
+                let interval = match next(6) {
+                    0 => Setting::Set(crate::con::MAX_INTERVAL),
+                    1 => Setting::Clear,
+                    _ => Setting::Keep,
+                };
+                if limit != Setting::Keep || interval != Setting::Keep {
+                    let cs = ConSet {
+                        key: KEYS[next(4) as usize].into(),
+                        limit,
+                        interval,
+                        if_limit: None,
+                        if_interval: None,
+                    };
+                    s.handle_command(c, Command::ConSet(cs), None);
+                }
+            }
             match next(100) {
                 0..=34 => {
                     let tube = TUBES[next(2) as usize];
@@ -1282,7 +1308,7 @@ fn test_find_best_unblocked_matches_brute_force_under_random_ops() {
                 if tube
                     .ready
                     .peek()
-                    .is_some_and(|e| s.is_concurrency_blocked(e.1))
+                    .is_some_and(|e| s.is_concurrency_blocked(e.1, Instant::now()))
                 {
                     blocked_tops += 1;
                 }
@@ -1363,7 +1389,9 @@ fn test_find_best_unblocked_matches_brute_force_under_random_ops() {
             assert_eq!(kept, running, "seed {seed} step {step}: con running");
             assert_eq!(s.cons.running_keys(), running.len());
             assert!(
-                s.cons.iter().all(|(_, k)| k.running > 0 || !k.declared.is_empty()),
+                s.cons
+                    .iter()
+                    .all(|(_, k)| k.running > 0 || !k.declared.is_empty() || k.has_settings()),
                 "seed {seed} step {step}: an idle con: entry"
             );
         }
@@ -5824,7 +5852,8 @@ fn reserve_meta_adds_the_tags_the_job_was_put_with() {
     assert!(
         meta.ends_with(
             " kicks=0 idempotency-key=isbn-978 idempotency-ttl=60 group=import \
-             after-group=fetch concurrency-key=api concurrency-limit=5"
+             after-group=fetch concurrency-key=api concurrency-limit=5 \
+             concurrency-interval=0"
         ),
         "meta: {meta}"
     );
@@ -5832,7 +5861,7 @@ fn reserve_meta_adds_the_tags_the_job_was_put_with() {
     s.handle_command(c, put_con_cmd(0, 60, 1, "db", 1), Some(b"y".to_vec()));
     let meta = meta_of(s.handle_command(c, Command::Reserve, None)).unwrap();
     assert!(
-        meta.ends_with(" kicks=0 concurrency-key=db concurrency-limit=1"),
+        meta.ends_with(" kicks=0 concurrency-key=db concurrency-limit=1 concurrency-interval=0"),
         "meta: {meta}"
     );
 }

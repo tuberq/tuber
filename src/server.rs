@@ -1336,17 +1336,17 @@ impl ServerState {
     /// allows. The answer depends only on the key for a ready job, never on
     /// the job: `ReadyQueue` relies on that to pass over all of a blocked
     /// key's jobs at once. See [`ConKeys::blocked`].
-    fn is_concurrency_blocked(&self, job_id: u64) -> bool {
+    fn is_concurrency_blocked(&self, job_id: u64, now: Instant) -> bool {
         self.jobs
             .get(&job_id)
             .and_then(|j| j.concurrency_key())
-            .is_some_and(|(key, own)| self.cons.blocked(key, *own))
+            .is_some_and(|(key, own)| self.cons.blocked(key, *own, now))
     }
 
-    /// Count a reservation of a job's `con:` key.
-    fn acquire_concurrency_key(&mut self, job_id: u64) {
+    /// Count a reservation, made at `now`, of a job's `con:` key.
+    fn acquire_concurrency_key(&mut self, job_id: u64, now: Instant) {
         if let Some((key, _)) = self.jobs.get(&job_id).and_then(|j| j.concurrency_key()) {
-            self.cons.acquire(key);
+            self.cons.acquire(key, now);
         }
     }
 
@@ -1378,8 +1378,9 @@ impl ServerState {
     fn find_best_unblocked_ready(&self, tube: &Tube) -> Option<((u32, u64), u64)> {
         #[cfg(test)]
         TUBES_LOOKED_AT.with(|n| n.set(n.get() + 1));
+        let now = Instant::now();
         tube.ready
-            .best_unblocked(|id| self.is_concurrency_blocked(id))
+            .best_unblocked(|id| self.is_concurrency_blocked(id, now))
     }
 
     fn handle_command(&mut self, conn_id: u64, cmd: Command, body: Option<Vec<u8>>) -> Response {
@@ -1531,6 +1532,9 @@ impl ServerState {
                 self.stats.op_ct[OP_STATS] += 1;
                 self.cmd_stats_group(&group)
             }
+            Command::ConSet(cs) => self.cmd_con_set(&cs),
+            Command::StatsCon { key } => self.cmd_stats_con(&key),
+            Command::ListCons => self.cmd_list_cons(),
             Command::Stats => {
                 self.stats.op_ct[OP_STATS] += 1;
                 self.cmd_stats()
@@ -2105,7 +2109,7 @@ impl ServerState {
         }
 
         // Check concurrency constraint
-        if self.is_concurrency_blocked(id) {
+        if self.is_concurrency_blocked(id, Instant::now()) {
             return Response::NotFound;
         }
 
@@ -2278,7 +2282,7 @@ impl ServerState {
             }
             None => return Response::NotFound,
         };
-        self.acquire_concurrency_key(job_id);
+        self.acquire_concurrency_key(job_id, now);
         if let Some(tube) = self.tubes.get_mut(&*tube_name) {
             tube.stat.reserved_ct += 1;
             tube.stat.total_reserve_ct += 1;
@@ -2316,7 +2320,9 @@ impl ServerState {
             wants_meta = conn.reserve_meta;
         }
         let meta = if wants_meta {
-            self.jobs.get(&job_id).map(|job| job.reserve_meta(now))
+            self.jobs
+                .get(&job_id)
+                .map(|job| job.reserve_meta(now, self.con_in_force(job)))
         } else {
             None
         };
@@ -3351,6 +3357,7 @@ impl ServerState {
         };
 
         let now = Instant::now();
+        let (con_limit, con_interval) = self.con_in_force(job);
         let age = now.duration_since(job.created_at).as_secs() as i64;
         let time_left = match job.state {
             JobState::Reserved | JobState::Delayed => job
@@ -3397,7 +3404,8 @@ impl ServerState {
              group: {}\n\
              after-group: {}\n\
              concurrency-key: {}\n\
-             concurrency-limit: {}\n",
+             concurrency-limit: {}\n\
+             concurrency-interval: {}\n",
             job.id,
             Quoted(&job.tube_name),
             job.state.as_str(),
@@ -3421,7 +3429,8 @@ impl ServerState {
             Quoted(job.group().map(|s| s.as_str()).unwrap_or("")),
             Quoted(job.after_group().map(|s| s.as_str()).unwrap_or("")),
             Quoted(job.concurrency_key().map(|(k, _)| k.as_str()).unwrap_or("")),
-            job.concurrency_key().map(|(_, l)| *l).unwrap_or(0),
+            con_limit,
+            con_interval.as_millis(),
         );
         Response::Ok(yaml.into_bytes())
     }
@@ -6632,6 +6641,7 @@ async fn handle_connection(
         .await;
 }
 
+mod cons;
 mod schedules;
 mod tick;
 

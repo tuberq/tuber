@@ -159,11 +159,16 @@ impl TubeStats {
 ///
 /// Jobs without a key sit in `free`. Jobs with one sit in `keyed`, grouped by
 /// key, and each key's best job also sits in `heads`. Whether a key is blocked
-/// depends only on the key (its reservations against its limit), so when a
-/// key's head is blocked, every job behind it is too. A reserve walks `heads`
-/// rather than jobs, and so passes at most one entry per blocked key. A key is
-/// blocked only while it holds reservations, so that's bounded by the jobs in
-/// flight, however deep any one key's backlog grows.
+/// depends only on the key (its reservations against its limit, and its
+/// interval), so when a key's head is blocked, every job behind it is too. A
+/// reserve walks `heads` rather than jobs, and so passes at most one entry per
+/// blocked key, however deep any one key's backlog grows.
+///
+/// A key is blocked while it holds as many reservations as its limit allows,
+/// which is bounded by the jobs in flight, or while it waits out an interval
+/// (`con-set`), which isn't: a key with an interval is blocked most of the
+/// time with nothing running. Those are bounded by the keys with settings
+/// (`con::MAX_SETTINGS`).
 ///
 /// `heads` keeps blocked keys as well as unblocked ones. A key's slots are
 /// shared by every tube, so holding only unblocked heads would mean updating

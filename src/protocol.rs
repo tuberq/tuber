@@ -1,3 +1,6 @@
+use std::time::Duration;
+
+use crate::con::{self, ConSet, Expect, Setting};
 use crate::job::{JobExt, MAX_TUBE_NAME_LEN};
 use crate::schedule::spec::Spec;
 use crate::schedule::{Catchup, Line, SyncCounts};
@@ -116,6 +119,12 @@ pub enum Command {
     StatsGroup {
         group: String,
     },
+    /// `con-set <key> [limit=..] [interval=..] [if-limit=..] [if-interval=..]`.
+    ConSet(ConSet),
+    StatsCon {
+        key: String,
+    },
+    ListCons,
     Drain,
     Undrain,
     /// Start staging a replacement set of schedule entries for `owner`.
@@ -223,6 +232,13 @@ pub enum Response {
     Aborted,
     BadSchedule,
     NotSyncing,
+    /// Reply to `con-set`: applied (`CON_SET`), or not because an `if-` check
+    /// failed (`CON_CHANGED`), with the key's limit and interval in force.
+    ConSet {
+        changed: bool,
+        limit: u32,
+        interval: Duration,
+    },
 }
 
 impl Response {
@@ -312,6 +328,10 @@ impl Response {
             Response::Aborted => buf.extend_from_slice(b"ABORTED\r\n"),
             Response::BadSchedule => buf.extend_from_slice(b"BAD_SCHEDULE\r\n"),
             Response::NotSyncing => buf.extend_from_slice(b"NOT_SYNCING\r\n"),
+            Response::ConSet { changed, limit, interval } => {
+                let word = if *changed { "CON_CHANGED" } else { "CON_SET" };
+                let _ = write!(buf, "{word} limit={limit} interval={}\r\n", interval.as_millis());
+            }
         }
     }
 
@@ -433,6 +453,19 @@ pub fn parse_command(line: &str) -> Result<Command, Response> {
         parse_stats_tube(rest)
     } else if let Some(rest) = line.strip_prefix("stats-group ") {
         parse_stats_group(rest)
+    } else if let Some(rest) = line.strip_prefix("stats-con ") {
+        if !is_valid_key(rest) {
+            return Err(Response::BadFormat);
+        }
+        Ok(Command::StatsCon {
+            key: rest.to_string(),
+        })
+    } else if let Some(rest) = line.strip_prefix("con-set")
+        && matches!(rest.as_bytes().first(), None | Some(b' '))
+    {
+        parse_con_set(rest)
+    } else if line == "list-cons" {
+        Ok(Command::ListCons)
     } else if line == "stats" {
         Ok(Command::Stats)
     } else if let Some(rest) = line.strip_prefix("use ") {
@@ -1035,6 +1068,70 @@ fn parse_stats_group(rest: &str) -> Result<Command, Response> {
     })
 }
 
+/// `con-set`'s arguments: a key, then `name=value` fields, each at most once
+/// and at least one of them a setting. `-` clears a setting or, in an `if-`
+/// check, expects none; an interval of 0 means the same.
+fn parse_con_set(rest: &str) -> Result<Command, Response> {
+    fn limit(v: &str) -> Result<Option<u32>, Response> {
+        match v {
+            "-" => Ok(None),
+            _ => parse_uint::<u32>(v).map(Some),
+        }
+    }
+    fn interval(v: &str) -> Result<Option<Duration>, Response> {
+        let ms = match v {
+            "-" => return Ok(None),
+            _ => parse_uint::<u64>(v)?,
+        };
+        let interval = Duration::from_millis(ms);
+        match ms {
+            0 => Ok(None),
+            _ if interval > con::MAX_INTERVAL => Err(Response::BadFormat),
+            _ => Ok(Some(interval)),
+        }
+    }
+    fn setting<T>(v: Option<T>) -> Setting<T> {
+        v.map_or(Setting::Clear, Setting::Set)
+    }
+    fn expect<T>(v: Option<T>) -> Expect<T> {
+        v.map_or(Expect::Unset, Expect::Is)
+    }
+    fn once<T>(slot: &mut Option<T>, v: T) -> Result<(), Response> {
+        match slot.replace(v) {
+            Some(_) => Err(Response::BadFormat),
+            None => Ok(()),
+        }
+    }
+
+    let mut parts = rest.split_whitespace();
+    let key = parts.next().ok_or(Response::BadFormat)?;
+    if !is_valid_key(key) {
+        return Err(Response::BadFormat);
+    }
+    let (mut set_limit, mut set_interval, mut if_limit, mut if_interval) =
+        (None, None, None, None);
+    for part in parts {
+        let (name, value) = part.split_once('=').ok_or(Response::BadFormat)?;
+        match name {
+            "limit" => once(&mut set_limit, setting(limit(value)?))?,
+            "interval" => once(&mut set_interval, setting(interval(value)?))?,
+            "if-limit" => once(&mut if_limit, expect(limit(value)?))?,
+            "if-interval" => once(&mut if_interval, expect(interval(value)?))?,
+            _ => return Err(Response::BadFormat),
+        }
+    }
+    if set_limit.is_none() && set_interval.is_none() {
+        return Err(Response::BadFormat);
+    }
+    Ok(Command::ConSet(ConSet {
+        key: key.to_string(),
+        limit: set_limit.unwrap_or_default(),
+        interval: set_interval.unwrap_or_default(),
+        if_limit,
+        if_interval,
+    }))
+}
+
 fn parse_flush_tube(rest: &str) -> Result<Command, Response> {
     let name = rest;
     if !is_valid_tube_name(name) {
@@ -1380,6 +1477,83 @@ mod tests {
                 mode: "weighted".into()
             }
         );
+    }
+
+    #[test]
+    fn test_parse_con_set() {
+        let ms = Duration::from_millis;
+        assert_eq!(
+            parse_command("con-set api limit=4 interval=500"),
+            Ok(Command::ConSet(ConSet {
+                key: "api".into(),
+                limit: Setting::Set(4),
+                interval: Setting::Set(ms(500)),
+                if_limit: None,
+                if_interval: None,
+            }))
+        );
+        // Fields in any order; `-` and an interval of 0 clear or expect none.
+        assert_eq!(
+            parse_command("con-set api if-interval=0 interval=- if-limit=- limit=0"),
+            Ok(Command::ConSet(ConSet {
+                key: "api".into(),
+                limit: Setting::Set(0),
+                interval: Setting::Clear,
+                if_limit: Some(Expect::Unset),
+                if_interval: Some(Expect::Unset),
+            }))
+        );
+        assert_eq!(
+            parse_command("con-set api interval=0 if-limit=3 if-interval=86400000"),
+            Ok(Command::ConSet(ConSet {
+                key: "api".into(),
+                limit: Setting::Keep,
+                interval: Setting::Clear,
+                if_limit: Some(Expect::Is(3)),
+                if_interval: Some(Expect::Is(ms(86_400_000))),
+            }))
+        );
+        for line in [
+            "con-set",
+            "con-set ",
+            "con-set api",
+            "con-set api if-limit=1",
+            "con-set api limit=1 limit=1",
+            "con-set api limit=1=2",
+            "con-set api limit=+",
+            "con-set api limit=-2",
+            "con-set api interval=86400001",
+            "con-set api if-interval=86400001",
+            "con-set api Limit=1",
+            "con-set a:b limit=1",
+            "con-set api\tlimit=1x",
+        ] {
+            assert_eq!(parse_command(line), Err(Response::BadFormat), "{line:?}");
+        }
+        assert_eq!(parse_command("con-setx api limit=1"), Err(Response::UnknownCommand));
+        assert_eq!(
+            parse_command("stats-con api"),
+            Ok(Command::StatsCon { key: "api".into() })
+        );
+        assert_eq!(parse_command("stats-con a b"), Err(Response::BadFormat));
+        assert_eq!(parse_command("list-cons"), Ok(Command::ListCons));
+    }
+
+    #[test]
+    fn test_con_set_replies() {
+        let reply = |changed, limit, interval| {
+            String::from_utf8(
+                Response::ConSet {
+                    changed,
+                    limit,
+                    interval: Duration::from_millis(interval),
+                }
+                .serialize(),
+            )
+            .unwrap()
+        };
+        assert_eq!(reply(false, 4, 500), "CON_SET limit=4 interval=500\r\n");
+        assert_eq!(reply(true, 1, 0), "CON_CHANGED limit=1 interval=0\r\n");
     }
 
     #[test]
