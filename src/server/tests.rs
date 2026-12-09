@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeMap;
 
 fn make_state() -> ServerState {
     ServerState::new(65535, None, None, None, Arc::new(FdBudget::new(Some(0))))
@@ -1338,9 +1339,32 @@ fn test_find_best_unblocked_matches_brute_force_under_random_ops() {
                         .or_default() += 1;
                 }
             }
-            assert_eq!(
-                s.concurrency_limits, declared,
-                "seed {seed} step {step}: con limits"
+            let kept: HashMap<String, BTreeMap<u32, u32>> = s
+                .cons
+                .iter()
+                .filter(|(_, k)| !k.declared.is_empty())
+                .map(|(key, k)| (key.clone(), k.declared.clone()))
+                .collect();
+            assert_eq!(kept, declared, "seed {seed} step {step}: con limits");
+            // Each key's running count is its reserved jobs, and no entry
+            // outlives what it holds.
+            let mut running: HashMap<String, u32> = HashMap::new();
+            for j in s.jobs.values().filter(|j| j.state == JobState::Reserved) {
+                if let Some((key, _)) = j.concurrency_key() {
+                    *running.entry(key.clone()).or_default() += 1;
+                }
+            }
+            let kept: HashMap<String, u32> = s
+                .cons
+                .iter()
+                .filter(|(_, k)| k.running > 0)
+                .map(|(key, k)| (key.clone(), k.running))
+                .collect();
+            assert_eq!(kept, running, "seed {seed} step {step}: con running");
+            assert_eq!(s.cons.running_keys(), running.len());
+            assert!(
+                s.cons.iter().all(|(_, k)| k.running > 0 || !k.declared.is_empty()),
+                "seed {seed} step {step}: an idle con: entry"
             );
         }
     }
@@ -3245,7 +3269,7 @@ fn an_unreadable_job_buried_by_a_reserve_stops_holding_its_con_key() {
     );
     assert_eq!(resp, Response::InternalError);
     assert_eq!(s.jobs.get(&1).unwrap().state, JobState::Buried);
-    let declared: Vec<u32> = s.concurrency_limits["k"].keys().copied().collect();
+    let declared: Vec<u32> = s.cons.get("k").unwrap().declared.keys().copied().collect();
     assert_eq!(declared, [3], "a buried job's limit doesn't count");
 }
 
@@ -3844,7 +3868,7 @@ fn a_put_taken_back_leaves_no_trace() {
     assert_eq!(s.ready_ct, 0);
     assert_eq!(s.stats.urgent_ct, 0);
     assert_eq!(s.groups.get("g").map_or(0, |g| g.pending), 0);
-    assert!(s.concurrency_limits.is_empty());
+    assert!(s.cons.is_empty());
     assert_eq!(s.total_job_bytes, recompute_total_job_bytes(&s));
     assert_eq!(s.total_job_bytes, 0);
 }
@@ -4876,8 +4900,7 @@ fn a_burst_of_groups_con_keys_and_tubes_does_not_leave_its_bookkeeping_behind() 
         ("tube table", s.tubes.len(), s.tubes.capacity()),
         ("parked tube set", s.waited_tubes.len(), s.waited_tubes.capacity()),
         ("group table", s.groups.len(), s.groups.capacity()),
-        ("con: key counts", s.concurrency_keys.len(), s.concurrency_keys.capacity()),
-        ("con: key limits", s.concurrency_limits.len(), s.concurrency_limits.capacity()),
+        ("con: key table", s.cons.len(), s.cons.capacity()),
     ] {
         assert!(len <= 1, "the {what} still holds {len}");
         assert!(capacity < N / 2, "the {what} has room for {capacity} after {N} drained");

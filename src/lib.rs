@@ -11,6 +11,7 @@ pub mod cmd_schedules;
 pub mod cmd_stats;
 pub mod cmd_tubes;
 pub mod cmd_work;
+pub mod con;
 pub mod conn;
 // BUSL-1.1, not MIT: see ee/LICENSE.
 #[path = "../ee/mod.rs"]

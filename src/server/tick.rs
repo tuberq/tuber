@@ -40,7 +40,7 @@ impl ServerState {
                         }
                     } else if let Some(job) = self.jobs.get_mut(&job_id) {
                         let released_by_group = job.after_group().is_some() && job.reserve_ct == 0;
-                        Self::set_job_state(&mut self.concurrency_limits, job, JobState::Ready);
+                        Self::set_job_state(&mut self.cons, job, JobState::Ready);
                         job.deadline_at = None;
                         let key = job.ready_key();
                         if let Some(tube) = self.tubes.get_mut(tube_name) {
@@ -119,7 +119,7 @@ impl ServerState {
                 let mut requeue = None;
                 if let Some(job) = self.jobs.get_mut(&job_id) {
                     job.timeout_ct += 1;
-                    Self::set_job_state(&mut self.concurrency_limits, job, JobState::Ready);
+                    Self::set_job_state(&mut self.cons, job, JobState::Ready);
                     job.reserver_id = None;
                     job.reserved_at = None;
                     job.deadline_at = None;
