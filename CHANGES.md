@@ -1,5 +1,9 @@
 # Changes
 
+## Unreleased
+
+**`stats` and `stats-job` quote their text fields, so YAML keeps them strings.** `idempotency-key`, `group`, `after-group` and `concurrency-key` in `stats-job`, and `id`, `name`, `hostname`, `os` and `platform` in `stats`, were sent bare, so a YAML reader guessed their types: a key of `12345` came back as an integer, `0123` lost its zero, `yes` and `off` were booleans, and `2026-12-09` was a date, which Ruby's Psych 4 refuses to load. The instance `id` is 16 random hex digits, so about one start in 1,850 gave one that was all decimal digits and read as a number. These fields are now double-quoted, as `version`, the tube in `stats-job` and everything in `stats-schedule` already were. **An empty field is now `""`, where it was bare**, as in `stats-schedule`: a YAML reader gets an empty string where it got null, so a client that tested a job's `group` for null should test for empty. Keys and tube names can't hold `"` or `\`. The host fields can, so `"` and `\` are escaped as `\"` and `\\`, the only escapes a reply holds; a control character from the operating system is sent as `?`, and **`--name` (`TUBER_NAME`) refuses one at startup**, since a newline would have broken the line. `list-tubes` stays bare, as beanstalkd sends it. tuber's own client commands, metrics and tuber-tui strip the quotes and read the same values as before.
+
 ## v0.18.0
 
 **Upgrading from 0.17.0 needs nothing.** The WAL (v9) and TOAST (v2) formats are unchanged, so 0.17.0 starts on a directory this version has run on, and rolling back is starting the older image. From 0.16.0 or older, follow 0.17.0's upgrade note below: start once with `--migrate-wal`.

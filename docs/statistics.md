@@ -3,6 +3,13 @@
 Tuber provides detailed statistics at the server, tube, job, and group level
 via protocol commands, plus Prometheus metrics for monitoring.
 
+Every reply is flat YAML: a `---` line, then one `key: value` line per field.
+Numbers, booleans and a job's `state` are bare. Names, keys, `id` in `stats`, and
+the host fields are double-quoted strings, so a YAML reader keeps a key of
+`12345` or `yes` as text. An empty one is `""`. The only escapes in them are
+`\"` and `\\`, and they hold no control characters. `list-tubes` and
+`list-tubes-watched` send their `- name` lines bare, as beanstalkd does.
+
 ## Global Stats (`stats`)
 
 Returns server-wide statistics in YAML format.
@@ -84,6 +91,7 @@ give the size of a batch: `cmd-put` counts single puts as well as batched ones.
 | `draining` | Whether server is draining |
 | `hostname` | Server hostname |
 | `id` | Server instance ID (random hex) |
+| `name` | Instance name from `--name` (empty if none) |
 | `os` | Operating system |
 | `platform` | Platform identifier |
 | `rusage-utime` | User CPU time (seconds.microseconds) |

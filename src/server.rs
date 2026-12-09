@@ -3432,17 +3432,13 @@ impl ServerState {
             job.release_ct,
             job.bury_ct,
             job.kick_ct,
-            job.idempotency_key()
-                .map(|(k, _)| k.as_str())
-                .unwrap_or(""),
+            Quoted(job.idempotency_key().map(|(k, _)| k.as_str()).unwrap_or("")),
             job.idempotency_key()
                 .map(|(_, ttl)| *ttl)
                 .unwrap_or(0),
-            job.group().map(|s| s.as_str()).unwrap_or(""),
-            job.after_group().map(|s| s.as_str()).unwrap_or(""),
-            job.concurrency_key()
-                .map(|(k, _)| k.as_str())
-                .unwrap_or(""),
+            Quoted(job.group().map(|s| s.as_str()).unwrap_or("")),
+            Quoted(job.after_group().map(|s| s.as_str()).unwrap_or("")),
+            Quoted(job.concurrency_key().map(|(k, _)| k.as_str()).unwrap_or("")),
             job.concurrency_key().map(|(_, l)| *l).unwrap_or(0),
         );
         Response::Ok(yaml.into_bytes())
@@ -3908,11 +3904,11 @@ impl ServerState {
             // Counted against max-jobs-size alongside current-jobs-size.
             self.schedules.bytes(),
             if self.drain_mode { "true" } else { "false" },
-            self.instance_id,
-            self.name.as_deref().unwrap_or(""),
-            self.hostname,
-            self.os,
-            self.platform,
+            Quoted(&self.instance_id),
+            Quoted(self.name.as_deref().unwrap_or("")),
+            Quoted(&self.hostname),
+            Quoted(&self.os),
+            Quoted(&self.platform),
         );
         Response::Ok(yaml.into_bytes())
     }
@@ -4607,6 +4603,38 @@ impl ServerState {
         }
     }
 
+}
+
+/// A text field of a stats reply, written as a double-quoted YAML string so
+/// that every YAML reader keeps it a string: unquoted, an `idp:` key of
+/// `12345` or `0123` reads as a number, `yes` as a boolean, `2026-12-09` as a
+/// date, and an instance id of 16 hex digits that happen to all be decimal as
+/// an integer. Empty is `""`, as in `stats-schedule`.
+///
+/// `\` and `"` are escaped, and those are the only escapes a reply holds, so a
+/// client that reads them back has two to undo. Keys and tube names can't hold
+/// either (`protocol::is_valid_name_byte`); the uname fields could. A control
+/// character becomes `?`: a newline would end the line, and the others would
+/// need escapes of their own. `--name` refuses them (`cli::parse_name`), so
+/// only uname, or a `ServerConfig` built in code, can bring one.
+struct Quoted<'a>(&'a str);
+
+impl std::fmt::Display for Quoted<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use std::fmt::Write;
+        f.write_char('"')?;
+        for c in self.0.chars() {
+            match c {
+                '"' | '\\' => {
+                    f.write_char('\\')?;
+                    f.write_char(c)?;
+                }
+                c if c.is_control() => f.write_char('?')?,
+                c => f.write_char(c)?,
+            }
+        }
+        f.write_char('"')
+    }
 }
 
 /// Parse a human-readable byte count (`1g`, `500M`, `100k`, or raw bytes) into u64.

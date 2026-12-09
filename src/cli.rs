@@ -28,6 +28,18 @@ fn parse_max_job_size(s: &str) -> Result<u32, String> {
     Ok(n)
 }
 
+/// `--name` comes back as one quoted line of `stats`, so a control character
+/// in it, which a newline would be, is refused at startup rather than sent as
+/// `?` (see `server::Quoted`).
+fn parse_name(s: &str) -> Result<String, String> {
+    match s.chars().find(|c| c.is_control()) {
+        Some(c) => Err(format!(
+            "instance name {s:?} holds a control character ({c:?})"
+        )),
+        None => Ok(s.to_string()),
+    }
+}
+
 /// Parse a human-readable duration (e.g. `0`, `50ms`, `1s`, `2m`) into a `Duration`.
 /// `0` (with or without a unit) means "fsync on every write".
 /// Minimal ms/s/m/h parser so we don't pull in a new dep.
@@ -235,7 +247,7 @@ pub struct ServerArgs {
     pub metrics_listen: Option<String>,
 
     /// Instance name
-    #[arg(long, env = "TUBER_NAME")]
+    #[arg(long, env = "TUBER_NAME", value_parser = parse_name)]
     pub name: Option<String>,
 }
 
@@ -595,6 +607,17 @@ mod tests {
         };
         let server = matches.subcommand_matches("server").unwrap().clone();
         (server_args, server)
+    }
+
+    #[test]
+    fn a_name_with_a_control_character_is_refused() {
+        let err = command_with_a_server_flag()
+            .try_get_matches_from(["tuber", "server", "--name", "a\nb"])
+            .unwrap_err();
+        assert!(err.to_string().contains("control character"), "{err}");
+
+        let (args, _) = parse_server(&["tuber", "server", "--name", "worker \"1\" (eu)"]);
+        assert_eq!(args.name.as_deref(), Some("worker \"1\" (eu)"));
     }
 
     #[test]

@@ -640,10 +640,14 @@ async fn test_binlog_extension_fields() {
 
     c2.mustsend("stats-job 1\r\n").await;
     let body = c2.read_ok_body().await;
-    assert!(body.contains("idempotency-key: mykey"), "body: {}", body);
-    assert!(body.contains("group: g1"), "body: {}", body);
-    assert!(body.contains("after-group: g0"), "body: {}", body);
-    assert!(body.contains("concurrency-key: c1"), "body: {}", body);
+    assert!(
+        body.contains("idempotency-key: \"mykey\""),
+        "body: {}",
+        body
+    );
+    assert!(body.contains("group: \"g1\""), "body: {}", body);
+    assert!(body.contains("after-group: \"g0\""), "body: {}", body);
+    assert!(body.contains("concurrency-key: \"c1\""), "body: {}", body);
 }
 
 /// Test 9: Multiple puts and deletes, restart preserves only surviving jobs
