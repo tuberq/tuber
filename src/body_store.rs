@@ -32,15 +32,18 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::job::BodyId;
-use crate::wal::{NewerFormat, format_bytes, written_by_a_newer_tuber};
+use crate::wal::{
+    ChangeAction, NewerFormat, StartupChange, format_bytes, written_by_a_newer_tuber,
+};
 
 // --- Constants ---
 
 const TOAST_MAGIC: &[u8; 4] = b"TBOD";
-const TOAST_VERSION: u32 = 2;
+/// The TOAST version this binary writes.
+pub const TOAST_VERSION: u32 = 2;
 /// The first format, without `header_crc32`. Still read; new segments are
 /// always written as `TOAST_VERSION`.
-const TOAST_VERSION_NO_HEADER_CRC: u32 = 1;
+pub const TOAST_VERSION_NO_HEADER_CRC: u32 = 1;
 /// Bytes occupied at the head of every segment file: magic(4) + version(4) + reserved(8).
 pub const FILE_HEADER_SIZE: usize = 16;
 /// Bytes occupied by each body's record header: body_id(8) + len(4) + crc32(4) + header_crc32(4).
@@ -114,6 +117,7 @@ impl From<BodyStoreError> for io::Error {
         match e {
             BodyStoreError::Io(io_err) => io_err,
             BodyStoreError::Newer(e) => e.into(),
+            BodyStoreError::Damaged(message) => crate::wal::Damaged(message).into(),
             other => io::Error::other(other.to_string()),
         }
     }
@@ -168,6 +172,8 @@ struct Inner {
 
 pub struct BodyStore {
     dir: PathBuf,
+    /// What opening did to segments beyond reading them.
+    startup_changes: Vec<StartupChange>,
     segment_size: u64,
     next_body_id: AtomicU64,
     /// Sum of `Segment.total_bytes` across all segments. Mirrors per-segment
@@ -311,6 +317,7 @@ impl BodyStore {
 
         let mut segments: BTreeMap<u64, Segment> = BTreeMap::new();
         let mut index: HashMap<BodyId, BodyLocation> = HashMap::new();
+        let mut startup_changes = Vec::new();
         let mut max_body_id: u64 = 0;
         let mut total_bytes_acc: u64 = 0;
         let mut live_bytes_acc: u64 = 0;
@@ -349,6 +356,14 @@ impl BodyStore {
             };
             let mut file = OpenOptions::new().read(true).write(true).open(&path)?;
             let scan = scan_segment(&mut file, torn_from)?;
+            if let Some((found, action)) = &scan.repaired {
+                startup_changes.push(StartupChange {
+                    path: path.clone(),
+                    found: found.clone(),
+                    action: *action,
+                    lost: false,
+                });
+            }
             if let Some(damage) = &scan.damage {
                 if !skip_corrupt {
                     let why = if !newest {
@@ -366,12 +381,20 @@ impl BodyStore {
                 if damage.unusable {
                     drop(file);
                     match fs::rename(&path, &aside) {
-                        Ok(()) => tracing::error!(
-                            "TOAST: segment {:?} {}; moved to {:?} (--wal-skip-corrupt)",
-                            path,
-                            damage.what,
-                            aside,
-                        ),
+                        Ok(()) => {
+                            tracing::error!(
+                                "TOAST: segment {:?} {}; moved to {:?} (--wal-skip-corrupt)",
+                                path,
+                                damage.what,
+                                aside,
+                            );
+                            startup_changes.push(StartupChange {
+                                path: path.clone(),
+                                found: damage.what.clone(),
+                                action: ChangeAction::SetAside,
+                                lost: true,
+                            });
+                        }
                         Err(e) => tracing::error!(
                             "TOAST: segment {:?} {}; failed to move it aside: {}",
                             path,
@@ -399,8 +422,18 @@ impl BodyStore {
                 // appends continue, this also keeps stray bytes from being
                 // left past a new record, where they could scan as a phantom
                 // body.
+                let file_len = file.metadata()?.len();
                 file.set_len(scan.consumed)?;
                 file.sync_data()?;
+                startup_changes.push(StartupChange {
+                    path: path.clone(),
+                    found: damage.what.clone(),
+                    action: ChangeAction::Cut {
+                        at: scan.consumed,
+                        dropped: file_len - scan.consumed,
+                    },
+                    lost: true,
+                });
             } else if let Some(t) = torn_from
                 && scan.consumed < t
             {
@@ -419,6 +452,15 @@ impl BodyStore {
                     scan.consumed,
                     t,
                 );
+                startup_changes.push(StartupChange {
+                    path: path.clone(),
+                    found: format!(
+                        "ends at byte {}, before the TOAST recovery point at byte {t}",
+                        scan.consumed
+                    ),
+                    action: ChangeAction::EndsEarly,
+                    lost: true,
+                });
             }
             if newest && scan.version == TOAST_VERSION {
                 current_seq = Some(*seq);
@@ -497,6 +539,7 @@ impl BodyStore {
         let segment_count = segments.len();
         let store = BodyStore {
             dir: dir.to_path_buf(),
+            startup_changes,
             segment_size,
             next_body_id: AtomicU64::new(max_body_id),
             total_bytes: AtomicU64::new(total_bytes_acc),
@@ -762,6 +805,12 @@ impl BodyStore {
     #[cfg(test)]
     pub fn index_capacity(&self) -> usize {
         self.inner.lock().unwrap().index.capacity()
+    }
+
+    /// What opening did to segments beyond reading them: each one it cut,
+    /// set aside or repaired, in order.
+    pub fn startup_changes(&self) -> &[StartupChange] {
+        &self.startup_changes
     }
 
     /// The furthest point a completed fsync covered: the end of the store
@@ -1244,6 +1293,9 @@ struct SegmentScan {
     version: u32,
     /// Damage a crash can't explain. `entries` holds the bodies before it.
     damage: Option<Damage>,
+    /// What the scan repaired of what a crash leaves: what it found and
+    /// what it did.
+    repaired: Option<(String, ChangeAction)>,
 }
 
 struct Damage {
@@ -1263,6 +1315,7 @@ impl SegmentScan {
                 what,
                 unusable: true,
             }),
+            repaired: None,
         }
     }
 }
@@ -1331,12 +1384,16 @@ fn scan_segment(file: &mut File, torn_from: Option<u64>) -> Result<SegmentScan, 
         // repair the header in place. Adopting the file bare would let
         // appends start at offset 0 — producing a headerless segment that
         // fails the scan (BadMagic) on the *next* restart.
-        if file_len > 0 {
+        let repaired = (file_len > 0).then(|| {
             tracing::warn!(
                 "TOAST: segment with torn file header ({} bytes), rewriting header",
                 file_len,
             );
-        }
+            (
+                format!("is {file_len} bytes, shorter than its file header"),
+                ChangeAction::HeaderRewritten,
+            )
+        });
         file.set_len(0)?;
         file.seek(SeekFrom::Start(0))?;
         write_file_header(file)?;
@@ -1346,6 +1403,7 @@ fn scan_segment(file: &mut File, torn_from: Option<u64>) -> Result<SegmentScan, 
             consumed: FILE_HEADER_SIZE as u64,
             version: TOAST_VERSION,
             damage: None,
+            repaired,
         });
     }
 
@@ -1367,6 +1425,7 @@ fn scan_segment(file: &mut File, torn_from: Option<u64>) -> Result<SegmentScan, 
     let mut entries = Vec::new();
     let mut offset = FILE_HEADER_SIZE as u64;
     let mut damage = None;
+    let mut repaired = None;
 
     while offset < file_len {
         if offset + BODY_HEADER_SIZE as u64 > file_len {
@@ -1408,7 +1467,16 @@ fn scan_segment(file: &mut File, torn_from: Option<u64>) -> Result<SegmentScan, 
         );
         file.set_len(offset)?;
         file.sync_data()?;
-        damage = None;
+        repaired = damage.take().map(|what| {
+            let dropped = file_len - offset;
+            (
+                what,
+                ChangeAction::Cut {
+                    at: offset,
+                    dropped,
+                },
+            )
+        });
     }
 
     Ok(SegmentScan {
@@ -1419,6 +1487,7 @@ fn scan_segment(file: &mut File, torn_from: Option<u64>) -> Result<SegmentScan, 
             what,
             unusable: false,
         }),
+        repaired,
     })
 }
 

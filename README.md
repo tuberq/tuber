@@ -96,6 +96,7 @@ Tuber has two independent budgets — RAM and disk — and both gate **only `put
 - **Per-tube statistics** — processing-time and queue-time EWMAs, p50/p95/p99 percentiles, bury rate. See [Statistics](#statistics) below.
 - **Prometheus metrics** — `/metrics` endpoint with gauges for queue depth, memory/storage budgets, and per-tube counters.
 - **Drain mode** — `drain` (or `SIGUSR1`) rejects new puts with `DRAINING` while letting workers finish in-flight jobs. `undrain` resumes.
+- **Check before switching versions** — `tuber check` runs a binary's startup on a copy of a WAL directory and reports whether it opens, what it would cut or set aside, and the jobs that come back, so an upgrade, or a rollback, is tried before production starts on it. See [Check](#check).
 
 ### Readiness & Health Checks
 
@@ -775,6 +776,41 @@ tuber stats
 # Per-tube stats
 tuber stats -t emails
 ```
+
+### Check
+
+Find out what a start on a WAL directory would do before one runs on it: run the binary you mean to switch to, upgrading or rolling back, on the directory. It copies the directory into `--scratch`, runs the server's own startup on the copy, reports, and removes the copy. The directory itself is only read, so it can be mounted read-only. A directory whose server is running is refused, since a copy made while it writes can show damage that isn't there: stop the server, or check a filesystem snapshot or a copy made while it was stopped.
+
+```bash
+tuber check -b <dir> --scratch <dir> [OPTIONS]
+```
+
+| Option | Default | Description |
+|---|---|---|
+| `-b`, `--binlog-dir` | `$TUBER_BINLOG_DIR` | The WAL directory to check |
+| `--scratch` | — | Folder for the copy, outside the directory. On the same filesystem, where files can be cloned (APFS, btrfs, XFS), the copy costs little; elsewhere it takes the directory's size |
+| `-z`, `--max-job-size`, `--max-jobs-size`, `--migrate-wal`, `--wal-skip-corrupt` | as for `tuber server`, env vars included | The server's settings that change what a start does, so a check run with the server's environment checks the start it would make |
+| `--compare` | — | A running server's address, whose `stats` counts go beside the report's |
+
+It exits 0 if the start opens cleanly, 1 if it refuses and nothing is lost (a newer tuber's directory, one that needs `--migrate-wal`, or a job set past `--max-jobs-size`), 2 if it would lose data (damage that stops it, or that `--wal-skip-corrupt` would drop, or jobs whose bodies are gone), and 3 if the check couldn't run: a usage error (clap's usual 2 would read as lost data), or a start on the copy that failed for any other reason, a full scratch filesystem say. A refusal for `--migrate-wal` still migrates the copy, so the counts show the result.
+
+```bash
+$ docker run --rm -v tuber-data:/data:ro -v /scratch:/scratch \
+    ghcr.io/tuberq/tuber:0.21.0 check -b /data --scratch /scratch
+Binary     tuber 0.21.0, writes WAL v9 (reads v3-v9) and TOAST v2 (reads v1-v2)
+Directory  /data, copied to /scratch/tuber-check-1 in 0.0 s (446 B)
+WAL        1 segment, 446 B, v9
+Startup    opens cleanly
+Took       0.0 s to start
+Changes    none
+Jobs       4 (ready 3, reserved 0, delayed 1, held 0, buried 0)
+Cooldowns  0
+Schedules  0 entries of 0 owners
+Tubes      3
+Bodies     0 missing (their jobs dropped), 0 of deleted jobs and 0 of no job reclaimed
+```
+
+`Changes` lists each segment the start cuts, sets aside or removes, and marks what a crash leaves (a torn tail, an empty newest segment) as such. For a WAL segment cut at damage it says how many bytes went, not how many jobs: those records can't be read.
 
 ## Protocol Reference
 

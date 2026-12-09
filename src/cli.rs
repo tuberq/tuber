@@ -16,7 +16,7 @@ use crate::server::ServerConfig;
 /// above `JOB_DATA_SIZE_LIMIT_MAX` (1 GiB): the protocol can't carry a larger
 /// body, and a value beyond it (or beyond u32) is a configuration mistake, not
 /// something to silently honour.
-fn parse_max_job_size(s: &str) -> Result<u32, String> {
+pub(crate) fn parse_max_job_size(s: &str) -> Result<u32, String> {
     let n = crate::server::parse_bytes(s)?;
     let n = u32::try_from(n).map_err(|_| format!("max-job-size {s:?} does not fit in u32"))?;
     if n > crate::job::JOB_DATA_SIZE_LIMIT_MAX {
@@ -333,6 +333,12 @@ enum Commands {
         addr: Option<String>,
     },
 
+    /// Check what a start on a WAL directory would do, by starting on a
+    /// copy: whether it opens, what it would cut or set aside, and the jobs
+    /// that come back. Exits 0 if it opens cleanly, 1 if it refuses, 2 if
+    /// it would lose data, 3 if the check couldn't run.
+    Check(crate::cmd_check::CheckArgs),
+
     /// Worker mode - reserve and execute jobs as shell commands
     Work {
         /// Tube to watch
@@ -380,7 +386,15 @@ where
     F: FnOnce(&ArgMatches, &mut ServerConfig) -> Result<(), HookError>,
 {
     alias_deprecated_env();
-    let matches = customize(command()).get_matches();
+    let matches = customize(command()).try_get_matches().unwrap_or_else(|e| {
+        // `check` exits 2 for "would lose data", which clap exits with
+        // for a usage error. There the check couldn't run: 3.
+        if e.use_stderr() && std::env::args_os().nth(1).is_some_and(|a| a == "check") {
+            let _ = e.print();
+            std::process::exit(crate::cmd_check::COULD_NOT_CHECK);
+        }
+        e.exit()
+    });
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -566,6 +580,9 @@ where
                 crate::errln!("error: {e}");
                 std::process::exit(1);
             }
+        }
+        Commands::Check(args) => {
+            std::process::exit(crate::cmd_check::run(args).await);
         }
         Commands::Work {
             tube,

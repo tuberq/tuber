@@ -5,6 +5,7 @@ pub mod body_store;
 pub mod cli;
 pub mod cli_output;
 pub mod client;
+pub mod cmd_check;
 pub mod cmd_put;
 pub mod cmd_schedules;
 pub mod cmd_stats;
