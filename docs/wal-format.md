@@ -413,6 +413,33 @@ The migration is one-way and in-place. Back up the WAL directory first if
 you want a rollback option, and roll back by restoring it: tuber 0.15
 quarantines v8 segments as `.corrupt` and starts without them.
 
+### A segment from a newer tuber
+
+A segment whose header has the `TWAL` magic and a version above the
+current one was written by a newer tuber, so the directory is being rolled
+back. That isn't damage: a crash leaves a header cut short, not one from
+the future. The server refuses to start, naming the segment and both
+versions, whether the segment is the newest or an older one, and with
+`--wal-skip-corrupt` too:
+
+```
+WAL segment /var/lib/tuber/binlog.000412 was written by a newer tuber (WAL
+v10; this binary reads v3-v9). Start the newer version, or restore the
+backup taken before upgrading.
+```
+
+Nothing on disk is touched: no quarantine, no truncation, no new segment,
+and TOAST isn't opened. `Wal::open` checks every header before anything
+else reads the directory. TOAST does the same for a body segment above
+its version, checking every header before it scans any. Both return
+`wal::NewerFormat` inside the `io::Error`.
+
+Tuber 0.20.0 and older take such a segment for damage. The newest is
+quarantined and the server starts without its records, and an older one
+stops startup with a message suggesting `--wal-skip-corrupt`, which would
+start without it. Starting one of those on a directory a later tuber has
+written to can lose jobs, and bring deleted ones back.
+
 ### Corruption handling
 
 A crash can only damage the **newest** segment: it cuts the last writes

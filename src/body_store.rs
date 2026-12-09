@@ -32,7 +32,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::job::BodyId;
-use crate::wal::format_bytes;
+use crate::wal::{NewerFormat, format_bytes};
 
 // --- Constants ---
 
@@ -64,6 +64,8 @@ pub enum BodyStoreError {
     Io(io::Error),
     BadMagic,
     BadVersion(u32),
+    /// A segment a newer tuber wrote, refused before any segment is scanned.
+    Newer(NewerFormat),
     BadCrc { expected: u32, found: u32, body_id: BodyId },
     /// The record is intact but its CRC isn't the one the WAL recorded for
     /// this body: TOAST holds other bytes under its id.
@@ -86,6 +88,7 @@ impl std::fmt::Display for BodyStoreError {
             BodyStoreError::Io(e) => write!(f, "TOAST I/O: {}", e),
             BodyStoreError::BadMagic => write!(f, "TOAST bad magic"),
             BodyStoreError::BadVersion(v) => write!(f, "TOAST bad version: {}", v),
+            BodyStoreError::Newer(e) => e.fmt(f),
             BodyStoreError::BadCrc { expected, found, body_id } => write!(
                 f,
                 "TOAST CRC mismatch for body {}: expected {:08x}, got {:08x}",
@@ -112,6 +115,7 @@ impl From<BodyStoreError> for io::Error {
     fn from(e: BodyStoreError) -> Self {
         match e {
             BodyStoreError::Io(io_err) => io_err,
+            BodyStoreError::Newer(e) => e.into(),
             other => io::Error::other(other.to_string()),
         }
     }
@@ -286,6 +290,26 @@ impl BodyStore {
             }
         }
         seqs.sort();
+
+        // The scan below can cut a segment or move it aside, so a segment a
+        // newer tuber wrote is refused before any is scanned. It isn't damage,
+        // so --wal-skip-corrupt doesn't apply.
+        for seq in &seqs {
+            let path = segment_path(dir, *seq);
+            let mut hbuf = [0u8; FILE_HEADER_SIZE];
+            if File::open(&path)?.read_exact(&mut hbuf).is_err() || &hbuf[0..4] != TOAST_MAGIC {
+                continue; // the scan's business
+            }
+            let version = u32::from_le_bytes([hbuf[4], hbuf[5], hbuf[6], hbuf[7]]);
+            if version > TOAST_VERSION {
+                return Err(BodyStoreError::Newer(NewerFormat {
+                    store: "TOAST",
+                    segment: path,
+                    version,
+                    reads: TOAST_VERSION_NO_HEADER_CRC..=TOAST_VERSION,
+                }));
+            }
+        }
 
         let mut segments: BTreeMap<u64, Segment> = BTreeMap::new();
         let mut index: HashMap<BodyId, BodyLocation> = HashMap::new();
@@ -2377,6 +2401,41 @@ mod tests {
         let bs = BodyStore::open(tmp.path(), 200).unwrap();
         assert_eq!(fs::metadata(&seg1).unwrap().len(), good_len);
         assert_eq!(bs.read_body(ids[3]).unwrap(), vec![3; 40]);
+    }
+
+    #[test]
+    fn test_open_refuses_a_segment_a_newer_tuber_wrote() {
+        // Segment 1 is newer. Segment 0 ends in a partial record, damage the
+        // scan would stop at, or with skip_corrupt cut away.
+        let tmp = TempDir::new().unwrap();
+        let seg0 = segment_path(tmp.path(), 0);
+        let mut old = Vec::from(*TOAST_MAGIC);
+        old.extend_from_slice(&TOAST_VERSION.to_le_bytes());
+        old.extend_from_slice(&[0; 8]);
+        old.extend_from_slice(&[0xAB; 7]);
+        fs::write(&seg0, &old).unwrap();
+        let seg1 = segment_path(tmp.path(), 1);
+        let mut newer = Vec::from(*TOAST_MAGIC);
+        newer.extend_from_slice(&(TOAST_VERSION + 1).to_le_bytes());
+        newer.extend_from_slice(&[0; 8]);
+        fs::write(&seg1, &newer).unwrap();
+
+        for skip_corrupt in [false, true] {
+            let err = match BodyStore::open_with_skip_corrupt(tmp.path(), 200, skip_corrupt) {
+                Ok(_) => panic!("opened a segment a newer tuber wrote"),
+                Err(e) => io::Error::from(e),
+            };
+            let found = err.get_ref().and_then(|e| e.downcast_ref::<NewerFormat>());
+            let expected = NewerFormat {
+                store: "TOAST",
+                segment: seg1.clone(),
+                version: TOAST_VERSION + 1,
+                reads: TOAST_VERSION_NO_HEADER_CRC..=TOAST_VERSION,
+            };
+            assert_eq!(found, Some(&expected), "{err}");
+            assert_eq!(fs::read(&seg0).unwrap(), old);
+            assert_eq!(fs::read(&seg1).unwrap(), newer);
+        }
     }
 
     #[test]
