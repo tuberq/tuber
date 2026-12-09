@@ -9,7 +9,9 @@
 > is now the public key itself, as an Iroh endpoint id is, and a certificate
 > only carries it (Keys, below). tuber's own clients, including the Ruby gem,
 > need no sidecar (Existing clients). And replication is the likeliest reason
-> to build this (Replication).
+> to build this (Replication). Added the same day: how a client gets onto the
+> allowlist (Enrolling a client), and that one listener can take raw keys and
+> certificates both.
 
 ## Context
 
@@ -186,15 +188,32 @@ and then the key:
 openssl pkey -in worker.key -pubout -outform DER | tail -c 32 | xxd -p -c 64
 ```
 
-**Why not raw keys on the wire, for now.** rustls 0.23.45 supports RFC 7250 on
-both sides (`AlwaysResolvesServerRawPublicKeys`,
-`AlwaysResolvesClientRawPublicKeys`), and OpenSSL has since 3.2. But Ruby's
-openssl gem doesn't expose them: 4.0.2, on OpenSSL 4.1.1, has no raw-key
-method on `SSLContext` or `SSLSocket` (checked 2026-12-09). tuber-gem is the
-main client, so it would need a sidecar. Neither stunnel nor Caddy speaks them
-either. If the openssl gem gains RFC 7250 support, raw keys become an option
-for rustls and Ruby clients alike, and ids don't change, since the id is the
-key either way.
+**Why not raw keys on the wire, for now.** They add no security: pinned, a
+certificate only wraps the key. What they save is small: parsing a
+certificate from a peer not yet authenticated, some handshake bytes, and a
+certificate nobody reads. Certificates work with everything that speaks TLS
+today. rustls 0.23.45 supports RFC 7250 on both sides
+(`AlwaysResolvesServerRawPublicKeys`, `AlwaysResolvesClientRawPublicKeys`),
+and OpenSSL has since 3.2. But Ruby's openssl gem doesn't expose them: 4.0.2,
+on OpenSSL 4.1.1, has no raw-key method on `SSLContext` or `SSLSocket`
+(checked 2026-12-09). tuber-gem is the main client, so it would need a sidecar
+or a patched gem. Neither stunnel nor Caddy speaks them either.
+
+**Both on one listener, later.** One rustls `ServerConfig` takes one or the
+other: the client verifier's `requires_raw_public_keys()` and the certificate
+resolver's `only_raw_public_keys()` are booleans. A config with them set
+refuses certificates, and one without refuses a client offering only raw keys
+(`process_cert_type_extension` in rustls 0.23.46, `src/server/hs.rs`). But
+tokio-rustls's `LazyConfigAcceptor` reads the ClientHello before a config is
+chosen, and its `client_cert_types()` and `server_cert_types()` show what the
+client offered. So the listener can hold two configs and pick per connection:
+raw keys when the client offers them for both certificates, certificates
+otherwise. Both hold the same key and allowlist. In raw-key mode the verifier
+is handed the key itself (its DER `SubjectPublicKeyInfo`) rather than a
+certificate to take it from, and checks the signature with
+`verify_tls13_signature_with_raw_key`. Raw keys can be added once a released
+openssl gem has them, with no id changing, and clients can move over one at a
+time.
 
 ### Verifiers
 
@@ -215,6 +234,51 @@ implements `rustls::server::danger::ClientCertVerifier`:
 The client side implements the matching `ServerCertVerifier`. Use TLS 1.3
 only, which removes the `tls12` feature and the TLS 1.2 signature path.
 
+### Enrolling a client
+
+Enrolling puts the client's id in the server's `clients.txt` and gives the
+client the server's id, which is all trust needs in both directions. The
+server issues nothing, since each certificate is self-signed. Three ways, best
+first:
+
+- **By ticket.** On the server, `tuber enroll-token worker-splat-1`, given the
+  server's certificate and the address clients reach it at, prints a command
+  for the client holding that address, the server's id and a fresh token:
+
+  ```
+  tuber enroll tls://tuber.example.com:11443 --server-id 5b02...9d --token 7f3c...e1
+  ```
+
+  On the client, it makes the key pair, connects pinning the server's id, and
+  presents the new certificate. The server checks the handshake signature as
+  always, but while a token is pending an id not in `clients.txt` goes to an
+  enrolment handler, not `protocol.rs`. The handler reads one line,
+  `enroll <token>`. On a good token it adds the id the handshake proved to
+  `clients.txt` under the token's name, replies `ENROLLED <name>` and closes.
+  Anything else closes the connection. The client then saves its key, its
+  certificate and the server's id, and reconnects as itself. With no token
+  pending, an unknown id is refused in the handshake as before.
+
+  No private key leaves the machine that made it, and the client pins the
+  server from its first connection, so nothing is trusted on first use. A
+  token is used once and expires (an hour, say), and the server keeps only a
+  hash of it. A thief who uses one first makes the real client's enrolment
+  fail, so the theft shows. The name comes from the token, not the client.
+  `protocol.rs` never sees an unknown id, so this doesn't bring back the
+  unauthenticated state that ruled out a shared password. `kubeadm join` works
+  the same way: a token, plus a hash of the control plane's key.
+- **By bundle.** On the server, one command makes the client's key pair, adds
+  its id to `clients.txt`, and writes a bundle of the key, the certificate and
+  the server's id. There's no network step, but the private key is made on
+  the server and has to travel, so it needs a safe channel (a deploy's
+  secrets), and the server could pose as the client.
+- **By hand.** `tuber keygen <name>` on the client prints its id line, pasted
+  into the server's `clients.txt`, and the server's id is copied to the
+  client, as with SSH's `authorized_keys` and `known_hosts`.
+
+The id is the key in all three, so `clients.txt` doesn't record how a line got
+there.
+
 ### Enabling refactor
 
 This is the same one `auth.md` needs. `handle_connection`
@@ -230,6 +294,10 @@ Whichever feature lands first pays for it, and the other gets it free.
   certificate and key on the `SSLContext`, and check the server's key against
   its id in a `verify_callback`, since a self-signed certificate fails
   ordinary verification.
+- **Each can enrol itself.** `tuber enroll` belongs in tuber-cli too, and
+  tuber-gem can make the key and certificate with the same OpenSSL
+  (`OpenSSL::PKey.generate_key("ED25519")`, and a certificate signed with no
+  digest, as Ed25519 needs).
 - **Other beanstalkd clients** (beaneater, greenstalk, go-beanstalk) need a
   sidecar: `tuber proxy` from `auth.md`, extended with a `tls://` upstream, or
   plain stunnel in client mode.
@@ -282,6 +350,6 @@ CAfile     = server.pem
   identity name.
 - **Id encoding.** Hex, which is what `xxd` prints, or a shorter base32 like
   Iroh's.
-- **Raw keys on the wire**, if the openssl gem gains them: whether one rustls
-  listener can accept both a raw key and a certificate, so clients can move
-  over one at a time.
+- **Who writes `clients.txt`.** Enrolment has the server append to a file
+  people edit too. A second file the server owns, read alongside it, would
+  keep the two apart.
