@@ -176,6 +176,18 @@ primary before any client write lands.** Fencing style, VIP mechanics, and
 salvage are swappable per deployment; that ordering is what guarantees two
 divergent WALs are distinguishable after the fact.
 
+**Schedules cross over with the jobs.** The stream carries `ScheduleSet` and
+`ScheduleFired`, so at promotion each entry's last fire is the last one the old
+primary shipped. A tick's `ScheduleFired` is synced before its jobs are put,
+and records ship in WAL order. So the replica never holds a tick's jobs without
+its `ScheduleFired`, and once promoted it never fires again a tick whose jobs
+it already holds. A tick the old primary fired but didn't ship is unknown to
+the replica, which fires it again. The old primary's jobs for it are lost with
+the unshipped records, unless a worker had already run them, in which case the
+tick runs twice. That's the schedule side of the RPO below. **Acceptance test
+when replica mode lands:** promote a replica fed a stream that includes a
+`ScheduleFired`, run a tick past that fire, and check nothing is put for it.
+
 ## RPO and the salvage tool
 
 Async shipping means records the old primary fsynced but never shipped

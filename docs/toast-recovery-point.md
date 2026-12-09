@@ -99,8 +99,9 @@ startup carries on without it, and only an older one (every start adds a
 segment) stops it. But it is loud, and the segment is kept whole. Rolling
 back means restoring a backup taken before the upgrade, as for v8. The
 replication generation number needs no bump: it goes in the segment
-header's `flags` word, which every version writes as 0 and ignores on
-read.
+header's `flags` word, which every version up to then wrote as 0 and
+ignored on read. It now holds the generation (`docs/wal-format.md`, File
+Header).
 
 ## Options considered
 
