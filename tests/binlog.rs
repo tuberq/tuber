@@ -2531,6 +2531,10 @@ async fn assert_refused_as_newer(dir: &Path, extra: &[&str], segment: &str, form
         log.contains("Start the newer version, or restore the backup taken before upgrading."),
         "{log}"
     );
+    assert!(
+        log.contains("If no newer tuber has run on this directory, the header is damaged"),
+        "{log}"
+    );
     // Not the damage message, whose way out would start without the segment.
     assert!(!log.contains("--wal-skip-corrupt"), "{log}");
     assert!(dir_snapshot(dir) == before, "the directory was changed");
@@ -2627,6 +2631,53 @@ async fn test_a_newest_wal_segment_shorter_than_its_header_is_still_removed() {
         .filter(|p| p.to_string_lossy().contains(".corrupt"))
         .collect();
     assert!(corrupt.is_empty(), "quarantined: {corrupt:?}");
+}
+
+#[tokio::test]
+async fn test_a_wal_version_no_tuber_could_have_written_is_damage() {
+    // Bytes 4..8 garbled, the magic intact: no newer tuber, so the
+    // damage path, which --wal-skip-corrupt can get past.
+    let dir = tempfile::tempdir().unwrap();
+    write_wal_one_record_per_segment(dir.path());
+    let version = tuber::wal::WAL_VERSION + tuber::wal::NEWER_FORMAT_SPAN + 1;
+    set_wal_segment_version(dir.path(), 3, version);
+
+    let (status, log) = server_exit(dir.path(), &[])
+        .await
+        .expect("the server started on a damaged WAL instead of refusing");
+    assert!(!status.success(), "{status:?}\n{log}");
+    assert!(log.contains("binlog.000003 has a bad header"), "{log}");
+    assert!(log.contains("--wal-skip-corrupt"), "{log}");
+    assert!(!log.contains("newer tuber"), "{log}");
+
+    // Job 1's delete was in segment 3, so job 1 is back.
+    let found = peek_ten(dir.path(), &["--wal-skip-corrupt"]).await;
+    let ids: Vec<u64> = found.iter().map(|(id, _)| *id).collect();
+    assert_eq!(ids, vec![1, 2, 3]);
+}
+
+#[tokio::test]
+async fn test_a_toast_version_no_tuber_could_have_written_is_damage() {
+    // It stopped startup with or without --wal-skip-corrupt, as "TOAST bad
+    // version". Now it's damage like a bad magic, which the switch moves aside.
+    let dir = tempfile::tempdir().unwrap();
+    ten_toast_jobs_then_an_empty_segment(dir.path(), 0x0900_0000).await;
+    let seg = dir.path().join("toast").join("body.000001");
+
+    let (status, log) = server_exit(dir.path(), &[])
+        .await
+        .expect("the server started on a damaged TOAST segment instead of refusing");
+    assert!(!status.success(), "{status:?}\n{log}");
+    assert!(log.contains("body.000001 has a bad file header"), "{log}");
+    assert!(log.contains("--wal-skip-corrupt"), "{log}");
+    assert!(seg.exists(), "segment left as found");
+
+    let found = peek_ten(dir.path(), &["--wal-skip-corrupt"]).await;
+    assert_eq!(found.len(), 10, "{found:?}");
+    assert!(!seg.exists(), "the damaged segment is moved aside");
+    let mut aside = seg.into_os_string();
+    aside.push(".corrupt");
+    assert!(Path::new(&aside).exists(), "the damaged segment is kept");
 }
 
 #[tokio::test]

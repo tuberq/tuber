@@ -207,9 +207,25 @@ impl std::fmt::Display for WalError {
     }
 }
 
+/// How far above the newest version this binary reads a segment's header
+/// can be and still be taken for a newer tuber's ([`NewerFormat`]). A
+/// version further up is no version a tuber could have written, so it's
+/// damage, which `--wal-skip-corrupt` can get past. At one format version a
+/// release, this lasts for years.
+pub const NEWER_FORMAT_SPAN: u32 = 16;
+
+/// Whether `version`, from a segment header, is one a newer tuber than this
+/// one, reading up to `newest`, could have written.
+pub(crate) fn written_by_a_newer_tuber(version: u32, newest: u32) -> bool {
+    version
+        .checked_sub(newest)
+        .is_some_and(|ahead| (1..=NEWER_FORMAT_SPAN).contains(&ahead))
+}
+
 /// A segment a newer tuber wrote: a whole header with the store's magic and
-/// a format version above the newest this binary reads. That isn't damage (a
-/// crash leaves a header cut short, not one from the future), and replaying
+/// a format version up to [`NEWER_FORMAT_SPAN`] above the newest this binary
+/// reads. That isn't damage (a crash leaves a header cut short, not one from
+/// the future), and replaying
 /// past it would lose its records, so startup refuses it before touching
 /// any segment, `--wal-skip-corrupt` or not. [`Wal::open`] returns it for a
 /// WAL segment and [`BodyStore::open_with_recovery_point`] for a TOAST one,
@@ -234,7 +250,8 @@ impl std::fmt::Display for NewerFormat {
             f,
             "{store} segment {} was written by a newer tuber ({store} v{}; this binary \
              reads v{}-v{}). Start the newer version, or restore the backup taken before \
-             upgrading.",
+             upgrading. If no newer tuber has run on this directory, the header is damaged: \
+             move the segment aside to start without its records.",
             self.segment.display(),
             self.version,
             self.reads.start(),
@@ -1988,7 +2005,9 @@ impl Wal {
             }
             match read_header(&buf) {
                 Ok((_version, generation)) => max = max.max(generation),
-                Err(WalError::BadVersion(version)) if version > WAL_VERSION => {
+                Err(WalError::BadVersion(version))
+                    if written_by_a_newer_tuber(version, WAL_VERSION) =>
+                {
                     return Err(NewerFormat {
                         store: "WAL",
                         segment: f.path.clone(),
@@ -3728,6 +3747,28 @@ mod tests {
         };
         assert_eq!(newer, Some(&expected), "{err}");
         assert_eq!(fs::read(&seg).unwrap(), header);
+    }
+
+    #[test]
+    fn test_only_versions_a_tuber_could_have_written_count_as_newer() {
+        let newest = WAL_VERSION;
+        assert!(!written_by_a_newer_tuber(newest, newest));
+        assert!(!written_by_a_newer_tuber(WAL_VERSION_MIN, newest));
+        assert!(written_by_a_newer_tuber(newest + 1, newest));
+        assert!(written_by_a_newer_tuber(newest + NEWER_FORMAT_SPAN, newest));
+        assert!(!written_by_a_newer_tuber(
+            newest + NEWER_FORMAT_SPAN + 1,
+            newest
+        ));
+        assert!(!written_by_a_newer_tuber(u32::MAX, newest));
+
+        // Past the span, opening leaves the header to replay, as damage.
+        let tmp = tempfile::tempdir().unwrap();
+        let mut header = Vec::from(*WAL_MAGIC);
+        header.extend_from_slice(&(newest + NEWER_FORMAT_SPAN + 1).to_le_bytes());
+        header.extend_from_slice(&0u32.to_le_bytes());
+        fs::write(tmp.path().join("binlog.000001"), &header).unwrap();
+        assert!(Wal::open(tmp.path(), WalConfig::default()).is_ok());
     }
 
     #[test]

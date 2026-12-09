@@ -32,7 +32,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::job::BodyId;
-use crate::wal::{NewerFormat, format_bytes};
+use crate::wal::{NewerFormat, format_bytes, written_by_a_newer_tuber};
 
 // --- Constants ---
 
@@ -63,7 +63,6 @@ pub const COMPACTION_LIVE_RATIO_THRESHOLD: f64 = 0.5;
 pub enum BodyStoreError {
     Io(io::Error),
     BadMagic,
-    BadVersion(u32),
     /// A segment a newer tuber wrote, refused before any segment is scanned.
     Newer(NewerFormat),
     BadCrc { expected: u32, found: u32, body_id: BodyId },
@@ -87,7 +86,6 @@ impl std::fmt::Display for BodyStoreError {
         match self {
             BodyStoreError::Io(e) => write!(f, "TOAST I/O: {}", e),
             BodyStoreError::BadMagic => write!(f, "TOAST bad magic"),
-            BodyStoreError::BadVersion(v) => write!(f, "TOAST bad version: {}", v),
             BodyStoreError::Newer(e) => e.fmt(f),
             BodyStoreError::BadCrc { expected, found, body_id } => write!(
                 f,
@@ -301,7 +299,7 @@ impl BodyStore {
                 continue; // the scan's business
             }
             let version = u32::from_le_bytes([hbuf[4], hbuf[5], hbuf[6], hbuf[7]]);
-            if version > TOAST_VERSION {
+            if written_by_a_newer_tuber(version, TOAST_VERSION) {
                 return Err(BodyStoreError::Newer(NewerFormat {
                     store: "TOAST",
                     segment: path,
@@ -1358,7 +1356,11 @@ fn scan_segment(file: &mut File, torn_from: Option<u64>) -> Result<SegmentScan, 
     }
     let version = u32::from_le_bytes([hbuf[4], hbuf[5], hbuf[6], hbuf[7]]);
     if version != TOAST_VERSION && version != TOAST_VERSION_NO_HEADER_CRC {
-        return Err(BodyStoreError::BadVersion(version));
+        // No version a tuber could have written: `BodyStore::open` refused a
+        // newer tuber's before the scan. So it's damage, like a bad magic.
+        return Ok(SegmentScan::unusable(format!(
+            "has a bad file header (version {version})"
+        )));
     }
     let check_header_crc = version == TOAST_VERSION;
 
