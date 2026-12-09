@@ -4,6 +4,12 @@
 > tuber listens on a trusted network and the VPN supplies both encryption and
 > reachability. Captured so the evaluation of Iroh, QUIC and shared passwords
 > isn't redone if tuber ever has to face an untrusted network directly.
+>
+> **Revisited 2026-12-09: still deferred, with three changes.** The identity
+> is now the public key itself, as an Iroh endpoint id is, and a certificate
+> only carries it (Keys, below). tuber's own clients, including the Ruby gem,
+> need no sidecar (Existing clients). And replication is the likeliest reason
+> to build this (Replication).
 
 ## Context
 
@@ -16,6 +22,20 @@ fine behind Tailscale. Without a VPN, three things are needed:
 
 Pinned-key TLS solves 1 and 2. It does nothing for 3: the server needs a
 reachable address and port, as any public service does.
+
+The keys don't encrypt the traffic themselves. Each side's long-term key signs
+its part of the TLS 1.3 handshake, which proves who it is. The traffic is
+encrypted with keys agreed afresh for each connection, so a key stolen later
+can't decrypt traffic recorded earlier. Iroh works the same way, since QUIC
+uses TLS 1.3.
+
+### Replication
+
+The `ee/` replication link (`ee/docs/replication.md`) is machine to machine
+too. Once a primary and its replica don't share a trusted network, the stream
+needs encryption, and each end has to know the other: the primary's allowlist
+holds the replica's id, and the replica pins the primary's. That's the
+likeliest reason to build this.
 
 ### Relationship to `docs/auth.md`
 
@@ -107,18 +127,15 @@ tuber server -l 127.0.0.1 -p 11300 \
              --tls-clients clients.txt
 ```
 
-`clients.txt` holds one line per allowed client: a SHA-256 certificate
-fingerprint, then a name.
+`clients.txt` holds one line per allowed client: its id, then a name.
 
 ```
-# fingerprint (openssl's colon form or bare hex)                          name
-3A:7F:...:C1                                                              worker-splat-1
+# id (Ed25519 public key, hex)                                            name
+3a7f...c1                                                                 worker-splat-1
 9e04...b2                                                                 dkam-laptop
 ```
 
-- **Accept what openssl prints.** `openssl x509 -in worker.pem -noout
-  -fingerprint -sha256` prints uppercase hex with colons. Parse that, and
-  normalise it to bare lowercase hex.
+- **Ids come from `tuber keygen`**, or from the openssl command under Keys.
 - **Name goes onto the connection.** After the handshake, the matched name
   goes onto `ConnState.user` (`src/conn.rs:27`), the same seam `auth.md`
   plans. Permission levels then work identically for both paths.
@@ -131,45 +148,64 @@ fingerprint, then a name.
 ```
 tuber stats --addr tls://tuber.example.com:11443 \
             --tls-cert worker.pem --tls-key worker.key \
-            --server-fingerprint 5B:02:...:9D
+            --server-id 5b02...9d
 ```
 
-Also read `TUBER_TLS_CERT`, `TUBER_TLS_KEY` and `TUBER_SERVER_FINGERPRINT`,
+Also read `TUBER_TLS_CERT`, `TUBER_TLS_KEY` and `TUBER_SERVER_ID`,
 matching how `TUBER_URL` is read today. A bare `host:port` keeps its current
 plain-TCP meaning.
 
-### Keys: self-signed X.509, not RFC 7250 raw keys
+### Keys: the identity is the public key
 
-rustls 0.23.45 does support RFC 7250 raw public keys on both sides
-(`AlwaysResolvesServerRawPublicKeys`, `AlwaysResolvesClientRawPublicKeys`).
-They are still the wrong choice here:
+A raw public key (RFC 7250) and a self-signed certificate pinned by its key
+have the same security model. Identity is the key, and nothing vouches for it
+but the pin. A certificate's name, dates and self-signature mean nothing once
+you pin it. So:
 
-- **Tool support:** stunnel, `openssl s_client`, Caddy and most client
-  libraries don't speak raw keys.
-- **Same security model:** a self-signed certificate pinned by fingerprint
-  has the identical model. Identity is a key hash, and there is no
-  certificate authority.
+- **The id is the public key.** Keys are Ed25519, and a peer's id is its
+  32-byte public key in hex, as an Iroh endpoint id is its key. Other key
+  types are refused.
+- **A certificate only carries the key.** On the wire both sides send a
+  self-signed certificate holding it, because every TLS stack can send one:
+  rustls, Ruby's OpenSSL, stunnel, Go. Re-issuing a certificate for the same
+  key keeps the id.
+- **`tuber keygen <name>`** writes `<name>.key` and a 100-year self-signed
+  `<name>.pem` holding it, and prints the id. Nobody manages the certificate.
 
-Generate keys with:
+openssl makes an equivalent pair:
 
 ```
 openssl req -x509 -newkey ed25519 -days 36500 -nodes \
             -subj /CN=worker-splat-1 -keyout worker.key -out worker.pem
 ```
 
-The pin is the hash of the whole certificate DER, which is the same thing
-openssl's `-fingerprint` prints, so no x509 parsing is needed. The cost is
-that re-issuing a certificate for the same key changes its pin. With a
-100-year validity there is no reason ever to re-issue.
+and gives the id, since an Ed25519 public key's DER is a fixed 12-byte prefix
+and then the key:
+
+```
+openssl pkey -in worker.key -pubout -outform DER | tail -c 32 | xxd -p -c 64
+```
+
+**Why not raw keys on the wire, for now.** rustls 0.23.45 supports RFC 7250 on
+both sides (`AlwaysResolvesServerRawPublicKeys`,
+`AlwaysResolvesClientRawPublicKeys`), and OpenSSL has since 3.2. But Ruby's
+openssl gem doesn't expose them: 4.0.2, on OpenSSL 4.1.1, has no raw-key
+method on `SSLContext` or `SSLSocket` (checked 2026-12-09). tuber-gem is the
+main client, so it would need a sidecar. Neither stunnel nor Caddy speaks them
+either. If the openssl gem gains RFC 7250 support, raw keys become an option
+for rustls and Ruby clients alike, and ids don't change, since the id is the
+key either way.
 
 ### Verifiers
 
 Both sides replace the WebPKI verifier with a pinning one. The server side
 implements `rustls::server::danger::ClientCertVerifier`:
 
-- `verify_client_cert`: SHA-256 the end-entity DER with ring's digest, which
-  adds no extra crate, and look it up in the allowlist. Ignore
-  `intermediates`, since there is no chain.
+- `verify_client_cert`: take the key out of the end-entity certificate with
+  rustls-webpki, which rustls already depends on (`EndEntityCert::try_from`,
+  then `subject_public_key_info()`, in rustls-webpki 0.103), so no extra
+  crate. Refuse anything that isn't an Ed25519 key, and look the key up in
+  the allowlist. Ignore `intermediates`, since there is no chain.
 - `verify_tls13_signature`: delegate to `rustls::crypto::verify_tls13_signature`
   with the provider's supported schemes. This proves the peer holds the
   private key; skipping it would make the pin worthless.
@@ -189,8 +225,14 @@ Whichever feature lands first pays for it, and the other gets it free.
 
 ### Existing clients
 
-- **Sidecar:** `tuber proxy` from `auth.md`, extended with a `tls://`
-  upstream, or plain stunnel in client mode.
+- **tuber's own clients need no sidecar.** tuber-cli and tuber-rs use
+  rustls. tuber-gem can use Ruby's standard OpenSSL: put the client's
+  certificate and key on the `SSLContext`, and check the server's key against
+  its id in a `verify_callback`, since a self-signed certificate fails
+  ordinary verification.
+- **Other beanstalkd clients** (beaneater, greenstalk, go-beanstalk) need a
+  sidecar: `tuber proxy` from `auth.md`, extended with a `tls://` upstream, or
+  plain stunnel in client mode.
 - **One upstream per local connection:** reserved-job ownership is
   per-connection, so a sidecar must never multiplex.
 
@@ -199,6 +241,8 @@ Whichever feature lands first pays for it, and the other gets it free.
 stunnel on both ends gives this exact model, allow/deny only, with names not
 reaching tuber. It shows whether pinned keys are pleasant to operate before
 tuber grows any of it. This is an untested sketch; check the stunnel docs.
+stunnel pins whole certificates (`CAfile`), not keys, so a re-issued
+certificate has to be listed again there; tuber itself would pin the key.
 
 ```ini
 ; server — tuber stays on 127.0.0.1:11300
@@ -234,5 +278,10 @@ CAfile     = server.pem
 - **Cargo feature?** At 9 crates this is borderline. `ring` needs a C
   toolchain at build time, which is the stronger argument for gating it.
 - **Metrics.** Possible additions are handshake failures by reason (unknown
-  fingerprint, bad signature, protocol error) and connections by identity
-  name.
+  id, wrong key type, bad signature, protocol error) and connections by
+  identity name.
+- **Id encoding.** Hex, which is what `xxd` prints, or a shorter base32 like
+  Iroh's.
+- **Raw keys on the wire**, if the openssl gem gains them: whether one rustls
+  listener can accept both a raw key and a certificate, so clients can move
+  over one at a time.
