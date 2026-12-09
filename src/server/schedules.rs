@@ -221,21 +221,21 @@ impl ServerState {
         let s = &e.stats;
         let yaml = format!(
             "---\n\
-             owner: \"{}\"\n\
-             name: \"{}\"\n\
-             spec: \"{}\"\n\
-             tube: \"{}\"\n\
+             owner: {}\n\
+             name: {}\n\
+             spec: {}\n\
+             tube: {}\n\
              pri: {}\n\
              delay: {}\n\
              ttr: {}\n\
-             tags: \"{}\"\n\
-             catchup: \"{}\"\n\
+             tags: {}\n\
+             catchup: {}\n\
              synced-at: {}\n\
              next-fire: {}\n\
              next-fire-2: {}\n\
              next-fire-3: {}\n\
              last-fire: {}\n\
-             last-result: \"{}\"\n\
+             last-result: {}\n\
              total-fires: {}\n\
              total-inserted: {}\n\
              total-deduped-ready: {}\n\
@@ -245,21 +245,21 @@ impl ServerState {
              total-deduped-deleted: {}\n\
              total-rejected: {}\n\
              buried-streak: {}\n",
-            e.owner,
-            e.line.name,
-            e.line.spec_text,
-            e.line.tube,
+            Quoted(&e.owner),
+            Quoted(&e.line.name),
+            Quoted(&e.line.spec_text),
+            Quoted(&e.line.tube),
             e.line.pri,
             e.line.delay,
             e.line.ttr,
-            e.line.tags,
-            e.line.catchup.describe(),
+            Quoted(&e.line.tags.to_string()),
+            Quoted(&e.line.catchup.describe()),
             time(Some(e.synced_at)),
             time(e.next_fire),
             time(next2),
             time(next3),
             time(e.last_fire),
-            s.last_result.as_deref().unwrap_or(""),
+            Quoted(s.last_result.as_deref().unwrap_or("")),
             s.fires(),
             s.inserted,
             s.deduped.ready,

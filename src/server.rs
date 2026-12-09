@@ -3395,7 +3395,7 @@ impl ServerState {
         let yaml = format!(
             "---\n\
              id: {}\n\
-             tube: \"{}\"\n\
+             tube: {}\n\
              state: {}\n\
              pri: {}\n\
              age: {}\n\
@@ -3417,7 +3417,7 @@ impl ServerState {
              concurrency-key: {}\n\
              concurrency-limit: {}\n",
             job.id,
-            job.tube_name,
+            Quoted(&job.tube_name),
             job.state.as_str(),
             job.priority,
             age,
@@ -3492,7 +3492,7 @@ impl ServerState {
 
         let yaml = format!(
             "---\n\
-             name: \"{}\"\n\
+             name: {}\n\
              current-jobs-urgent: {}\n\
              current-jobs-ready: {}\n\
              current-jobs-reserved: {}\n\
@@ -3537,7 +3537,7 @@ impl ServerState {
              total-idp-dedups-delayed: {}\n\
              total-idp-dedups-buried: {}\n\
              total-idp-dedups-deleted: {}\n",
-            tube.name,
+            Quoted(&tube.name),
             tube.stat.urgent_ct,
             tube.ready.len(),
             tube.stat.reserved_ct,
@@ -3607,13 +3607,13 @@ impl ServerState {
 
         let yaml = format!(
             "---\n\
-             name: \"{}\"\n\
+             name: {}\n\
              ready: {}\n\
              reserved: {}\n\
              delayed: {}\n\
              buried: {}\n\
              waiting-jobs: {}\n",
-            group_name,
+            Quoted(group_name),
             ready,
             reserved,
             delayed,
@@ -3754,7 +3754,7 @@ impl ServerState {
              current-waiting: {}\n\
              total-connections: {}\n\
              pid: {}\n\
-             version: \"tuber {}\"\n\
+             version: {}\n\
              rusage-utime: {}\n\
              rusage-stime: {}\n\
              rusage-maxrss: {}\n\
@@ -3854,7 +3854,7 @@ impl ServerState {
             self.stats.waiting_ct,
             self.stats.total_connections,
             std::process::id(),
-            env!("CARGO_PKG_VERSION"),
+            Quoted(concat!("tuber ", env!("CARGO_PKG_VERSION"))),
             rusage_utime,
             rusage_stime,
             rusage_maxrss,
@@ -4605,18 +4605,11 @@ impl ServerState {
 
 }
 
-/// A text field of a stats reply, written as a double-quoted YAML string so
-/// that every YAML reader keeps it a string: unquoted, an `idp:` key of
-/// `12345` or `0123` reads as a number, `yes` as a boolean, `2026-12-09` as a
-/// date, and an instance id of 16 hex digits that happen to all be decimal as
-/// an integer. Empty is `""`, as in `stats-schedule`.
-///
-/// `\` and `"` are escaped, and those are the only escapes a reply holds, so a
-/// client that reads them back has two to undo. Keys and tube names can't hold
-/// either (`protocol::is_valid_name_byte`); the uname fields could. A control
-/// character becomes `?`: a newline would end the line, and the others would
-/// need escapes of their own. `--name` refuses them (`cli::parse_name`), so
-/// only uname, or a `ServerConfig` built in code, can bring one.
+/// A text field of a stats reply, as a double-quoted YAML string, so that a
+/// YAML reader keeps it a string: bare, `12345` reads as a number, `yes` as a
+/// boolean, `2026-12-09` as a date. Empty is `""`. `"` and `\` are escaped,
+/// the only escapes a reply holds, and a control character, which could end
+/// the line, becomes `?`.
 struct Quoted<'a>(&'a str);
 
 impl std::fmt::Display for Quoted<'_> {

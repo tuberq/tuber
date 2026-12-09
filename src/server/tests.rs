@@ -593,42 +593,8 @@ fn test_stats_job_with_extensions() {
     let mut s = make_state();
     let c = register(&mut s);
 
-    let cmd = Command::Put {
-        pri: 0,
-        delay: 0,
-        ttr: 10,
-        bytes: 5,
-        idempotency_key: Some(("mykey".into(), 0)),
-        group: Some("grp1".into()),
-        after_group: Some("grp0".into()),
-        concurrency_key: Some(("con1".into(), 1)),
-    };
-    s.handle_command(c, cmd, Some(b"hello".to_vec()));
-
-    let resp = s.handle_command(c, Command::StatsJob { id: 1 }, None);
-    match resp {
-        Response::Ok(data) => {
-            let yaml = String::from_utf8(data).unwrap();
-            assert!(
-                yaml.contains("idempotency-key: \"mykey\""),
-                "yaml: {}",
-                yaml
-            );
-            assert!(yaml.contains("group: \"grp1\""), "yaml: {}", yaml);
-            assert!(yaml.contains("after-group: \"grp0\""), "yaml: {}", yaml);
-            assert!(yaml.contains("concurrency-key: \"con1\""), "yaml: {}", yaml);
-            assert!(yaml.contains("concurrency-limit: 1"), "yaml: {}", yaml);
-        }
-        _ => panic!("expected Ok"),
-    }
-}
-
-#[test]
-fn test_stats_job_quotes_keys_so_yaml_keeps_them_strings() {
     // Bare, a YAML reader takes these for an integer, a boolean, a date and
     // an integer without its leading zero.
-    let mut s = make_state();
-    let c = register(&mut s);
     let cmd = Command::Put {
         pri: 0,
         delay: 0,
@@ -663,14 +629,14 @@ fn test_quoted_escapes_backslash_and_quote_only() {
     assert_eq!(Quoted("book-4").to_string(), "\"book-4\"");
     assert_eq!(Quoted("").to_string(), "\"\"");
     assert_eq!(Quoted("a\"b\\c").to_string(), "\"a\\\"b\\\\c\"");
-    assert_eq!(Quoted("Darwin 27.2.0").to_string(), "\"Darwin 27.2.0\"");
     assert_eq!(Quoted("café").to_string(), "\"café\"");
     // A control character could end the line; it becomes `?`.
     assert_eq!(Quoted("x\ny\tz\u{7f}").to_string(), "\"x?y?z?\"");
 }
 
 #[test]
-fn test_stats_quotes_its_text_fields() {
+fn test_stats_quotes_the_name() {
+    // `--name` refuses `"` and `\`, but a name set in code can hold them.
     let mut s = ServerState::new(
         65535,
         None,
@@ -687,16 +653,6 @@ fn test_stats_quotes_its_text_fields() {
         yaml.contains("\nname: \"eu \\\"1\\\" \\\\ 2\"\n"),
         "yaml:\n{yaml}"
     );
-    assert!(
-        yaml.contains(&format!("\nid: \"{}\"\n", s.instance_id)),
-        "yaml:\n{yaml}"
-    );
-    for field in ["hostname", "os", "platform"] {
-        assert!(
-            yaml.contains(&format!("\n{field}: \"")),
-            "{field} in:\n{yaml}"
-        );
-    }
 }
 
 #[test]

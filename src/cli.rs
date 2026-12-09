@@ -28,13 +28,14 @@ fn parse_max_job_size(s: &str) -> Result<u32, String> {
     Ok(n)
 }
 
-/// `--name` comes back as one quoted line of `stats`, so a control character
-/// in it, which a newline would be, is refused at startup rather than sent as
-/// `?` (see `server::Quoted`).
+/// `--name` comes back as one quoted line of `stats` (`server::Quoted`), so a
+/// control character, which a newline would be, is refused at startup, and so
+/// are `"` and `\`: tuber's own readers and tuber-tui strip the quotes but
+/// don't undo escapes, and would show `eu "1"` as `eu \"1\`.
 fn parse_name(s: &str) -> Result<String, String> {
-    match s.chars().find(|c| c.is_control()) {
+    match s.chars().find(|&c| c.is_control() || c == '"' || c == '\\') {
         Some(c) => Err(format!(
-            "instance name {s:?} holds a control character ({c:?})"
+            "instance name {s:?} holds {c:?}: no control characters, quotes or backslashes"
         )),
         None => Ok(s.to_string()),
     }
@@ -610,14 +611,16 @@ mod tests {
     }
 
     #[test]
-    fn a_name_with_a_control_character_is_refused() {
-        let err = command_with_a_server_flag()
-            .try_get_matches_from(["tuber", "server", "--name", "a\nb"])
-            .unwrap_err();
-        assert!(err.to_string().contains("control character"), "{err}");
+    fn a_name_with_a_control_character_quote_or_backslash_is_refused() {
+        for name in ["a\nb", "eu \"1\"", "eu\\1"] {
+            let err = command_with_a_server_flag()
+                .try_get_matches_from(["tuber", "server", "--name", name])
+                .unwrap_err();
+            assert!(err.to_string().contains("no control characters"), "{err}");
+        }
 
-        let (args, _) = parse_server(&["tuber", "server", "--name", "worker \"1\" (eu)"]);
-        assert_eq!(args.name.as_deref(), Some("worker \"1\" (eu)"));
+        let (args, _) = parse_server(&["tuber", "server", "--name", "worker 1 (eu) café"]);
+        assert_eq!(args.name.as_deref(), Some("worker 1 (eu) café"));
     }
 
     #[test]
