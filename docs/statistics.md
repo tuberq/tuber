@@ -7,9 +7,13 @@ Every reply is flat YAML: a `---` line, then one `key: value` line per field.
 Numbers, booleans, a job's `state` and the times in `stats-schedule` (RFC 3339,
 e.g. `2026-12-09T09:00:00+11:00`) are bare. Text fields, such as names, keys,
 `id` in `stats` and the host fields, are double-quoted strings, so a YAML reader
-keeps a key of `12345` or `yes` as text. An empty one is `""`. The only escapes
-in them are `\"` and `\\`, and they hold no control characters. `list-tubes` and
-`list-tubes-watched` send their `- name` lines bare, as beanstalkd does.
+keeps a key of `12345` or `yes` as text. An empty one is `""`. They hold no
+escapes, so stripping the quotes gives the value: a character that would need
+one, or that a YAML reader refuses (a control character, `"`, `\`, U+2028,
+U+2029, U+FEFF, U+FFFE, U+FFFF), is sent as `?`. Names and keys can't hold
+them, and `--name` refuses them, so only the host fields could show one.
+`list-tubes` and `list-tubes-watched` send their `- name` lines bare, as
+beanstalkd does.
 
 ## Global Stats (`stats`)
 

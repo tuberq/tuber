@@ -625,18 +625,23 @@ fn test_stats_job_with_extensions() {
 }
 
 #[test]
-fn test_quoted_escapes_backslash_and_quote_only() {
+fn test_quoted_sends_what_would_need_an_escape_as_a_question_mark() {
     assert_eq!(Quoted("book-4").to_string(), "\"book-4\"");
     assert_eq!(Quoted("").to_string(), "\"\"");
-    assert_eq!(Quoted("a\"b\\c").to_string(), "\"a\\\"b\\\\c\"");
-    assert_eq!(Quoted("café").to_string(), "\"café\"");
-    // A control character could end the line; it becomes `?`.
-    assert_eq!(Quoted("x\ny\tz\u{7f}").to_string(), "\"x?y?z?\"");
+    assert_eq!(Quoted("café ☕").to_string(), "\"café ☕\"");
+    // Nothing to escape, so a reader that strips the quotes reads the value.
+    assert_eq!(Quoted("a\"b\\c").to_string(), "\"a?b?c\"");
+    assert_eq!(Quoted("x\ny\tz\u{7f}\u{85}").to_string(), "\"x?y?z??\"");
+    assert_eq!(
+        Quoted("\u{2028}\u{2029}\u{feff}\u{fffe}\u{ffff}").to_string(),
+        "\"?????\""
+    );
 }
 
 #[test]
 fn test_stats_quotes_the_name() {
-    // `--name` refuses `"` and `\`, but a name set in code can hold them.
+    // `--name` refuses `"` and `\`, but a name set in code can hold them:
+    // they go out as `?`.
     let mut s = ServerState::new(
         65535,
         None,
@@ -649,10 +654,7 @@ fn test_stats_quotes_the_name() {
         panic!("expected Ok")
     };
     let yaml = String::from_utf8(data).unwrap();
-    assert!(
-        yaml.contains("\nname: \"eu \\\"1\\\" \\\\ 2\"\n"),
-        "yaml:\n{yaml}"
-    );
+    assert!(yaml.contains("\nname: \"eu ?1? ? 2\"\n"), "yaml:\n{yaml}");
 }
 
 #[test]

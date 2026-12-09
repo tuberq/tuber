@@ -28,14 +28,15 @@ fn parse_max_job_size(s: &str) -> Result<u32, String> {
     Ok(n)
 }
 
-/// `--name` comes back as one quoted line of `stats` (`server::Quoted`), so a
-/// control character, which a newline would be, is refused at startup, and so
-/// are `"` and `\`: tuber's own readers and tuber-tui strip the quotes but
-/// don't undo escapes, and would show `eu "1"` as `eu \"1\`.
+/// `--name` comes back as one quoted line of `stats`, which sends a character
+/// it can't carry as `?` (`server::unquotable`): a control character, `"`, `\`,
+/// and a few Unicode line breaks and noncharacters. Refused at startup
+/// instead, so the name isn't changed behind the operator's back.
 fn parse_name(s: &str) -> Result<String, String> {
-    match s.chars().find(|&c| c.is_control() || c == '"' || c == '\\') {
+    match s.chars().find(|&c| crate::server::unquotable(c)) {
         Some(c) => Err(format!(
-            "instance name {s:?} holds {c:?}: no control characters, quotes or backslashes"
+            "instance name {s:?} holds {c:?}: it can't hold control characters, quotes, \
+             backslashes, or U+2028, U+2029, U+FEFF, U+FFFE or U+FFFF"
         )),
         None => Ok(s.to_string()),
     }
@@ -612,11 +613,14 @@ mod tests {
 
     #[test]
     fn a_name_with_a_control_character_quote_or_backslash_is_refused() {
-        for name in ["a\nb", "eu \"1\"", "eu\\1"] {
+        for name in ["a\nb", "eu \"1\"", "eu\\1", "eu\u{feff}1"] {
             let err = command_with_a_server_flag()
                 .try_get_matches_from(["tuber", "server", "--name", name])
                 .unwrap_err();
-            assert!(err.to_string().contains("no control characters"), "{err}");
+            assert!(
+                err.to_string().contains("can't hold control characters"),
+                "{err}"
+            );
         }
 
         let (args, _) = parse_server(&["tuber", "server", "--name", "worker 1 (eu) café"]);

@@ -4607,24 +4607,35 @@ impl ServerState {
 
 /// A text field of a stats reply, as a double-quoted YAML string, so that a
 /// YAML reader keeps it a string: bare, `12345` reads as a number, `yes` as a
-/// boolean, `2026-12-09` as a date. Empty is `""`. `"` and `\` are escaped,
-/// the only escapes a reply holds, and a control character, which could end
-/// the line, becomes `?`.
+/// boolean, `2026-12-09` as a date. Empty is `""`. A character that would need
+/// an escape, or that a YAML reader refuses or reads differently, goes out as
+/// `?` (`unquotable`), so a reply holds no escapes: what's between the quotes
+/// is the value, and a reader that strips them reads it right.
 struct Quoted<'a>(&'a str);
+
+/// A character `Quoted` sends as `?`, and `--name` refuses (`cli::parse_name`):
+/// `"` and `\`, which a double-quoted string would have to escape; a control
+/// character, which could end the line (U+0085 is a YAML 1.1 line break, and
+/// Psych folds it to a space); U+FFFE and U+FFFF, which Psych and PyYAML
+/// refuse, failing the whole reply; U+2028 and U+2029, line breaks in YAML
+/// 1.1; and U+FEFF, a byte order mark, which YAML 1.2 doesn't allow inside a
+/// document. Names and keys can't hold any of them
+/// (`protocol::is_valid_name_byte`), so only `uname()` or a name set in code
+/// reaches the `?`.
+pub(crate) fn unquotable(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '"' | '\\' | '\u{2028}' | '\u{2029}' | '\u{feff}' | '\u{fffe}' | '\u{ffff}'
+        )
+}
 
 impl std::fmt::Display for Quoted<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         use std::fmt::Write;
         f.write_char('"')?;
         for c in self.0.chars() {
-            match c {
-                '"' | '\\' => {
-                    f.write_char('\\')?;
-                    f.write_char(c)?;
-                }
-                c if c.is_control() => f.write_char('?')?,
-                c => f.write_char(c)?,
-            }
+            f.write_char(if unquotable(c) { '?' } else { c })?;
         }
         f.write_char('"')
     }
