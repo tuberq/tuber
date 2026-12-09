@@ -211,9 +211,9 @@ impl std::fmt::Display for WalError {
 /// a format version above the newest this binary reads. That isn't damage (a
 /// crash leaves a header cut short, not one from the future), and replaying
 /// past it would lose its records, so startup refuses it before touching
-/// anything, `--wal-skip-corrupt` or not. [`Wal::open`] returns it for a WAL
-/// segment and [`BodyStore::open_with_recovery_point`] for a TOAST one, as an
-/// `io::Error` it can be taken back out of with
+/// any segment, `--wal-skip-corrupt` or not. [`Wal::open`] returns it for a
+/// WAL segment and [`BodyStore::open_with_recovery_point`] for a TOAST one,
+/// as an `io::Error` it can be taken back out of with
 /// `err.get_ref().and_then(|e| e.downcast_ref::<NewerFormat>())`.
 ///
 /// [`BodyStore::open_with_recovery_point`]: crate::body_store::BodyStore::open_with_recovery_point
@@ -1969,8 +1969,8 @@ impl Wal {
     /// `format_versions`.
     ///
     /// This is the first read of the headers, so it's also where a segment a
-    /// newer tuber wrote is refused ([`NewerFormat`]), before anything has
-    /// been touched.
+    /// newer tuber wrote is refused ([`NewerFormat`]), before any segment
+    /// has been touched.
     fn scan_headers(&self) -> io::Result<u32> {
         use std::io::Read;
         let mut max = 0u32;

@@ -428,8 +428,9 @@ v10; this binary reads v3-v9). Start the newer version, or restore the
 backup taken before upgrading.
 ```
 
-Nothing on disk is touched: no quarantine, no truncation, no new segment,
-and TOAST isn't opened. `Wal::open` checks every header before anything
+No segment is touched: no quarantine, no truncation, no new segment, and
+TOAST isn't opened. Only the `lock` file is created, if it's missing, as
+every start does before reading the directory. `Wal::open` checks every header before anything
 else reads the directory. TOAST does the same for a body segment above
 its version, checking every header before it scans any. Both return
 `wal::NewerFormat` inside the `io::Error`.
