@@ -1,4 +1,6 @@
 use super::*;
+use crate::con::{ConSet, Setting};
+use std::collections::BTreeMap;
 
 fn make_state() -> ServerState {
     ServerState::new(65535, None, None, None, Arc::new(FdBudget::new(Some(0))))
@@ -1101,10 +1103,11 @@ fn test_parked_worker_gets_job_put_behind_deep_con_backlog() {
 /// The best reservable job in `tube` by exhaustive search: the smallest
 /// (pri, id) among its ready jobs whose `con:` key has a free slot.
 fn brute_force_best_unblocked(s: &ServerState, tube: &str) -> Option<u64> {
+    let now = Instant::now();
     s.jobs
         .values()
         .filter(|j| j.state == JobState::Ready && &*j.tube_name == tube)
-        .filter(|j| !s.is_concurrency_blocked(j.id))
+        .filter(|j| !s.is_concurrency_blocked(j.id, now))
         .map(|j| j.ready_key())
         .min()
         .map(|(_, id)| id)
@@ -1113,10 +1116,12 @@ fn brute_force_best_unblocked(s: &ServerState, tube: &str) -> Option<u64> {
 #[test]
 fn test_find_best_unblocked_matches_brute_force_under_random_ops() {
     // Random puts, reserves, deletes, releases, buries, kicks, delays coming
-    // due, idp: priority upgrades, aft: promotions, disconnects and flushes
-    // across two tubes sharing con: keys. After every step, each tube's pick
-    // must equal an exhaustive search, and its ready count must match the
-    // jobs in Ready.
+    // due, idp: priority upgrades, aft: promotions, disconnects, flushes and
+    // con-sets across two tubes sharing con: keys. After every step, each
+    // tube's pick must equal an exhaustive search, and its ready count must
+    // match the jobs in Ready. Intervals are a day, so a key that starts a
+    // job stays blocked until its interval is cleared, never flipping between
+    // the pick and the search.
     const TUBES: [&str; 2] = ["default", "other"];
     const KEYS: [&str; 4] = ["a", "b", "c", "d"];
 
@@ -1159,6 +1164,28 @@ fn test_find_best_unblocked_matches_brute_force_under_random_ops() {
             let any_held = |next: &mut dyn FnMut(u64) -> u64| {
                 (!held.is_empty()).then(|| held[next(held.len() as u64) as usize])
             };
+            if next(30) == 0 {
+                let limit = match next(4) {
+                    0 => Setting::Clear,
+                    1 => Setting::Keep,
+                    _ => Setting::Set(next(4) as u32),
+                };
+                let interval = match next(6) {
+                    0 => Setting::Set(crate::con::MAX_INTERVAL),
+                    1 => Setting::Clear,
+                    _ => Setting::Keep,
+                };
+                if limit != Setting::Keep || interval != Setting::Keep {
+                    let cs = ConSet {
+                        key: KEYS[next(4) as usize].into(),
+                        limit,
+                        interval,
+                        if_limit: None,
+                        if_interval: None,
+                    };
+                    s.handle_command(c, Command::ConSet(cs), None);
+                }
+            }
             match next(100) {
                 0..=34 => {
                     let tube = TUBES[next(2) as usize];
@@ -1281,7 +1308,7 @@ fn test_find_best_unblocked_matches_brute_force_under_random_ops() {
                 if tube
                     .ready
                     .peek()
-                    .is_some_and(|e| s.is_concurrency_blocked(e.1))
+                    .is_some_and(|e| s.is_concurrency_blocked(e.1, Instant::now()))
                 {
                     blocked_tops += 1;
                 }
@@ -1338,9 +1365,34 @@ fn test_find_best_unblocked_matches_brute_force_under_random_ops() {
                         .or_default() += 1;
                 }
             }
-            assert_eq!(
-                s.concurrency_limits, declared,
-                "seed {seed} step {step}: con limits"
+            let kept: HashMap<String, BTreeMap<u32, u32>> = s
+                .cons
+                .iter()
+                .filter(|(_, k)| !k.declared.is_empty())
+                .map(|(key, k)| (key.clone(), k.declared.clone()))
+                .collect();
+            assert_eq!(kept, declared, "seed {seed} step {step}: con limits");
+            // Each key's running count is its reserved jobs, and no entry
+            // outlives what it holds.
+            let mut running: HashMap<String, u32> = HashMap::new();
+            for j in s.jobs.values().filter(|j| j.state == JobState::Reserved) {
+                if let Some((key, _)) = j.concurrency_key() {
+                    *running.entry(key.clone()).or_default() += 1;
+                }
+            }
+            let kept: HashMap<String, u32> = s
+                .cons
+                .iter()
+                .filter(|(_, k)| k.running > 0)
+                .map(|(key, k)| (key.clone(), k.running))
+                .collect();
+            assert_eq!(kept, running, "seed {seed} step {step}: con running");
+            assert_eq!(s.cons.running_keys(), running.len());
+            assert!(
+                s.cons
+                    .iter()
+                    .all(|(_, k)| k.running > 0 || !k.declared.is_empty() || k.has_settings()),
+                "seed {seed} step {step}: an idle con: entry"
             );
         }
     }
@@ -3245,7 +3297,7 @@ fn an_unreadable_job_buried_by_a_reserve_stops_holding_its_con_key() {
     );
     assert_eq!(resp, Response::InternalError);
     assert_eq!(s.jobs.get(&1).unwrap().state, JobState::Buried);
-    let declared: Vec<u32> = s.concurrency_limits["k"].keys().copied().collect();
+    let declared: Vec<u32> = s.cons.get("k").unwrap().declared.keys().copied().collect();
     assert_eq!(declared, [3], "a buried job's limit doesn't count");
 }
 
@@ -3844,7 +3896,7 @@ fn a_put_taken_back_leaves_no_trace() {
     assert_eq!(s.ready_ct, 0);
     assert_eq!(s.stats.urgent_ct, 0);
     assert_eq!(s.groups.get("g").map_or(0, |g| g.pending), 0);
-    assert!(s.concurrency_limits.is_empty());
+    assert!(s.cons.is_empty());
     assert_eq!(s.total_job_bytes, recompute_total_job_bytes(&s));
     assert_eq!(s.total_job_bytes, 0);
 }
@@ -4876,8 +4928,7 @@ fn a_burst_of_groups_con_keys_and_tubes_does_not_leave_its_bookkeeping_behind() 
         ("tube table", s.tubes.len(), s.tubes.capacity()),
         ("parked tube set", s.waited_tubes.len(), s.waited_tubes.capacity()),
         ("group table", s.groups.len(), s.groups.capacity()),
-        ("con: key counts", s.concurrency_keys.len(), s.concurrency_keys.capacity()),
-        ("con: key limits", s.concurrency_limits.len(), s.concurrency_limits.capacity()),
+        ("con: key table", s.cons.len(), s.cons.capacity()),
     ] {
         assert!(len <= 1, "the {what} still holds {len}");
         assert!(capacity < N / 2, "the {what} has room for {capacity} after {N} drained");
@@ -5801,7 +5852,8 @@ fn reserve_meta_adds_the_tags_the_job_was_put_with() {
     assert!(
         meta.ends_with(
             " kicks=0 idempotency-key=isbn-978 idempotency-ttl=60 group=import \
-             after-group=fetch concurrency-key=api concurrency-limit=5"
+             after-group=fetch concurrency-key=api concurrency-limit=5 \
+             concurrency-interval=0"
         ),
         "meta: {meta}"
     );
@@ -5809,7 +5861,7 @@ fn reserve_meta_adds_the_tags_the_job_was_put_with() {
     s.handle_command(c, put_con_cmd(0, 60, 1, "db", 1), Some(b"y".to_vec()));
     let meta = meta_of(s.handle_command(c, Command::Reserve, None)).unwrap();
     assert!(
-        meta.ends_with(" kicks=0 concurrency-key=db concurrency-limit=1"),
+        meta.ends_with(" kicks=0 concurrency-key=db concurrency-limit=1 concurrency-interval=0"),
         "meta: {meta}"
     );
 }
@@ -5908,4 +5960,154 @@ fn stats_counts_reserve_meta() {
     };
     let yaml = String::from_utf8(data).unwrap();
     assert!(yaml.contains("\ncmd-reserve-meta: 2\n"), "yaml:\n{yaml}");
+}
+
+fn con_set_cmd(key: &str, limit: Setting<u32>, interval: Setting<Duration>) -> Command {
+    Command::ConSet(ConSet {
+        key: key.into(),
+        limit,
+        interval,
+        if_limit: None,
+        if_interval: None,
+    })
+}
+
+/// The engine's timer is set for the key's last start plus its interval,
+/// and only while a reserve is parked: with none, nothing needs waking.
+#[test]
+fn con_wake_is_the_last_start_plus_the_interval() {
+    let mut s = make_state();
+    let c = register(&mut s);
+    let interval = Duration::from_millis(100);
+    let set = con_set_cmd("k", Setting::Set(2), Setting::Set(interval));
+    s.handle_command(c, set, None);
+    for body in [b"a", b"b"] {
+        s.handle_command(c, put_con_cmd(0, 60, 1, "k", 1), Some(body.to_vec()));
+    }
+    assert!(reserve_now(&mut s, c).is_some());
+    let started = s.cons.get("k").unwrap().last_start.unwrap();
+    assert_eq!(s.cons.next_wake(), Some(started + interval));
+    assert_eq!(s.next_con_wake(), None, "no reserve is parked");
+
+    let worker = register(&mut s);
+    assert_eq!(reserve_now(&mut s, worker), None, "the key is in its interval");
+    let (tx, mut rx) = oneshot::channel();
+    s.add_waiter(worker, tx, None, None);
+    assert_eq!(s.next_con_wake(), Some(started + interval));
+
+    // A wake before the interval ends leaves the reserve parked.
+    s.con_wake();
+    if Instant::now() < started + interval {
+        assert!(rx.try_recv().is_err(), "served before the interval ended");
+    }
+
+    std::thread::sleep((started + interval).saturating_duration_since(Instant::now()));
+    s.con_wake();
+    assert!(matches!(rx.try_recv(), Ok(Response::Reserved { .. })));
+    assert_eq!(s.next_con_wake(), None, "nothing is parked now");
+}
+
+/// `k` keys, each with one ready job at priority 0 and waiting out a
+/// day-long interval with nothing running, so a reserve has to step past
+/// every one of them to reach any other job.
+fn keys_in_their_interval(k: usize) -> (ServerState, u64) {
+    let mut s = make_state();
+    let c = register(&mut s);
+    for i in 0..k {
+        let key = format!("site-{i}");
+        let set = con_set_cmd(&key, Setting::Set(10), Setting::Set(crate::con::MAX_INTERVAL));
+        s.handle_command(c, set, None);
+        for body in [b"a", b"b"] {
+            s.handle_command(c, put_con_cmd(0, 60, 1, &key, 1), Some(body.to_vec()));
+        }
+        let id = reserve_now(&mut s, c).unwrap();
+        s.handle_command(c, Command::Delete { id }, None);
+    }
+    (s, c)
+}
+
+/// How long a reserve takes to step past keys waiting out their intervals,
+/// and a timer wake with workers parked behind them. Prints; run with
+/// `cargo test --release --lib con_interval_scan_cost -- --ignored --nocapture`.
+///
+/// On an M-series Mac, 2026-12-09: about 90 ns a key, linear, for both. 100
+/// keys 8 µs, 1,000 keys 90 µs, 10,000 keys 1.2 ms. Each job of a key with
+/// an interval costs about two and a half walks (the wake that starts it,
+/// the pass after that finds nothing, the worker's next reserve), so 1,000
+/// keys at `interval=5000` spend about 45 ms of CPU a second, and at
+/// `interval=500` about 450 ms.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn con_interval_scan_cost() {
+    for k in [100, 1_000, 10_000] {
+        // One reserve, stepping past `k` blocked keys to a free job behind
+        // them.
+        let (mut s, c) = keys_in_their_interval(k);
+        const ROUNDS: u32 = 200;
+        let mut spent = Duration::ZERO;
+        for _ in 0..ROUNDS {
+            s.handle_command(c, put_cmd(1, 0, 60, 1), Some(b"x".to_vec()));
+            let t = Instant::now();
+            let id = reserve_now(&mut s, c).expect("the free job");
+            spent += t.elapsed();
+            s.handle_command(c, Command::Delete { id }, None);
+        }
+        let reserve = spent / ROUNDS;
+
+        // A timer wake with 50 reserves parked and nothing for them: every
+        // waited tube walks every blocked key.
+        let (mut s, _) = keys_in_their_interval(k);
+        for _ in 0..50 {
+            let w = register(&mut s);
+            let (tx, rx) = oneshot::channel();
+            std::mem::forget(rx);
+            s.add_waiter(w, tx, None, None);
+        }
+        let t = Instant::now();
+        for _ in 0..ROUNDS {
+            s.process_queue();
+        }
+        let wake = t.elapsed() / ROUNDS;
+        eprintln!("{k:>6} keys in their interval: reserve {reserve:?}, wake {wake:?}");
+    }
+}
+
+/// A put whose job a parked reserve can't take (its key blocked, or it's
+/// delayed) doesn't walk the tube's blocked keys to find that out; one it
+/// can take does, and is handed over.
+#[test]
+fn a_put_nobody_can_take_skips_the_pass_over_parked_workers() {
+    let mut s = make_state();
+    let producer = register(&mut s);
+    let paused = con_set_cmd("k", Setting::Set(0), Setting::Keep);
+    s.handle_command(producer, paused, None);
+    let worker = register(&mut s);
+    let (tx, mut rx) = oneshot::channel();
+    s.add_waiter(worker, tx, None, None);
+
+    let n = tubes_looked_at(|| {
+        let put = put_con_cmd(0, 60, 1, "k", 1);
+        s.handle_command(producer, put, Some(b"a".to_vec()));
+        s.handle_command(producer, put_cmd(0, 60, 60, 1), Some(b"b".to_vec()));
+        let batch = Command::PutBatch {
+            count: 1,
+            bytes: 0,
+            jobs: vec![BatchJob {
+                pri: 0,
+                delay: 0,
+                ttr: 60,
+                ext: JobExt {
+                    concurrency_key: Some(("k".into(), 1)),
+                    ..JobExt::default()
+                },
+                body: b"c".to_vec(),
+            }],
+        };
+        s.handle_command(producer, batch, None);
+    });
+    assert_eq!(n, 0, "puts nobody could take searched {n} tubes");
+    assert!(rx.try_recv().is_err());
+
+    s.handle_command(producer, put_cmd(5, 0, 60, 1), Some(b"d".to_vec()));
+    assert!(matches!(rx.try_recv(), Ok(Response::Reserved { id: 4, .. })));
 }

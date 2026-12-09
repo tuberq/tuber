@@ -336,8 +336,10 @@ impl Job {
     /// splits the line on spaces, then each field at its first `=`, and finds
     /// a field by its key. `docs/protocol.md` promises that no key holds a
     /// space or `=`, no value a space, and that the order isn't fixed: a field
-    /// added here must keep to that.
-    pub fn reserve_meta(&self, now: Instant) -> String {
+    /// added here must keep to that. `con` is the job's `con:` limit and
+    /// interval in force (`ServerState::con_in_force`), which the key's
+    /// settings decide, not the job.
+    pub fn reserve_meta(&self, now: Instant, con: (u32, Duration)) -> String {
         use std::fmt::Write;
         let mut meta = String::with_capacity(128);
         let _ = write!(
@@ -365,8 +367,13 @@ impl Job {
         if let Some(after) = self.after_group() {
             let _ = write!(meta, " after-group={after}");
         }
-        if let Some((key, limit)) = self.concurrency_key() {
-            let _ = write!(meta, " concurrency-key={key} concurrency-limit={limit}");
+        if let Some((key, _)) = self.concurrency_key() {
+            let (limit, interval) = con;
+            let _ = write!(
+                meta,
+                " concurrency-key={key} concurrency-limit={limit} concurrency-interval={}",
+                interval.as_millis()
+            );
         }
         meta
     }

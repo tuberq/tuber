@@ -349,6 +349,18 @@ impl TuberClient {
         self.read_ok_body().await
     }
 
+    /// `list-cons`: the `con:` keys with settings.
+    pub async fn list_cons(&mut self) -> io::Result<Vec<String>> {
+        self.send_line("list-cons").await?;
+        Ok(parse_yaml_list(&self.read_ok_body().await?))
+    }
+
+    pub async fn stats_con(&mut self, key: &str) -> io::Result<String> {
+        validate_token("con: key", key)?;
+        self.send_line(&format!("stats-con {key}")).await?;
+        self.read_ok_body().await
+    }
+
     pub async fn list_tubes(&mut self) -> io::Result<String> {
         self.send_line("list-tubes").await?;
         self.read_ok_body().await
