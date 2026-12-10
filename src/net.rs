@@ -2,6 +2,7 @@
 //! socket named `unix:<path>`, as beanstalkd's `-l` takes it.
 
 use std::fmt;
+use std::fs::File;
 use std::io;
 use std::net::SocketAddr;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -94,6 +95,11 @@ impl UnixSocket {
                 "a unix: listen address needs a path, as in unix:/run/tuber.sock",
             ));
         }
+        // Held until this is listening, so that servers starting at once take
+        // turns. Otherwise one could find the old socket file stale, and
+        // another replace it, before the first removes it. Best effort: a
+        // directory that can't be opened isn't worth refusing to start for.
+        let _turn = lock_dir_of(path).ok();
         let mut bound = UnixListener::bind(path);
         if bound
             .as_ref()
@@ -129,6 +135,17 @@ impl Drop for UnixSocket {
     }
 }
 
+/// Lock the directory `path` is in, until the file returned is dropped.
+fn lock_dir_of(path: &Path) -> io::Result<File> {
+    let dir = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    let dir = File::open(dir)?;
+    dir.lock()?;
+    Ok(dir)
+}
+
 /// Remove the socket file at `path` if no server is listening on it. Only a
 /// refused connection says so: any other failure to connect, such as no
 /// permission to, could be a live server's socket, so it's left alone.
@@ -160,4 +177,41 @@ type FileId = (u64, u64);
 fn file_id(path: &Path) -> Option<FileId> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    /// Of several servers started at once on the socket file a killed one
+    /// left, one gets it. Two could: one removed the file the other had just
+    /// made.
+    #[test]
+    fn one_of_several_servers_started_at_once_replaces_a_stale_socket() {
+        const SERVERS: usize = 8;
+        let dir = tempfile::tempdir().unwrap();
+        for round in 0..50 {
+            let path = dir.path().join(format!("{round}.sock"));
+            drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+            let together = Barrier::new(SERVERS);
+            let serve = || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                together.wait();
+                let bound = runtime.block_on(UnixSocket::bind(&path));
+                // Keep it open until they've all tried, as a server would.
+                together.wait();
+                bound.is_ok()
+            };
+            let bound = std::thread::scope(|s| {
+                let servers: Vec<_> = (0..SERVERS).map(|_| s.spawn(serve)).collect();
+                let bound = servers.into_iter().map(|s| s.join().unwrap());
+                bound.filter(|&ok| ok).count()
+            });
+            assert_eq!(bound, 1, "round {round}");
+        }
+    }
 }
