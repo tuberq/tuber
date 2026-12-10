@@ -1136,62 +1136,16 @@ async fn test_binlog_timeout_preserves_priority() {
 #[tokio::test]
 async fn test_binlog_sigterm_flushes_wal() {
     let dir = tempfile::tempdir().unwrap();
-    let wal_path = dir.path().to_path_buf();
-
-    let tmp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = tmp_listener.local_addr().unwrap().port();
-    drop(tmp_listener);
-
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_tuber"))
-        .args([
-            "server",
-            "-l",
-            "127.0.0.1",
-            "-p",
-            &port.to_string(),
-            "-b",
-            wal_path.to_str().unwrap(),
-            "--max-storage-bytes",
-            "1g",
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("failed to start tuber subprocess");
-
-    let mut connected = false;
-    for _ in 0..40 {
-        if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
-            connected = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(connected, "server did not start accepting connections");
-
-    let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-    let (read_half, write_half) = stream.into_split();
-    let mut c = TestConn {
-        reader: BufReader::new(read_half),
-        writer: write_half,
-    };
+    let (mut server, port) = spawn_wal_server(dir.path(), &[]).await;
+    let mut c = TestConn::to(port).await;
     c.mustsend("put 10 0 60 12\r\n").await;
     c.mustsend("sigterm-test\r\n").await;
     c.ckresp("INSERTED 1\r\n").await;
     drop(c);
 
-    let pid = child.id().expect("no child pid");
-    unsafe {
-        libc::kill(pid as i32, libc::SIGTERM);
-    }
+    sigterm(&mut server).await;
 
-    // SIGTERM exits with a signal status, not 0 — we only assert it exited.
-    let _ = tokio::time::timeout(Duration::from_secs(5), child.wait())
-        .await
-        .expect("server did not exit within 5s after SIGTERM")
-        .expect("failed to wait on child");
-
-    let srv2 = TestServer::start_with_wal(&wal_path).await;
+    let srv2 = TestServer::start_with_wal(dir.path()).await;
     let mut c2 = srv2.connect().await;
 
     c2.mustsend("peek 1\r\n").await;
@@ -1199,8 +1153,9 @@ async fn test_binlog_sigterm_flushes_wal() {
     c2.ckresp("sigterm-test\r\n").await;
 }
 
-/// A job's `disconnects`, and its losses in a row, outlast a restart, and the restart itself isn't one:
-/// a worker still holding the job when the server stops hasn't lost it.
+/// A job's `disconnects`, and its losses in a row, outlast a restart, and the
+/// restart itself isn't one: a worker still holding the job when the server
+/// stops hasn't lost it.
 #[tokio::test]
 async fn test_binlog_disconnects_survive_a_restart() {
     let dir = tempfile::tempdir().unwrap();
@@ -1212,7 +1167,7 @@ async fn test_binlog_disconnects_survive_a_restart() {
         c
     };
 
-    let (mut server, port) = spawn_wal_server(dir.path()).await;
+    let (mut server, port) = spawn_wal_server(dir.path(), &[]).await;
     let mut c = TestConn::to(port).await;
     c.mustsend("put 0 0 60 1\r\nx\r\n").await;
     c.ckresp("INSERTED 1\r\n").await;
@@ -1226,7 +1181,7 @@ async fn test_binlog_disconnects_survive_a_restart() {
 
     // From its state changes, then from the record compaction rewrote it in.
     for _ in 0..2 {
-        let (mut server, port) = spawn_wal_server(dir.path()).await;
+        let (mut server, port) = spawn_wal_server(dir.path(), &[]).await;
         let mut c = TestConn::to(port).await;
         ck_stats(
             &mut c,
@@ -1252,10 +1207,10 @@ async fn until_disconnects(c: &mut TestConn, n: u64) {
     panic!("job 1's disconnects never reached {n}");
 }
 
-/// The real binary serving `dir`, once it's listening, and its port. The port is
-/// only free until the server binds it, and another test's server can get there
-/// first, so check it's this one that answers.
-async fn spawn_wal_server(dir: &Path) -> (tokio::process::Child, u16) {
+/// The real binary serving `dir`, with `extra` args, once it's listening, and its
+/// port. The port is only free until the server binds it, and something else can
+/// get there first, so check it's this one that answers.
+async fn spawn_wal_server(dir: &Path, extra: &[&str]) -> (tokio::process::Child, u16) {
     for _ in 0..5 {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1263,22 +1218,20 @@ async fn spawn_wal_server(dir: &Path) -> (tokio::process::Child, u16) {
         let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_tuber"))
             .args(["server", "-l", "127.0.0.1", "-p", &port.to_string()])
             .args(["-b", dir.to_str().unwrap(), "--max-storage-bytes", "1g"])
+            .args(extra)
+            .env_remove("TUBER_WAL_SKIP_CORRUPT")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()
             .expect("failed to start tuber subprocess");
         for _ in 0..100 {
-            if child.try_wait().unwrap().is_some() {
-                break;
+            let pid = child.id().expect("no child pid");
+            let asked = tokio::time::timeout(Duration::from_secs(1), server_pid(port));
+            if matches!(asked.await, Ok(Ok(Some(answered))) if answered == pid) {
+                return (child, port);
             }
-            if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
-                let mut c = TestConn::to(port).await;
-                c.mustsend("stats\r\n").await;
-                let pid = stat(&c.read_ok_body().await, "pid");
-                if child.id().map(u64::from) == Some(pid) {
-                    return (child, port);
-                }
+            if child.try_wait().unwrap().is_some() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1287,11 +1240,25 @@ async fn spawn_wal_server(dir: &Path) -> (tokio::process::Child, u16) {
     panic!("the server never started");
 }
 
+/// The process id of the server on `port`, as its `stats` gives it.
+async fn server_pid(port: u16) -> std::io::Result<Option<u32>> {
+    let mut conn = TcpStream::connect(("127.0.0.1", port)).await?;
+    conn.write_all(b"stats\r\n").await?;
+    let mut lines = BufReader::new(conn).lines();
+    while let Some(line) = lines.next_line().await? {
+        if let Some(pid) = line.strip_prefix("pid: ") {
+            return Ok(pid.parse().ok());
+        }
+    }
+    Ok(None)
+}
+
 async fn sigterm(server: &mut tokio::process::Child) {
     let pid = server.id().expect("no child pid");
     unsafe {
         libc::kill(pid as i32, libc::SIGTERM);
     }
+    // Killed by the signal, so it exits with that status, not 0.
     tokio::time::timeout(Duration::from_secs(5), server.wait())
         .await
         .expect("server did not exit within 5s after SIGTERM")
@@ -2384,29 +2351,8 @@ fn toast_record(n: usize) -> usize {
 /// Start `tuber server -b <dir>` with `extra` args, peek jobs 1 to 10, and
 /// kill it. Returns the ids found, each with its body.
 async fn peek_ten(dir: &Path, extra: &[&str]) -> Vec<(u64, String)> {
-    let tmp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = tmp_listener.local_addr().unwrap().port();
-    drop(tmp_listener);
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_tuber"))
-        .args(["server", "-l", "127.0.0.1", "-p", &port.to_string()])
-        .args(["-b", dir.to_str().unwrap(), "--max-storage-bytes", "1g"])
-        .args(extra)
-        .env_remove("TUBER_WAL_SKIP_CORRUPT")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .expect("failed to start tuber subprocess");
-
-    let mut stream = None;
-    for _ in 0..40 {
-        if let Ok(s) = TcpStream::connect(("127.0.0.1", port)).await {
-            stream = Some(s);
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    let mut c = BufReader::new(stream.expect("the server never started listening"));
+    let (mut child, port) = spawn_wal_server(dir, extra).await;
+    let mut c = BufReader::new(TcpStream::connect(("127.0.0.1", port)).await.unwrap());
     let mut found = Vec::new();
     for id in 1..=10 {
         c.get_mut()
