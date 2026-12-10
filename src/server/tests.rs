@@ -1763,6 +1763,7 @@ fn cooldowns_restored_from_the_wal_still_end_on_time() {
         sync_interval: Duration::ZERO,
         migrate_wal: false,
         wal_skip_corrupt: false,
+        loss_policy: LossPolicy::default(),
         name: None,
         fd_budget: Arc::new(FdBudget::new(Some(0))),
         wal_observer: None,
@@ -4108,6 +4109,141 @@ fn con_set_writes_only_a_limit_that_changes() {
     assert!(reopen(dir.path()).cons.get("k").is_none());
 }
 
+/// Reserve job `id` on a new connection, then lose it for `reason`.
+fn lose(s: &mut ServerState, id: u64, reason: StateChangeReason) {
+    let c = register(s);
+    let got = s.handle_command(c, Command::ReserveJob { id }, None);
+    assert!(matches!(got, Response::Reserved { .. }), "{got:?}");
+    if reason == StateChangeReason::Disconnect {
+        s.unregister_conn(c);
+    } else {
+        s.jobs.get_mut(&id).unwrap().deadline_at = Some(Instant::now());
+        s.conns.get_mut(&c).unwrap().min_deadline = None;
+        s.tick();
+    }
+}
+
+#[test]
+fn a_job_lost_again_and_again_backs_off_then_is_buried() {
+    for reason in [StateChangeReason::Timeout, StateChangeReason::Disconnect] {
+        let mut s = make_state();
+        let c = register(&mut s);
+        let put = Command::Put {
+            pri: 10,
+            delay: 0,
+            ttr: 60,
+            bytes: 1,
+            idempotency_key: None,
+            group: Some("g".into()),
+            after_group: None,
+            concurrency_key: Some(("k".into(), 1)),
+            rate_key: None,
+        };
+        s.handle_command(c, put, Some(b"x".to_vec()));
+
+        lose(&mut s, 1, reason);
+        assert_eq!(s.jobs[&1].state, JobState::Ready, "{reason:?}");
+        assert_eq!((s.ready_ct, s.stats.urgent_ct), (1, 1));
+
+        for base in [30, 60, 120] {
+            lose(&mut s, 1, reason);
+            let job = &s.jobs[&1];
+            assert_eq!(job.state, JobState::Delayed, "{reason:?}");
+            assert_eq!(
+                job.deadline_at.map(|at| (at, 1)),
+                s.tubes["default"].delay.peek().map(|(k, _)| *k)
+            );
+            let left = job.deadline_at.unwrap() - Instant::now();
+            let (least, most) = (base * 800 - 1000, base * 1200);
+            assert!(
+                (least..=most).contains(&left.as_millis()),
+                "{base}: {left:?}"
+            );
+            assert!(job.delay >= left, "{:?}", job.delay);
+            assert_eq!((s.ready_ct, s.stats.urgent_ct), (0, 0));
+        }
+
+        lose(&mut s, 1, reason);
+        let (job, tube) = (&s.jobs[&1], &s.tubes["default"]);
+        assert_eq!(job.state, JobState::Buried, "{reason:?}");
+        assert_eq!((job.loss_streak, job.bury_ct), (5, 1));
+        assert_eq!(job.timeout_ct + job.disconnect_ct, 5);
+        assert_eq!(tube.buried, [1]);
+        assert_eq!(
+            (tube.stat.total_bury_ct, tube.stat.total_loss_bury_ct),
+            (1, 1)
+        );
+        assert_eq!((s.stats.buried_ct, s.stats.loss_bury_ct), (1, 1));
+        assert_eq!((s.stats.reserved_ct, tube.stat.reserved_ct), (0, 0));
+        // As a worker's own bury, it holds its group back, and frees its key.
+        assert_eq!(s.groups["g"].buried, 1);
+        assert_eq!(s.cons.running_keys(), 0);
+
+        s.handle_command(c, Command::Kick { bound: 1 }, None);
+        assert_eq!(
+            (s.jobs[&1].state, s.jobs[&1].loss_streak),
+            (JobState::Ready, 0)
+        );
+    }
+}
+
+/// A worker that gives a job up is running, so the job's next loss is its
+/// first again. So is a kicked job's: whatever lost it may have been fixed.
+#[test]
+fn a_release_bury_or_kick_starts_a_job_s_losses_again() {
+    let id = 1;
+    let reserve = || Command::ReserveJob { id };
+    for commands in [
+        vec![
+            reserve(),
+            Command::Release {
+                id,
+                pri: 0,
+                delay: 0,
+            },
+        ],
+        vec![reserve(), Command::Bury { id, pri: 0 }],
+        vec![Command::KickJob { id }],
+        vec![Command::Kick { bound: 1 }],
+    ] {
+        let mut s = make_state();
+        let c = register(&mut s);
+        s.handle_command(c, put_cmd(0, 0, 60, 1), Some(b"x".to_vec()));
+        for _ in 0..2 {
+            lose(&mut s, 1, StateChangeReason::Disconnect);
+        }
+        assert_eq!(s.jobs[&1].loss_streak, 2);
+        for cmd in commands {
+            s.handle_command(c, cmd, None);
+        }
+        assert_eq!(s.jobs[&1].loss_streak, 0);
+        lose(&mut s, 1, StateChangeReason::Disconnect);
+        assert_eq!(s.jobs[&1].state, JobState::Ready);
+    }
+}
+
+#[test]
+fn a_lost_job_s_wait_is_capped_and_either_flag_can_be_off() {
+    let secs = |policy: LossPolicy, losses, random| {
+        policy.delay_after(losses, random).map(|d| d.as_secs())
+    };
+    let never_bury = LossPolicy {
+        max_losses: 0,
+        ..LossPolicy::default()
+    };
+    for losses in [6, 40, u32::MAX] {
+        assert_eq!(secs(never_bury, losses, 0), Some(240));
+        assert_eq!(secs(never_bury, losses, 200), Some(300));
+        assert_eq!(secs(never_bury, losses, 400), Some(360));
+    }
+    let no_wait = LossPolicy {
+        delay: Duration::ZERO,
+        ..LossPolicy::default()
+    };
+    assert_eq!(secs(no_wait, 4, 7), Some(0));
+    assert_eq!(secs(no_wait, 5, 7), None);
+}
+
 /// Jobs sort in the order they were buried even if the clock goes back.
 #[test]
 fn a_bury_is_after_the_last_whatever_the_clock_says() {
@@ -4533,6 +4669,7 @@ fn reopen(dir: &std::path::Path) -> ServerState {
         sync_interval: Duration::from_millis(100),
         migrate_wal: false,
         wal_skip_corrupt: false,
+        loss_policy: LossPolicy::default(),
         name: None,
         fd_budget: Arc::new(FdBudget::new(Some(0))),
         wal_observer: None,
@@ -6161,7 +6298,7 @@ fn reserve_meta_puts_the_job_s_stats_on_the_reserved_line() {
         meta_of(s.handle_command(c, Command::Reserve, None)).as_deref(),
         Some(
             "tube=fetch pri=100 delay=0 ttr=120 age=0 reserves=1 timeouts=0 \
-             disconnects=0 releases=0 buries=0 kicks=0"
+             disconnects=0 loss-streak=0 releases=0 buries=0 kicks=0"
         )
     );
 }
@@ -6187,7 +6324,7 @@ fn reserve_meta_counts_the_job_s_earlier_tries() {
         meta_of(s.handle_command(c, Command::ReserveJob { id: 1 }, None)).as_deref(),
         Some(
             "tube=default pri=7 delay=30 ttr=60 age=0 reserves=2 timeouts=0 \
-             disconnects=0 releases=1 buries=0 kicks=0"
+             disconnects=0 loss-streak=0 releases=1 buries=0 kicks=0"
         )
     );
 }

@@ -604,7 +604,7 @@ async fn test_reserve_meta() {
     c.mustsend("reserve\r\n").await;
     c.ckresp(
         "RESERVED 1 5 tube=fetch pri=100 delay=0 ttr=120 age=0 reserves=1 timeouts=0 \
-         disconnects=0 releases=0 buries=0 kicks=0 group=import\r\n",
+         disconnects=0 loss-streak=0 releases=0 buries=0 kicks=0 group=import\r\n",
     )
     .await;
     c.ckresp("hello\r\n").await;
@@ -630,7 +630,7 @@ async fn test_reserve_meta_on_reserve_batch() {
     for (id, body) in [(1, "a"), (2, "b")] {
         c.ckresp(&format!(
             "RESERVED {id} 1 tube=default pri=0 delay=0 ttr=60 age=0 reserves=1 timeouts=0 \
-             disconnects=0 releases=0 buries=0 kicks=0\r\n"
+             disconnects=0 loss-streak=0 releases=0 buries=0 kicks=0\r\n"
         ))
         .await;
         c.ckresp(&format!("{body}\r\n")).await;
@@ -1527,6 +1527,7 @@ async fn test_stats_format_complete() {
         "cmd-pause-tube:",
         "job-timeouts:",
         "job-disconnects:",
+        "job-loss-buries:",
         "total-jobs:",
         "max-job-size:",
         "current-tubes:",
@@ -6127,7 +6128,7 @@ async fn test_disconnect_counted_like_a_timeout() {
     w2.ckresp(&format!("RESERVED {held} 1\r\n")).await;
     w2.ckresp("a\r\n").await;
     w2.mustsend("quit\r\n").await;
-    until_job_state(&mut prod, held, "ready").await;
+    until_job_state(&mut prod, held, "delayed").await;
 
     prod.mustsend(&format!("stats-job {held}\r\n")).await;
     let body = prod.read_ok_body().await;
@@ -6248,6 +6249,39 @@ async fn test_lost_reservations_per_tube_in_metrics() {
         assert!(resp.lines().any(|l| l == line), "no {line:?} in\n{resp}");
     }
     drop(hanging);
+}
+
+/// A job that keeps crashing its worker is buried, and /metrics says so, for
+/// an alert.
+#[tokio::test]
+async fn test_a_job_that_crashes_five_workers_is_buried() {
+    let srv = TestServer::start().await;
+    let mut prod = srv.connect().await;
+    prod.mustsend("use crashes\r\n").await;
+    prod.ckresp("USING crashes\r\n").await;
+    let id = prod.put_job(0, 0, 100, "c").await;
+    for state in ["ready", "delayed", "delayed", "delayed", "buried"] {
+        let mut worker = srv.connect().await;
+        worker.mustsend(&format!("reserve-job {id}\r\n")).await;
+        worker.ckresp(&format!("RESERVED {id} 1\r\n")).await;
+        worker.ckresp("c\r\n").await;
+        drop(worker);
+        until_job_state(&mut prod, id, state).await;
+    }
+
+    prod.mustsend(&format!("stats-job {id}\r\n")).await;
+    let body = prod.read_ok_body().await;
+    assert_eq!(stat_field(&body, "loss-streak").as_deref(), Some("5"));
+    prod.mustsend("stats-tube crashes\r\n").await;
+    let body = prod.read_ok_body().await;
+    assert_eq!(stat_field(&body, "total-loss-buries").as_deref(), Some("1"));
+    let resp = scrape_metrics(&srv).await;
+    for line in [
+        "tuber_job_loss_buries_total 1",
+        "tuber_tube_loss_buries_total{tube=\"crashes\"} 1",
+    ] {
+        assert!(resp.lines().any(|l| l == line), "no {line:?} in\n{resp}");
+    }
 }
 
 // --- idle tube reaping ---

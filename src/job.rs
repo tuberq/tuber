@@ -266,6 +266,9 @@ pub struct Job {
     pub timeout_ct: u32,
     /// Times the job was put back because the connection holding it closed.
     pub disconnect_ct: u32,
+    /// Timeouts and disconnects since a worker last released or buried the
+    /// job, or it was kicked. Enough of them bury it (`LossPolicy`).
+    pub loss_streak: u32,
     pub release_ct: u32,
     pub bury_ct: u32,
     pub kick_ct: u32,
@@ -317,6 +320,7 @@ impl Job {
             reserve_ct: 0,
             timeout_ct: 0,
             disconnect_ct: 0,
+            loss_streak: 0,
             release_ct: 0,
             bury_ct: 0,
             kick_ct: 0,
@@ -353,7 +357,7 @@ impl Job {
         let _ = write!(
             meta,
             "tube={} pri={} delay={} ttr={} age={} reserves={} timeouts={} disconnects={} \
-             releases={} buries={} kicks={}",
+             loss-streak={} releases={} buries={} kicks={}",
             self.tube_name,
             self.priority,
             self.delay.as_secs(),
@@ -362,6 +366,7 @@ impl Job {
             self.reserve_ct,
             self.timeout_ct,
             self.disconnect_ct,
+            self.loss_streak,
             self.release_ct,
             self.bury_ct,
             self.kick_ct,

@@ -10,7 +10,7 @@ use std::time::Duration;
 use clap::parser::ValueSource;
 use clap::{ArgMatches, Args, Command, CommandFactory, FromArgMatches, Parser, Subcommand};
 
-use crate::server::ServerConfig;
+use crate::server::{LossPolicy, ServerConfig};
 
 /// Parse a human-readable byte count for `--max-job-size`. Rejects anything
 /// above `JOB_DATA_SIZE_LIMIT_MAX` (1 GiB): the protocol can't carry a larger
@@ -186,7 +186,7 @@ pub struct ServerArgs {
     /// connection is closed after 6 go unanswered, so a peer that vanished
     /// without closing (host crash, network partition, a NAT or load
     /// balancer dropping the flow) is noticed within about twice this
-    /// period. Its reserved jobs then go straight back to ready. The
+    /// period. Its reserved jobs then go back to the queue. The
     /// probes are answered by the client's kernel, so a worker busy on a
     /// long job is never mistaken for a dead one, and they keep idle
     /// connections alive through middleboxes that drop quiet flows.
@@ -197,6 +197,34 @@ pub struct ServerArgs {
         value_parser = clap::value_parser!(u64).range(0..=crate::server::MAX_TCP_KEEPALIVE_SECS)
     )]
     pub tcp_keepalive: u64,
+
+    /// Bury a job once it has been lost this many times in a row. 0 never
+    /// does.
+    ///
+    /// A job is lost when its TTR runs out, or its worker's connection closes,
+    /// before the worker has finished with it. So one that crashes or hangs
+    /// its worker doesn't do it to every worker in turn. `kick` brings it
+    /// back, and starts the count again, as does a worker that releases or
+    /// buries it.
+    #[arg(
+        long,
+        env = "TUBER_MAX_LOSSES",
+        default_value_t = crate::server::DEFAULT_MAX_LOSSES
+    )]
+    pub max_losses: u32,
+
+    /// Seconds a job waits after it's lost twice in a row. 0 is no wait.
+    ///
+    /// It doubles with each loss after that, up to 5 minutes, and is varied by
+    /// up to 20% so jobs lost together don't come back together. The first
+    /// loss puts a job back at once.
+    #[arg(
+        long,
+        env = "TUBER_LOSS_DELAY",
+        default_value_t = crate::server::DEFAULT_LOSS_DELAY_SECS,
+        value_parser = clap::value_parser!(u64).range(0..=crate::server::MAX_LOSS_DELAY_SECS)
+    )]
+    pub loss_delay: u64,
 
     /// Maximum total on-disk size for the WAL + body store combined.
     /// PUT returns OUT_OF_STORAGE once exceeded; reserve / release /
@@ -452,6 +480,8 @@ fn server_config(args: ServerArgs, server: &ArgMatches) -> ServerConfig {
         max_connections,
         conn_idle_timeout,
         tcp_keepalive,
+        max_losses,
+        loss_delay,
         max_storage_bytes,
         migrate_wal,
         wal_skip_corrupt,
@@ -508,6 +538,10 @@ fn server_config(args: ServerArgs, server: &ArgMatches) -> ServerConfig {
         sync_interval,
         migrate_wal,
         wal_skip_corrupt,
+        loss_policy: LossPolicy {
+            max_losses,
+            delay: Duration::from_secs(loss_delay),
+        },
         metrics_port,
         metrics_listen,
         name,
@@ -679,6 +713,20 @@ mod tests {
             Some("replica"),
             "the hook's change kept"
         );
+    }
+
+    #[test]
+    fn a_job_lost_five_times_in_a_row_is_buried_unless_told_otherwise() {
+        let policy = |flags: &[&str]| {
+            let (args, server) = parse_server(&[&["tuber", "server"], flags].concat());
+            let policy = server_config(args, &server).loss_policy;
+            (policy.max_losses, policy.delay.as_secs())
+        };
+        assert_eq!(policy(&[]), (5, 30));
+        assert_eq!(policy(&["--max-losses", "0", "--loss-delay", "0"]), (0, 0));
+        command_with_a_server_flag()
+            .try_get_matches_from(["tuber", "server", "--loss-delay", "301"])
+            .unwrap_err();
     }
 
     #[test]

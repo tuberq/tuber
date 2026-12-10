@@ -1199,7 +1199,7 @@ async fn test_binlog_sigterm_flushes_wal() {
     c2.ckresp("sigterm-test\r\n").await;
 }
 
-/// A job's `disconnects` outlasts a restart, and the restart itself isn't one:
+/// A job's `disconnects`, and its losses in a row, outlast a restart, and the restart itself isn't one:
 /// a worker still holding the job when the server stops hasn't lost it.
 #[tokio::test]
 async fn test_binlog_disconnects_survive_a_restart() {
@@ -1228,7 +1228,12 @@ async fn test_binlog_disconnects_survive_a_restart() {
     for _ in 0..2 {
         let (mut server, port) = spawn_wal_server(dir.path()).await;
         let mut c = TestConn::to(port).await;
-        ck_stats(&mut c, "stats-job 1", &["disconnects: 2", "reserves: 3"]).await;
+        ck_stats(
+            &mut c,
+            "stats-job 1",
+            &["disconnects: 2", "loss-streak: 2", "reserves: 3"],
+        )
+        .await;
         assert!(wal_segment_collected(dir.path(), 1).await);
         sigterm(&mut server).await;
     }

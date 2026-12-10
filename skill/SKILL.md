@@ -446,8 +446,9 @@ trap below doesn't apply to it.
 **A job reservation belongs to the connection that made it, and each
 `tuber-cli` invocation is a new connection that closes on exit.** So nothing
 can follow `tuber-cli reserve` to finish the job: the reservation dies with the
-process, and the job goes **straight back to ready** the moment `tuber-cli`
-exits (its `reserves` count still went up). The same
+process, and the job goes **straight back to the queue** the moment `tuber-cli`
+exits (its `reserves` count still went up). Do that to one job five times in a
+row and it's buried: see **TTR matters** below. To look at a job, `peek`. The same
 holds for an `nc` session — when `nc` exits, everything it reserved is
 released. Commands that only make sense inside one live session:
 
@@ -531,7 +532,7 @@ reserve-mode fifo|weighted|weighted-fair\r\n  # USING <mode> | BAD_FORMAT
 reserve-meta on|off\r\n               # RESERVE_META on|off; any other reply means no fields
                                       # (older tuber: UNKNOWN_COMMAND; beanstalkd: BAD_FORMAT)
 # RESERVED 42 5 tube=fetch pri=100 delay=0 ttr=120 age=31 reserves=3 timeouts=0
-#   disconnects=0 releases=2 buries=0 kicks=0 group=import   (one line)
+#   disconnects=0 loss-streak=0 releases=2 buries=0 kicks=0 group=import   (one line)
 
 # This connection's state
 peek-reserved\r\n                     # FOUND <id> <bytes> | NOT_FOUND
@@ -638,7 +639,10 @@ commands. Size batches from `max-put-batch` (1000) and `max-put-batch-bytes`
 - **Default tube** is `default` — no `use`/`watch` needed for it.
 - **`use` vs `watch`**: producers `use` a tube (where puts go), consumers
   `watch` tubes (where reserves come from). They're independent sets.
-- **TTR matters** — a reserved job auto-returns to ready after TTR expires.
+- **TTR matters** — a reserved job goes back to the queue when its TTR runs out
+  or its connection closes. Twice in a row and it waits 30 s first, then longer
+  each time, and the fifth time it's buried; `kick` starts it again (server
+  flags `--max-losses`, `--loss-delay`).
   Long jobs should `touch` (`tuber work` does it for you); batch workers should
   `touch-all`.
 - **Job IDs** are sequential integers starting from 1.

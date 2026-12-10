@@ -90,6 +90,7 @@ give the size of a batch: `cmd-put` counts single puts as well as batched ones.
 | `max-delete-batch` | Most ids one `delete-batch` can name |
 | `job-timeouts` | Cumulative TTR expirations |
 | `job-disconnects` | Cumulative jobs put back because the connection holding them closed (including `quit`) |
+| `job-loss-buries` | Cumulative jobs buried for being [lost](../README.md#lost-jobs) `--max-losses` times in a row. Alert on this: such a job is probably hanging or crashing its workers |
 | `current-concurrency-keys` | Active concurrency keys |
 | `current-schedules` | Recurring schedule entries held, across all owners |
 | `current-schedules-size` | Memory those entries are charged against `--max-jobs-size`, beside `current-jobs-size` |
@@ -145,6 +146,7 @@ Returns per-tube statistics in YAML format.
 | `total-reserves` | Cumulative reserve operations |
 | `total-timeouts` | Cumulative TTR timeouts |
 | `total-disconnects` | Cumulative jobs put back because the connection holding them closed |
+| `total-loss-buries` | Cumulative jobs buried for being [lost](../README.md#lost-jobs) `--max-losses` times in a row. Also counted in `total-buries` |
 | `total-buries` | Cumulative bury operations |
 | `bury-rate` | Fraction of reserves that ended in a bury (`total-buries / total-reserves`, 0 if no reserves) |
 
@@ -231,6 +233,7 @@ Returns per-job statistics in YAML format.
 | `reserves` | Times this job has been reserved |
 | `timeouts` | Times this job has timed out (TTR expired) |
 | `disconnects` | Times this job was put back because the connection holding it closed (including `quit`) |
+| `loss-streak` | Times in a row this job has been [lost](../README.md#lost-jobs): its timeouts and disconnects since it was last released, buried by a worker, or kicked |
 | `releases` | Times this job has been released |
 | `buries` | Times this job has been buried |
 | `kicks` | Times this job has been kicked |
@@ -362,6 +365,7 @@ the queue port is public.
 | `tuber_jobs_total` | Total jobs created |
 | `tuber_job_timeouts_total` | Total TTR timeouts |
 | `tuber_job_disconnects_total` | Total jobs put back because the connection holding them closed |
+| `tuber_job_loss_buries_total` | Total jobs buried for being lost `--max-losses` times in a row |
 | `tuber_connections_total` | Total connections |
 | `tuber_cmd_total{cmd="<name>"}` | Per-command counters |
 
@@ -381,6 +385,7 @@ Each has a `tube` label:
 | `tuber_tube_deletes_total{tube="..."}` | Total deletes |
 | `tuber_tube_timeouts_total{tube="..."}` | Total TTR timeouts |
 | `tuber_tube_disconnects_total{tube="..."}` | Total jobs put back because the connection holding them closed |
+| `tuber_tube_loss_buries_total{tube="..."}` | Total jobs buried for being lost `--max-losses` times in a row |
 | `tuber_tube_bury_rate{tube="..."}` | Bury rate |
 | `tuber_tube_processing_time_ewma{tube="..."}` | Processing time EWMA |
 | `tuber_tube_processing_time_ewma_fast{tube="..."}` | Processing time EWMA (fast jobs) |

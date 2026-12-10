@@ -39,7 +39,7 @@ Tuber is wire-compatible with [beanstalkd](https://github.com/beanstalkd/beansta
 | **Persistence** | WAL; fsync every 100 ms, or before each reply | Optional binlog (`-b`), 50 ms fsync | Redis RDB/AOF | Redis RDB/AOF, or PostgreSQL | PostgreSQL | DB ⁶ | Durable queues |
 | **Infrastructure** | None (single binary) | None (single binary) | Redis 7+, Valkey or Dragonfly | Redis, Valkey or Dragonfly; PostgreSQL since v6 | PostgreSQL | DB ⁶ | Erlang runtime |
 | **High availability** | — (single node) | — (single node) | Via Redis Sentinel | Via Redis or PostgreSQL | Via PostgreSQL | Via the DB | Quorum queues (Raft) |
-| **Automatic retries** | Fixed delay, in the gem ¹⁴ | Client-side (Backburner) | Yes (25 over ~20 days) | Yes (opt-in `attempts`) | Via ActiveJob `retry_on` | Via ActiveJob `retry_on` | Delivery limit; delayed retry since 4.3 ¹⁵ |
+| **Automatic retries** | Lost jobs in the server; failed ones in the gem ¹⁴ | Client-side (Backburner) | Yes (25 over ~20 days) | Yes (opt-in `attempts`) | Via ActiveJob `retry_on` | Via ActiveJob `retry_on` | Delivery limit; delayed retry since 4.3 ¹⁵ |
 | **Web dashboard** | — (tuber-tui is a terminal UI) | Third-party | Yes (built in) | Third-party: bull-board (free), or Taskforce.sh (paid) | Yes (built in) | Mission Control — Jobs | Management plugin |
 | **Framework integration** | — | Rails `:backburner` ¹⁶ | ActiveJob (in the gem) | NestJS (`@nestjs/bullmq`) | ActiveJob | ActiveJob (Rails 8 default) | Spring AMQP, Celery; Rails `:sneakers` ¹⁶ |
 
@@ -56,7 +56,7 @@ Tuber is wire-compatible with [beanstalkd](https://github.com/beanstalkd/beansta
 <sub>¹¹ Redis `maxmemory` with an eviction policy can drop data silently. With `noeviction`, writes fail but workers have no built-in handling — they stall on Redis errors.</sub>
 <sub>¹² RabbitMQ's memory and disk alarms block every connection that publishes, across the cluster. A worker that publishes and acks on the same connection is blocked too and can't ack, so producers and consumers need separate connections. Tuber only refuses `put`, so a worker can always finish its jobs on the connection it has.</sub>
 <sub>¹³ RabbitMQ's delayed-message plugin was deprecated and archived in 2026. The open-source route is a message TTL with a dead-letter exchange; native delays for quorum queues are due in RabbitMQ 4.4, not yet released.</sub>
-<sub>¹⁴ Tuber's server doesn't retry: a job whose worker dies goes back to ready when its TTR runs out, as in beanstalkd. The `tuber` gem's `process!` loop releases a job that raised one of its `retry_on` errors, up to `max_retries` times (default 3), after a fixed `release_delay` (default 1 s). There is no backoff.</sub>
+<sub>¹⁴ Tuber's server puts back a job whose worker dies or takes too long, with a growing delay, and buries it the fifth time in a row ([Lost Jobs](#lost-jobs)). It doesn't see a job fail: the `tuber` gem's `process!` loop releases a job that raised one of its `retry_on` errors, up to `max_retries` times (default 3), after a fixed `release_delay` (default 1 s).</sub>
 <sub>¹⁵ Quorum queues requeue a rejected message up to a delivery limit (20 by default since RabbitMQ 4.0). 4.3 added opt-in delayed retry, with a linear backoff.</sub>
 <sub>¹⁶ Rails 8.1 still ships the `:backburner` and `:sneakers` adapters; both are deprecated on Rails main. Backburner 1.7 and Kicks (Sneakers' successor) ship their own.</sub>
 <sub>¹⁷ BullMQ's own metrics are per-minute counts of completed and failed jobs. Since v5.69 its OpenTelemetry integration (`bullmq-otel`) also emits a job-duration histogram, which goes to your OpenTelemetry backend rather than anywhere BullMQ can query.</sub>
@@ -79,13 +79,35 @@ The beanstalkd primitives, intact:
 
 - **Priority queues** — lower priority number = more urgent. Priority < 1024 is "urgent."
 - **Delayed jobs** — submit now, become available after a delay.
-- **Time-to-run (TTR)** — if a worker doesn't finish within TTR seconds, the job returns to ready.
+- **Time-to-run (TTR)** — if a worker doesn't finish within TTR seconds, the job goes back to the queue. See [Lost Jobs](#lost-jobs).
 - **Named tubes** — separate queues, default is `default`.
 - **Bury & kick** — set aside problem jobs, kick them back to ready when fixed.
 - **Peek** — inspect jobs without reserving them.
 - **Pause** — temporarily stop a tube from serving jobs. With `-b`, a restart doesn't unpause it.
 
 Plus tuber's extensions — see [Unique Jobs](#unique-jobs-idempotency), [Job Dependencies](#job-dependencies-fan-out--fan-in), [Concurrency Keys](#concurrency-keys), [Rate Keys](#rate-keys), [Recurring Schedules](#recurring-schedules), [Weighted Reserve](#weighted-reserve), and [Batch Operations](#batch-operations).
+
+### Lost Jobs
+
+A job is **lost** when its TTR runs out, or its worker's connection closes, before the worker deletes, releases or buries it. Tuber puts it back, as beanstalkd does. But a job that's lost every time is probably what hangs or crashes its workers, so it waits longer each time, and is then buried:
+
+| Lost in a row | What happens to the job |
+| --- | --- |
+| Once | Ready at once |
+| Twice | Delayed 30 s |
+| 3 times | Delayed 1 min |
+| 4 times | Delayed 2 min |
+| 5 times | Buried |
+
+Each delay varies by up to 20%, so jobs lost together come back apart. Kicking a job starts its count again, as does a worker releasing or burying it. With `-b` the count survives a restart, and the restart itself isn't a loss.
+
+`--max-losses` sets when a job is buried and `--loss-delay` the first delay. Setting both to `0` does what beanstalkd does. Some workers need care:
+
+- **Workers often killed during long jobs**, as on spot instances, can lose a good job five times. Raise `--max-losses`.
+- **`reserve-batch` workers** start every job's TTR at once, so the last jobs in a batch time out if it takes too long. Send `touch-all` as you go.
+- **Workers shutting down** lose any job they still hold. Release them first.
+
+To know when it happens, alert on the `tuber_job_loss_buries_total` metric. `stats-tube` has the count for each tube (`total-loss-buries`), and `stats-job` how many times in a row a job has been lost (`loss-streak`).
 
 ### Operations
 
@@ -582,7 +604,9 @@ tuber server [OPTIONS]
 | `-V` | `TUBER_VERBOSE` | warn | Verbosity (`-V` info, `-VV` debug) |
 | `--max-connections` | `TUBER_MAX_CONNECTIONS` | derived | Max concurrent client connections. Defaults to the fd soft limit (`ulimit -n`) minus the descriptors TOAST and the WAL currently hold, minus slack — so storage always keeps the descriptors it needs and the ceiling shrinks as the body store grows. Pass `0` for unlimited. See [Connection & file-descriptor lifecycle](docs/connection-lifecycle.md). |
 | `--conn-idle-timeout` | `TUBER_CONN_IDLE_TIMEOUT` | `0` (off) | Close connections idle this many seconds, so a client that opens connections and leaves them open can't hold slots against the ceiling. A worker parked in `reserve` or still running jobs it reserved is never closed, however long it stays silent. Pick a period longer than your slowest legitimate client gap. See [Connection & file-descriptor lifecycle](docs/connection-lifecycle.md). |
-| `--tcp-keepalive` | `TUBER_TCP_KEEPALIVE` | `60` | Seconds of silence before TCP keepalive probes start on a client connection; `0` turns it off. A peer that vanished without closing (host crash, partition, a NAT or load balancer dropping the flow) is noticed within about twice this, and its reserved jobs go straight back to ready. Probes are answered by the client's kernel, so a worker busy on a long job is never mistaken for a dead one. Max 32767. See [Connection & file-descriptor lifecycle](docs/connection-lifecycle.md#tcp-keepalive). |
+| `--tcp-keepalive` | `TUBER_TCP_KEEPALIVE` | `60` | Seconds of silence before TCP keepalive probes start on a client connection; `0` turns it off. A peer that vanished without closing (host crash, partition, a NAT or load balancer dropping the flow) is noticed within about twice this, and its reserved jobs go back to the queue. Probes are answered by the client's kernel, so a worker busy on a long job is never mistaken for a dead one. Max 32767. See [Connection & file-descriptor lifecycle](docs/connection-lifecycle.md#tcp-keepalive). |
+| `--max-losses` | `TUBER_MAX_LOSSES` | `5` | Bury a job once its TTR has run out, or its worker's connection has closed, this many times in a row. `0` never does. See [Lost Jobs](#lost-jobs). |
+| `--loss-delay` | `TUBER_LOSS_DELAY` | `30` | Seconds a job waits after being lost twice in a row, doubling with each loss after that up to 5 minutes. `0` is no wait. Max 300. |
 | `--metrics-port` | `TUBER_METRICS_PORT` | — | Prometheus metrics endpoint port |
 | `--metrics-listen` | `TUBER_METRICS_LISTEN` | the `-l` address | Address the metrics endpoint listens on. Set it to keep metrics private while the queue port is public, e.g. `-l 0.0.0.0 --metrics-listen 127.0.0.1`. |
 | `--name` | `TUBER_NAME` | — | Instance name (shown in stats and metrics) |

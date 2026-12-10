@@ -109,48 +109,8 @@ impl ServerState {
             }
 
             for job_id in expired_jobs {
-                // Remove from connection's reserved list
-                self.release_concurrency_key(job_id);
                 self.unreserve(conn_id, job_id);
-                self.stats.reserved_ct = self.stats.reserved_ct.saturating_sub(1);
-                self.stats.timeout_ct += 1;
-
-                // Re-enqueue as ready
-                let mut requeue = None;
-                if let Some(job) = self.jobs.get_mut(&job_id) {
-                    job.timeout_ct += 1;
-                    Self::set_job_state(&mut self.cons, &mut self.rates, job, JobState::Ready);
-                    job.reserver_id = None;
-                    job.reserved_at = None;
-                    job.deadline_at = None;
-                    requeue = Some((job.tube_name.clone(), job.ready_key()));
-                }
-                if let Some((tube_name, key)) = requeue {
-                    self.ensure_tube(&tube_name);
-                    if let Some(tube) = self.tubes.get_mut(&*tube_name) {
-                        tube.stat.reserved_ct = tube.stat.reserved_ct.saturating_sub(1);
-                        tube.stat.total_timeout_ct += 1;
-                        if let Some(job) = self.jobs.get(&job_id) {
-                            tube.ready.insert(job);
-                        }
-                    }
-                    self.ready_ct += 1;
-                    if key.0 < URGENT_THRESHOLD {
-                        self.stats.urgent_ct += 1;
-                        if let Some(tube) = self.tubes.get_mut(&*tube_name) {
-                            tube.stat.urgent_ct += 1;
-                        }
-                    }
-                }
-                let pri = self.job_pri(job_id);
-                self.wal_write_state_change(
-                    job_id,
-                    Some(JobState::Ready),
-                    pri,
-                    Duration::ZERO,
-                    0,
-                    StateChangeReason::Timeout,
-                );
+                self.lose_job(job_id, StateChangeReason::Timeout);
             }
         }
 

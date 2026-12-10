@@ -31,6 +31,7 @@ The codebase mirrors the original C beanstalkd structure:
 - **`src/tube.rs`** - Named queues ("tubes"). Each tube has a ready queue (`ReadyQueue`: a priority heap, with jobs that have a key grouped by `rate:` and then `con:` key, so a reserve steps past a blocked key in one move), delay heap, buried list, and waiting connections list. Default tube is "default".
 - **`src/con.rs`** - `con:` keys (`ConKeys`): one entry per key holding its reservations, the limits its ready and reserved jobs declare, and its `con-set` settings (limit, interval, last start), so a reserve asks one table whether a key is blocked. Also the heap of interval ends the engine's timer waits on (`next_wake`). **`src/server/cons.rs`** has `con-set`, `stats-con`, `list-cons` and the timer's hooks, for `rate:` keys too (`next_key_wake`, armed only while a reserve is parked, and `key_wake`). With `-b` a limit is in the WAL (`wal::StoredSetting`, `ServerState::record_con_limit`); the interval is in memory only, deprecated for `rate:` keys, and goes by 1.0.
 - **`src/rate.rs`** - `rate:` keys (`RateKeys`): one entry per key with its interval (`rate-set`), last start and count of ready jobs, and a heap of interval ends as `con.rs` has. Separate from `con:` keys; a job can have one of each (`docs/future/rate-keys.md` has why). **`src/server/rates.rs`** has `rate-set`, `stats-rate` and `list-rates`. With `-b` the interval is in the WAL (`StoredSetting`, `record_rate_interval`), and a job's key is a `FullJob` extension field.
+- **`src/server/losses.rs`** - Lost jobs (#2): `lose_job` puts back a job whose TTR ran out (tick) or whose connection closed (`unregister_conn`), and `LossPolicy` (`--max-losses`, `--loss-delay`) decides from `Job::loss_streak` whether it's ready, delayed or buried. Release, bury and kick reset the streak. Burying goes through `ServerState::bury_job`, as a worker's `bury` does.
 - **`src/conn.rs`** - Per-connection state: current tube (`use`), watched tubes (`watch`), reserved jobs list, reserve mode (FIFO or weighted), whether `RESERVED` carries the job's stats (`reserve-meta`), and read/write buffers.
 - **`src/heap.rs`** - Binary min-heap used for ready queue (priority ordering), delay queue (deadline ordering), and connection timeouts.
 - **`src/shrink.rs`** - Gives back what a burst grew: once a second the tick shrinks the job, tube and group tables, the `con:` and `rate:` key tables, the set of tubes reserves are parked on, each tube's queues and `idp:` indexes, and the TOAST index, whichever is less than a quarter full (`ServerState::shrink_sparse_collections`).
@@ -132,6 +133,7 @@ Port tests from `tmp/test*.c`:
               \-> `Buried` -> `Kicked` -> `Ready`
               \-> `Delayed` -> `Ready` (after deadline)
 `Reserved` -> `Released` -> `Ready`
+`Reserved` -> lost (TTR expiry, disconnect) -> `Ready`, then `Delayed`, then `Buried` on the fifth in a row
 
 ## Skill
 

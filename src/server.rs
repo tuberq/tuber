@@ -9,6 +9,9 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
 
+pub use self::losses::{
+    DEFAULT_LOSS_DELAY_SECS, DEFAULT_MAX_LOSSES, LossPolicy, MAX_LOSS_DELAY_SECS,
+};
 use crate::body_store::BodyStore;
 use crate::con::ConKeys;
 use crate::conn::{ConnState, ReserveMode, WatchedTube};
@@ -377,6 +380,8 @@ struct GlobalStats {
     timeout_ct: u64,
     /// Jobs put back because the connection holding them closed.
     disconnect_ct: u64,
+    /// Jobs buried for being lost too many times in a row.
+    loss_bury_ct: u64,
     op_ct: OpCounts,
     total_connections: u64,
     /// Number of times the tick-time drift detector observed a non-zero
@@ -592,6 +597,7 @@ struct ServerState {
     /// Each `rate:` key's ready jobs, counted as `cons`'s limits are, and its
     /// interval.
     rates: RateKeys,
+    loss_policy: LossPolicy,
     /// The last job buried's `buried_at`.
     last_buried_at: u64,
     /// Waiter replies that `process_queue` produced during the current engine
@@ -726,6 +732,7 @@ impl ServerState {
             group_waiters: HashMap::new(),
             cons: ConKeys::default(),
             rates: RateKeys::default(),
+            loss_policy: LossPolicy::default(),
             last_buried_at: 0,
             deferred_replies: Vec::new(),
             wal_failed: false,
@@ -1147,7 +1154,6 @@ impl ServerState {
         self.remove_waiter(conn_id);
         // A sync in progress is abandoned with the connection.
         self.take_staging(conn_id);
-        // Release all reserved jobs back to ready
         if let Some(conn) = self.conns.remove(&conn_id) {
 
             // Decrement tube counters
@@ -1160,43 +1166,8 @@ impl ServerState {
                 }
             }
 
-            // Re-enqueue reserved jobs, counting each as lost to a disconnect
             for job_id in conn.reserved_jobs {
-                self.release_concurrency_key(job_id);
-                let mut requeue = None;
-                if let Some(job) = self.jobs.get_mut(&job_id) {
-                    Self::set_job_state(&mut self.cons, &mut self.rates, job, JobState::Ready);
-                    job.reserver_id = None;
-                    job.deadline_at = None;
-                    job.disconnect_ct = job.disconnect_ct.saturating_add(1);
-                    self.stats.disconnect_ct += 1;
-                    requeue = Some((job.tube_name.clone(), job.ready_key()));
-                }
-                if let Some((tube_name, key)) = requeue {
-                    self.ensure_tube(&tube_name);
-                    if let Some(tube) = self.tubes.get_mut(&*tube_name) {
-                        if let Some(job) = self.jobs.get(&job_id) {
-                            tube.ready.insert(job);
-                        }
-                        tube.stat.total_disconnect_ct += 1;
-                        self.ready_ct += 1;
-                        self.stats.reserved_ct = self.stats.reserved_ct.saturating_sub(1);
-                        tube.stat.reserved_ct = tube.stat.reserved_ct.saturating_sub(1);
-                        if key.0 < URGENT_THRESHOLD {
-                            self.stats.urgent_ct += 1;
-                            tube.stat.urgent_ct += 1;
-                        }
-                    }
-                }
-                let pri = self.job_pri(job_id);
-                self.wal_write_state_change(
-                    job_id,
-                    Some(JobState::Ready),
-                    pri,
-                    Duration::ZERO,
-                    0,
-                    StateChangeReason::Disconnect,
-                );
+                self.lose_job(job_id, StateChangeReason::Disconnect);
             }
 
             self.process_queue();
@@ -2263,8 +2234,8 @@ impl ServerState {
     /// a client. Persisting the bury means the corrupt job replays as Buried,
     /// not Ready, so it can't re-wedge the tube after a restart.
     fn bury_unreadable_ready(&mut self, job_id: u64) {
-        let (tube_name, is_urgent, pri) = match self.jobs.get(&job_id) {
-            Some(j) => (j.tube_name.clone(), j.priority < URGENT_THRESHOLD, j.priority),
+        let (tube_name, is_urgent) = match self.jobs.get(&job_id) {
+            Some(j) => (j.tube_name.clone(), j.priority < URGENT_THRESHOLD),
             None => return,
         };
 
@@ -2280,39 +2251,10 @@ impl ServerState {
             self.stats.urgent_ct = self.stats.urgent_ct.saturating_sub(1);
         }
 
-        // Move to buried.
-        let buried_at = self.next_buried_at();
         if let Some(job) = self.jobs.get_mut(&job_id) {
-            Self::set_job_state(&mut self.cons, &mut self.rates, job, JobState::Buried);
-            job.buried_at = buried_at;
-            job.reserver_id = None;
-            job.reserved_at = None;
-            job.deadline_at = None;
-            job.bury_ct += 1;
+            job.loss_streak = 0;
         }
-        if let Some(tube) = self.tubes.get_mut(&*tube_name) {
-            tube.buried.push_back(job_id);
-            tube.stat.buried_ct += 1;
-            tube.stat.total_bury_ct += 1;
-        }
-        self.stats.buried_ct += 1;
-
-        // A buried group member blocks its group's completion, same as cmd_bury.
-        if let Some(job) = self.jobs.get(&job_id)
-            && let Some(grp) = job.group()
-            && let Some(gs) = self.groups.get_mut(grp)
-        {
-            gs.buried += 1;
-        }
-
-        self.wal_write_state_change(
-            job_id,
-            Some(JobState::Buried),
-            pri,
-            Duration::ZERO,
-            0,
-            StateChangeReason::Bury,
-        );
+        self.bury_job(job_id, StateChangeReason::Bury);
 
         tracing::error!(
             "TOAST: body for job {} unreadable; auto-burying to keep tube '{}' flowing",
@@ -2921,6 +2863,7 @@ impl ServerState {
             job.priority = pri;
             job.delay = Duration::from_secs(delay as u64);
             job.release_ct += 1;
+            job.loss_streak = 0;
             job.reserver_id = None;
             job.reserved_at = None;
         }
@@ -2994,41 +2937,11 @@ impl ServerState {
             tube.stat.reserved_ct = tube.stat.reserved_ct.saturating_sub(1);
         }
 
-        let buried_at = self.next_buried_at();
         if let Some(job) = self.jobs.get_mut(&id) {
             job.priority = pri;
-            Self::set_job_state(&mut self.cons, &mut self.rates, job, JobState::Buried);
-            job.buried_at = buried_at;
-            job.reserver_id = None;
-            job.reserved_at = None;
-            job.deadline_at = None;
-            job.bury_ct += 1;
+            job.loss_streak = 0;
         }
-
-        if let Some(tube) = self.tubes.get_mut(&*tube_name) {
-            tube.buried.push_back(id);
-            tube.stat.buried_ct += 1;
-            tube.stat.total_bury_ct += 1;
-        }
-        self.stats.buried_ct += 1;
-
-        // Group tracking: buried jobs block group completion
-        if let Some(job) = self.jobs.get(&id)
-            && let Some(grp) = job.group()
-            && let Some(gs) = self.groups.get_mut(grp)
-        {
-            gs.buried += 1;
-        }
-
-        // WAL: write bury state change
-        self.wal_write_state_change(
-            id,
-            Some(JobState::Buried),
-            pri,
-            Duration::ZERO,
-            0,
-            StateChangeReason::Bury,
-        );
+        self.bury_job(id, StateChangeReason::Bury);
 
         // Freeing a concurrency slot can unblock a parked waiter; mirror
         // cmd_delete/cmd_release so waiters wake now rather than on the next tick.
@@ -3037,6 +2950,45 @@ impl ServerState {
         }
 
         Response::Buried
+    }
+
+    /// Bury a job that's already out of its queue, or off the connection that
+    /// held it, and journal why.
+    fn bury_job(&mut self, job_id: u64, reason: StateChangeReason) {
+        let buried_at = self.next_buried_at();
+        let Some(job) = self.jobs.get_mut(&job_id) else {
+            return;
+        };
+        Self::set_job_state(&mut self.cons, &mut self.rates, job, JobState::Buried);
+        job.buried_at = buried_at;
+        job.reserver_id = None;
+        job.reserved_at = None;
+        job.deadline_at = None;
+        job.bury_ct += 1;
+        let pri = job.priority;
+
+        // Group tracking: buried jobs block group completion
+        if let Some(grp) = job.group()
+            && let Some(gs) = self.groups.get_mut(grp)
+        {
+            gs.buried += 1;
+        }
+
+        if let Some(tube) = self.tubes.get_mut(&*job.tube_name) {
+            tube.buried.push_back(job_id);
+            tube.stat.buried_ct += 1;
+            tube.stat.total_bury_ct += 1;
+        }
+        self.stats.buried_ct += 1;
+
+        self.wal_write_state_change(
+            job_id,
+            Some(JobState::Buried),
+            pri,
+            Duration::ZERO,
+            0,
+            reason,
+        );
     }
 
     /// Extend one job's TTR deadline, if `conn_id` still holds it.
@@ -3255,6 +3207,7 @@ impl ServerState {
                 Self::set_job_state(&mut self.cons, &mut self.rates, job, JobState::Ready);
                 job.deadline_at = None;
                 job.kick_ct += 1;
+                job.loss_streak = 0;
                 let key = job.ready_key();
                 let tn = job.tube_name.clone();
                 if let Some(tube) = self.tubes.get_mut(&*tn) {
@@ -3307,6 +3260,7 @@ impl ServerState {
                     Self::set_job_state(&mut self.cons, &mut self.rates, job, JobState::Ready);
                     job.deadline_at = None;
                     job.kick_ct += 1;
+                    job.loss_streak = 0;
                     let key = job.ready_key();
                     let tn = job.tube_name.clone();
                     if let Some(tube) = self.tubes.get_mut(&*tn) {
@@ -3383,6 +3337,7 @@ impl ServerState {
             Self::set_job_state(&mut self.cons, &mut self.rates, job, JobState::Ready);
             job.deadline_at = None;
             job.kick_ct += 1;
+            job.loss_streak = 0;
             let key = job.ready_key();
             if let Some(tube) = self.tubes.get_mut(&*tube_name) {
                 tube.ready.insert(job);
@@ -3516,6 +3471,7 @@ impl ServerState {
              reserves: {}\n\
              timeouts: {}\n\
              disconnects: {}\n\
+             loss-streak: {}\n\
              releases: {}\n\
              buries: {}\n\
              kicks: {}\n\
@@ -3541,6 +3497,7 @@ impl ServerState {
             job.reserve_ct,
             job.timeout_ct,
             job.disconnect_ct,
+            job.loss_streak,
             job.release_ct,
             job.bury_ct,
             job.kick_ct,
@@ -3629,6 +3586,7 @@ impl ServerState {
              total-reserves: {}\n\
              total-timeouts: {}\n\
              total-disconnects: {}\n\
+             total-loss-buries: {}\n\
              total-buries: {}\n\
              bury-rate: {:.6}\n\
              processing-time-ewma: {:.6}\n\
@@ -3674,6 +3632,7 @@ impl ServerState {
             tube.stat.total_reserve_ct,
             tube.stat.total_timeout_ct,
             tube.stat.total_disconnect_ct,
+            tube.stat.total_loss_bury_ct,
             tube.stat.total_bury_ct,
             bury_rate,
             tube.stat.processing_time_ewma,
@@ -3903,6 +3862,7 @@ impl ServerState {
              cmd-reserve-meta: {}\n\
              job-timeouts: {}\n\
              job-disconnects: {}\n\
+             job-loss-buries: {}\n\
              total-jobs: {}\n\
              max-job-size: {}\n\
              current-jobs-size: {}\n\
@@ -4002,6 +3962,7 @@ impl ServerState {
             self.stats.op_ct[OP_RESERVE_META],
             self.stats.timeout_ct,
             self.stats.disconnect_ct,
+            self.stats.loss_bury_ct,
             self.stats.total_jobs_ct,
             self.max_job_size,
             self.total_job_bytes,
@@ -4869,6 +4830,7 @@ struct StateConfig<'a> {
     sync_interval: Duration,
     migrate_wal: bool,
     wal_skip_corrupt: bool,
+    loss_policy: LossPolicy,
     name: Option<String>,
     fd_budget: Arc<FdBudget>,
     wal_observer: Option<Box<dyn WalObserver>>,
@@ -4888,6 +4850,7 @@ impl Default for StateConfig<'_> {
             sync_interval: crate::wal::DEFAULT_SYNC_INTERVAL,
             migrate_wal: false,
             wal_skip_corrupt: false,
+            loss_policy: LossPolicy::default(),
             name: None,
             // `Some(0)` is the unlimited sentinel: tests must not inherit
             // the host's `ulimit -n` as a connection ceiling.
@@ -4990,6 +4953,7 @@ fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
         sync_interval,
         migrate_wal,
         wal_skip_corrupt,
+        loss_policy,
         name,
         fd_budget,
         wal_observer,
@@ -5001,6 +4965,7 @@ fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
         name,
         fd_budget,
     );
+    state.loss_policy = loss_policy;
 
     if let Some(dir) = wal_dir {
         // Persistence requires an explicit disk budget. Without one, TOAST
@@ -5338,6 +5303,8 @@ pub struct ServerConfig {
     /// Start past a damaged WAL or TOAST segment, keeping it as
     /// `<segment>.corrupt`, instead of refusing (`--wal-skip-corrupt`).
     pub wal_skip_corrupt: bool,
+    /// What happens to a job its workers keep losing.
+    pub loss_policy: LossPolicy,
     /// Serve Prometheus metrics on this port; `None` = disabled.
     pub metrics_port: Option<u16>,
     /// Address the metrics endpoint listens on; `None` = the `addr` one.
@@ -5368,6 +5335,7 @@ impl Default for ServerConfig {
             sync_interval: crate::wal::DEFAULT_SYNC_INTERVAL,
             migrate_wal: false,
             wal_skip_corrupt: false,
+            loss_policy: LossPolicy::default(),
             metrics_port: None,
             metrics_listen: None,
             name: None,
@@ -5397,6 +5365,7 @@ pub async fn run(config: ServerConfig) -> io::Result<()> {
         sync_interval,
         migrate_wal,
         wal_skip_corrupt,
+        loss_policy,
         metrics_port,
         metrics_listen,
         name,
@@ -5418,6 +5387,7 @@ pub async fn run(config: ServerConfig) -> io::Result<()> {
         sync_interval,
         migrate_wal,
         wal_skip_corrupt,
+        loss_policy,
         name: name.clone(),
         fd_budget: Arc::clone(&fd_budget),
         wal_observer,
@@ -5448,6 +5418,12 @@ pub async fn run(config: ServerConfig) -> io::Result<()> {
         Some(d) => opts.push_str(&format!(" tcp-keepalive={}s", d.as_secs())),
         None => opts.push_str(" tcp-keepalive=off"),
     }
+    // Always logged too, as both are on by default.
+    opts.push_str(&format!(
+        " max-losses={} loss-delay={}s",
+        loss_policy.max_losses,
+        loss_policy.delay.as_secs()
+    ));
     if let Some(ref dir) = wal_dir {
         opts.push_str(&format!(" binlog={}", dir.display()));
         if sync_interval.is_zero() {
@@ -6853,6 +6829,7 @@ async fn handle_connection(
 }
 
 mod cons;
+mod losses;
 mod rates;
 mod schedules;
 mod tick;

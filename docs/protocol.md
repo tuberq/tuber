@@ -216,7 +216,8 @@ Responses:
 - `BAD_FORMAT\r\n` — `<count>` outside 1–1000.
 
 Each job's TTR starts when the batch is reserved, so a worker that handles
-them one after another should send `touch-all` as it goes.
+them one after another should send `touch-all` as it goes. Jobs at the end of
+the batch that keep timing out are [buried](../README.md#lost-jobs).
 
 ### delete \<id\>\r\n
 
@@ -294,15 +295,15 @@ Once it's on, every job handed over, by `reserve`, `reserve-with-timeout`,
 byte count:
 
 ```
-RESERVED 42 5 tube=fetch pri=100 delay=0 ttr=120 age=31 reserves=3 timeouts=0 disconnects=0 releases=2 buries=0 kicks=0 group=import
+RESERVED 42 5 tube=fetch pri=100 delay=0 ttr=120 age=31 reserves=3 timeouts=0 disconnects=0 loss-streak=0 releases=2 buries=0 kicks=0 group=import
 hello
 ```
 
 - **The byte count is still the body's alone**, so the body is read as before.
 - **The keys and values are `stats-job`'s**, taken as the job is reserved, so
   `reserves` includes this reserve. Every line has `tube`, `pri`, `delay`,
-  `ttr`, `age`, `reserves`, `timeouts`, `disconnects`, `releases`, `buries` and
-  `kicks`, and each tag the job was put with: `idempotency-key` and
+  `ttr`, `age`, `reserves`, `timeouts`, `disconnects`, `loss-streak`,
+  `releases`, `buries` and `kicks`, and each tag the job was put with: `idempotency-key` and
   `idempotency-ttl`, `group`, `after-group`, `concurrency-key` with
   `concurrency-limit` and `concurrency-interval`, and `rate-key` with
   `rate-interval`. A tag the job doesn't have is left out. The limit and the
@@ -316,7 +317,8 @@ hello
 - **Find fields by key, not by position.** They come in no fixed order, and
   more may be added. Ignore keys you don't know.
 - With `-b`, the counts and `age` survive a restart.
-- `delay` is the job's latest delay: the put's, or the last `release`'s. So on a
+- `delay` is the job's latest delay: the put's, the last `release`'s, or its
+  wait after being [lost](../README.md#lost-jobs) several times. So on a
   job's first reserve, `age - delay` is how long it waited for a worker.
 
 #### DEADLINE_SOON

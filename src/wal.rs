@@ -92,6 +92,7 @@ const SETTING_RATE_INTERVAL: u8 = 3;
 const EXT_RATE_KEY: u8 = 1;
 const EXT_BURIED_AT: u8 = 2;
 const EXT_DISCONNECTS: u8 = 3;
+const EXT_LOSS_STREAK: u8 = 4;
 
 // And a StateChange's, numbered separately
 const STATE_CHANGE_EXT_BURIED_AT: u8 = 1;
@@ -962,6 +963,9 @@ pub fn serialize_full_job(job: &Job) -> Vec<u8> {
     if job.disconnect_ct != 0 {
         p.ext_field(EXT_DISCONNECTS, &job.disconnect_ct.to_le_bytes());
     }
+    if job.loss_streak != 0 {
+        p.ext_field(EXT_LOSS_STREAK, &job.loss_streak.to_le_bytes());
+    }
 
     p.frame(RECORD_TYPE_FULL_JOB, job.id)
 }
@@ -1270,6 +1274,9 @@ pub fn estimate_full_job_size(job: &Job) -> usize {
         size += 3 + 8;
     }
     if job.disconnect_ct != 0 {
+        size += 3 + 4;
+    }
+    if job.loss_streak != 0 {
         size += 3 + 4;
     }
     size
@@ -1585,6 +1592,7 @@ fn deserialize_full_job(data: &[u8], version: u32) -> Result<(WalRecord, usize),
     let mut rate_key = None;
     let mut buried_at = 0;
     let mut disconnect_ct = 0;
+    let mut loss_streak = 0;
     if version >= WAL_VERSION_EXT_FIELDS {
         let mut ext = PayloadReader(&payload[off..]);
         while let Some((id, value)) = ext.ext_field()? {
@@ -1595,6 +1603,7 @@ fn deserialize_full_job(data: &[u8], version: u32) -> Result<(WalRecord, usize),
                 }
                 EXT_BURIED_AT => buried_at = u64::from_le_bytes(ext_bytes(value)?),
                 EXT_DISCONNECTS => disconnect_ct = u32::from_le_bytes(ext_bytes(value)?),
+                EXT_LOSS_STREAK => loss_streak = u32::from_le_bytes(ext_bytes(value)?),
                 _ => {}
             }
         }
@@ -1649,6 +1658,7 @@ fn deserialize_full_job(data: &[u8], version: u32) -> Result<(WalRecord, usize),
     job.reserve_ct = reserve_ct;
     job.timeout_ct = timeout_ct;
     job.disconnect_ct = disconnect_ct;
+    job.loss_streak = loss_streak;
     job.release_ct = release_ct;
     job.bury_ct = bury_ct;
     job.kick_ct = kick_ct;
@@ -3147,12 +3157,32 @@ impl Wal {
                                             // Increment counter based on reason
                                             match reason {
                                                 StateChangeReason::Reserve => job.reserve_ct += 1,
-                                                StateChangeReason::Release => job.release_ct += 1,
-                                                StateChangeReason::Bury => job.bury_ct += 1,
-                                                StateChangeReason::Kick => job.kick_ct += 1,
-                                                StateChangeReason::Timeout => job.timeout_ct += 1,
-                                                StateChangeReason::Disconnect => {
-                                                    job.disconnect_ct += 1
+                                                StateChangeReason::Release => {
+                                                    job.release_ct += 1;
+                                                    job.loss_streak = 0;
+                                                }
+                                                StateChangeReason::Bury => {
+                                                    job.bury_ct += 1;
+                                                    job.loss_streak = 0;
+                                                }
+                                                StateChangeReason::Kick => {
+                                                    job.kick_ct += 1;
+                                                    job.loss_streak = 0;
+                                                }
+                                                StateChangeReason::Timeout
+                                                | StateChangeReason::Disconnect => {
+                                                    if reason == StateChangeReason::Timeout {
+                                                        job.timeout_ct += 1;
+                                                    } else {
+                                                        job.disconnect_ct += 1;
+                                                    }
+                                                    job.loss_streak =
+                                                        job.loss_streak.saturating_add(1);
+                                                    // One loss too many in a row
+                                                    // (`--max-losses`).
+                                                    if replay_state == JobState::Buried {
+                                                        job.bury_ct += 1;
+                                                    }
                                                 }
                                                 StateChangeReason::None => {}
                                             }
@@ -3662,6 +3692,7 @@ mod tests {
         job.reserve_ct = 3;
         job.timeout_ct = 1;
         job.disconnect_ct = 4;
+        job.loss_streak = 2;
         job.release_ct = 2;
         job.bury_ct = 0;
         job.kick_ct = 1;
@@ -3690,6 +3721,7 @@ mod tests {
             assert_eq!(j.reserve_ct, 3);
             assert_eq!(j.timeout_ct, 1);
             assert_eq!(j.disconnect_ct, 4);
+            assert_eq!(j.loss_streak, 2);
             assert_eq!(j.release_ct, 2);
             assert_eq!(j.bury_ct, 0);
             assert_eq!(j.kick_ct, 1);
@@ -4068,6 +4100,7 @@ mod tests {
             // Before v10 there were none to read, known or not.
             job.ext_mut().rate_key = None;
             job.disconnect_ct = 0;
+            job.loss_streak = 0;
             assert_eq!(read(9), serialize_full_job(&job));
         }
     }
@@ -6367,6 +6400,52 @@ mod tests {
             assert_eq!(job.bury_ct, 2, "bury_ct: 2 buries");
             assert_eq!(job.kick_ct, 1, "kick_ct: 1 kick");
         }
+    }
+
+    /// A job's losses in a row are counted from its state changes, and kept in
+    /// the record compaction rewrites it in. One too many buries it, counting
+    /// as a bury too, and a kick starts again from none.
+    #[test]
+    fn replay_counts_a_job_s_losses_in_a_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = || WalConfig::with_max_file_size(1024 * 1024);
+        let change = |wal: &mut Wal, job: &mut Job, state, reason| {
+            wal.write_state_change(job, Some(state), 10, Duration::ZERO, 0, reason)
+                .unwrap();
+        };
+        let mut wal = Wal::open(dir.path(), config()).unwrap();
+        let mut job = make_test_job(1, b"");
+        (job.timeout_ct, job.disconnect_ct, job.loss_streak) = (0, 0, 0);
+        wal.write_put(&mut job).unwrap();
+        for (state, reason) in [
+            (JobState::Ready, StateChangeReason::Timeout),
+            (JobState::Ready, StateChangeReason::Release),
+            (JobState::Ready, StateChangeReason::Timeout),
+            (JobState::Delayed, StateChangeReason::Disconnect),
+            (JobState::Buried, StateChangeReason::Timeout),
+        ] {
+            change(&mut wal, &mut job, state, reason);
+        }
+        drop(wal);
+
+        for _ in 0..2 {
+            let mut wal = Wal::open(dir.path(), config()).unwrap();
+            let (mut jobs, ..) = wal.replay().unwrap();
+            let job = jobs.get_mut(&1).unwrap();
+            assert_eq!(job.state, JobState::Buried);
+            assert_eq!((job.timeout_ct, job.disconnect_ct), (3, 1));
+            assert_eq!((job.loss_streak, job.bury_ct), (3, 1));
+            wal.write_put(job).unwrap();
+        }
+
+        let mut wal = Wal::open(dir.path(), config()).unwrap();
+        let (mut jobs, ..) = wal.replay().unwrap();
+        let job = jobs.get_mut(&1).unwrap();
+        change(&mut wal, job, JobState::Ready, StateChangeReason::Kick);
+        drop(wal);
+        let mut wal = Wal::open(dir.path(), config()).unwrap();
+        let (jobs, ..) = wal.replay().unwrap();
+        assert_eq!(jobs[&1].loss_streak, 0);
     }
 
     #[test]

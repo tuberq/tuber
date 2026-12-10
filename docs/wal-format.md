@@ -366,6 +366,10 @@ kind.
 
 A reader takes a reason it doesn't know as `0`.
 
+Timeout and Disconnect also add to the job's loss streak, and Release, Bury and
+Kick end it. One that leaves the job Buried, as the last loss `--max-losses`
+allows does, adds to `bury_ct` too.
+
 ### option_string
 
 Variable-length nullable string, used for extension fields.
@@ -399,6 +403,7 @@ The two record types number their fields separately. A FullJob's:
 | `1` | `rate:` key | the key, UTF-8                                         |
 | `2` | buried at   | when the job was buried, if it still is: u64 LE, nanoseconds since the epoch |
 | `3` | disconnects | `disconnect_ct`, if not 0: u32 LE                      |
+| `4` | loss streak | timeouts and disconnects in a row, if not 0: u32 LE    |
 
 A StateChange's:
 

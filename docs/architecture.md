@@ -72,7 +72,7 @@ The engine also runs a tick timer (`ServerState::tick`, src/server/tick.rs,
 every 100 ms or the sync interval if shorter) to:
 - Promote delayed jobs to ready when their deadline passes
 - Unpause paused tubes
-- Expire reserved jobs past their TTR back to ready
+- Put back reserved jobs past their TTR, or bury one that keeps being lost
 - Answer parked reserves: `DEADLINE_SOON` within the TTR safety margin,
   `TIMED_OUT` past their timeout, and a job if one is now ready
 - Fire due recurring schedules, on the wall clock
