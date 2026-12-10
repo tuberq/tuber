@@ -3487,3 +3487,171 @@ async fn test_check_refuses_a_directory_a_running_server_holds() {
     assert!(report.contains("snapshot"), "{report}");
     drop(srv);
 }
+
+// ---------------------------------------------------------------------------
+// WAL directories released tubers wrote (tests/fixtures)
+// ---------------------------------------------------------------------------
+
+/// A copy of the WAL directory `tests/fixtures/<name>` to start a server on.
+fn wal_fixture(name: &str) -> tempfile::TempDir {
+    let from = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name);
+    let to = tempfile::tempdir().unwrap();
+    std::fs::create_dir(to.path().join("toast")).unwrap();
+    for dir in ["", "toast"] {
+        for entry in std::fs::read_dir(from.join(dir)).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                let name = path.file_name().unwrap();
+                std::fs::copy(&path, to.path().join(dir).join(name)).unwrap();
+            }
+        }
+    }
+    to
+}
+
+/// The WAL format version in segment `seq`'s header.
+fn wal_segment_version(dir: &Path, seq: u64) -> u32 {
+    let data = std::fs::read(dir.join(format!("binlog.{seq:06}"))).unwrap();
+    u32::from_le_bytes(data[4..8].try_into().unwrap())
+}
+
+/// Check that `cmd`'s `OK` reply holds each of `lines`.
+async fn ck_stats(c: &mut TestConn, cmd: &str, lines: &[&str]) {
+    c.mustsend(&format!("{cmd}\r\n")).await;
+    let stats = c.read_ok_body().await;
+    for line in lines {
+        assert!(
+            stats.lines().any(|l| l == *line),
+            "{cmd}: no {line:?} in\n{stats}"
+        );
+    }
+}
+
+async fn ck_peek(c: &mut TestConn, id: u64, body: &str) {
+    c.mustsend(&format!("peek {id}\r\n")).await;
+    c.ckresp(&format!("FOUND {id} {}\r\n", body.len())).await;
+    c.ckresp(&format!("{body}\r\n")).await;
+}
+
+/// Check everything `tests/fixtures/wal-v9` holds (see the README beside it).
+async fn ck_wal_v9_fixture(c: &mut TestConn) {
+    let big = "B".repeat(1000);
+    let buried = ["state: buried", "pri: 61", "reserves: 1", "buries: 1"];
+    let jobs: [(u64, &str, &[&str]); 11] = [
+        (1, "plain", &["tube: \"plain\"", "state: ready", "pri: 10", "ttr: 60"]),
+        (
+            2,
+            "tagged",
+            &[
+                "state: ready",
+                "idempotency-key: \"order-1\"",
+                "idempotency-ttl: 600",
+                "group: \"batch\"",
+                "concurrency-key: \"shopify\"",
+                "concurrency-limit: 3",
+            ],
+        ),
+        (3, "waiting", &["state: delayed", "after-group: \"batch\""]),
+        (4, &big, &["tube: \"big\"", "state: ready", "ttr: 120"]),
+        (5, "later", &["state: delayed", "pri: 50", "releases: 0"]),
+        (6, "buried-2nd", &buried),
+        (7, "buried-1st", &buried),
+        (
+            8,
+            "busy",
+            &[
+                "state: ready",
+                "pri: 72",
+                "reserves: 3",
+                "timeouts: 1",
+                "releases: 1",
+                "buries: 1",
+                "kicks: 1",
+            ],
+        ),
+        (12, "parked", &["state: delayed", "pri: 81", "releases: 1"]),
+        (13, "fired", &["tube: \"cron\"", "state: ready", "concurrency-key: \"cron\""]),
+        (14, "second", &["state: ready", "pri: 100"]),
+    ];
+    for (id, body, stats) in jobs {
+        ck_peek(c, id, body).await;
+        ck_stats(c, &format!("stats-job {id}"), stats).await;
+    }
+    for id in [9, 10, 11] {
+        c.mustsend(&format!("peek {id}\r\n")).await;
+        c.ckresp("NOT_FOUND\r\n").await;
+    }
+    // Delayed by 126 years, so still delayed whenever this runs.
+    for id in [5, 12] {
+        c.mustsend(&format!("stats-job {id}\r\n")).await;
+        let stats = c.read_ok_body().await;
+        let left = stats.lines().find_map(|l| l.strip_prefix("time-left: "));
+        assert!(left.unwrap().parse::<u64>().unwrap() > 1_000_000_000, "{stats}");
+    }
+    // The cooldown.
+    c.mustsend("use gone\r\n").await;
+    c.ckresp("USING gone\r\n").await;
+    c.mustsend("put 0 0 60 4 idp:paid-9:4000000000\r\npaid\r\n").await;
+    c.ckresp("INSERTED 9 DELETED\r\n").await;
+    // The order they were buried in.
+    c.mustsend("use buried\r\n").await;
+    c.ckresp("USING buried\r\n").await;
+    c.mustsend("peek-buried\r\n").await;
+    c.ckresp("FOUND 7 10\r\n").await;
+    c.ckresp("buried-1st\r\n").await;
+
+    ck_stats(
+        c,
+        "stats-schedule app fired",
+        &[
+            "spec: \"39 8 10 12 * UTC\"",
+            "tags: \"con:cron\"",
+            "last-fire: 2026-12-10T08:39:00+00:00",
+        ],
+    )
+    .await;
+    ck_stats(
+        c,
+        "stats-schedule app unfired",
+        &["spec: \"0 0 29 2 * UTC\"", "last-fire: \"\""],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_a_v9_wal_survives_the_upgrade() {
+    let dir = wal_fixture("wal-v9");
+    let srv = TestServer::try_start_with_migrate_wal(dir.path(), true)
+        .await
+        .unwrap();
+    let mut c = srv.connect().await;
+    ck_wal_v9_fixture(&mut c).await;
+    // Compaction rewrites it all into a segment of this version.
+    assert!(
+        wal_segment_collected(dir.path(), 1).await,
+        "the v9 segment was never collected"
+    );
+    ck_wal_v9_fixture(&mut c).await;
+    drop(c);
+    srv.shutdown();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        wal_segment_version(dir.path(), 2),
+        tuber::wal::WAL_VERSION
+    );
+
+    let srv = TestServer::try_start_with_migrate_wal(dir.path(), false)
+        .await
+        .unwrap();
+    let mut c = srv.connect().await;
+    ck_wal_v9_fixture(&mut c).await;
+
+    // The group still holds job 3 back, and ids carry on from the last.
+    c.mustsend("delete 2\r\n").await;
+    c.ckresp("DELETED\r\n").await;
+    ck_stats(&mut c, "stats-job 3", &["state: ready"]).await;
+    c.mustsend("put 0 0 60 1\r\na\r\n").await;
+    c.ckresp("INSERTED 15\r\n").await;
+}
