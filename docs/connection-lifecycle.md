@@ -36,7 +36,8 @@ descriptors that connections cannot have.
            │
            └─ slot acquired
                  │
-                 ├─ set_nodelay, spawn per-connection task
+                 ├─ TCP: set_nodelay, keepalive
+                 ├─ spawn per-connection task
                  ├─ command loop: read line (≤ MAX_LINE_LEN) → dispatch → reply
                  │     ├─ over-long line with no newline ─→ BAD_FORMAT, close
                  │     ├─ put body trailer missing        ─→ EXPECTED_CRLF, close
@@ -113,7 +114,7 @@ but without a backoff, so it busy-spins and floods the log for the duration.
 | `connections-refused` | `tuber_connections_refused_total` | cumulative refusals |
 | `connections-pruned` | `tuber_connections_pruned_total` | cumulative idle closes |
 | `conn-idle-timeout` | `tuber_conn_idle_timeout_seconds` | pruning period (0 = disabled) |
-| `tcp-keepalive` | `tuber_tcp_keepalive_seconds` | keepalive idle time (0 = off) |
+| `tcp-keepalive` | `tuber_tcp_keepalive_seconds` | keepalive idle time (0 = off, or a Unix socket) |
 
 **What to alert on:** the *ratio* `tuber_fd_connections_used /
 tuber_fd_max_connections` approaching 1, and any rise in
@@ -272,3 +273,6 @@ there.
 Behind a proxy, keepalive covers only the hop to the proxy. The proxy has to
 notice dead clients itself; when it does, it closes its connection to tuber and
 the parked-worker handling above takes over.
+
+A Unix socket (`-l unix:<path>`) gets no keepalive and needs none: both ends are
+on one machine, and the kernel closes a dead process's sockets.

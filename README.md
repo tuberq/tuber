@@ -126,7 +126,7 @@ Tuber has two independent budgets — RAM and disk — and both gate **only `put
 
 When persistence is on (`-b`), tuber binds the beanstalk TCP listener **only after WAL replay completes**. The port being reachable is the readiness signal — connect-refused during replay, accepting once ready. This makes false-healthy windows during a slow restart impossible, which matters when a 20 GB+ WAL can take minutes to replay.
 
-- **Docker:** the published image ships a `HEALTHCHECK` running `tuber stats` against `127.0.0.1:$TUBER_PORT` (default `11300`), so set a non-default port with `TUBER_PORT`, not `-p`. The check fails (connection refused) during replay and passes once the listener is up. Docker reports `starting` → `unhealthy` → `healthy` across a slow restart.
+- **Docker:** the published image ships a `HEALTHCHECK` running `tuber stats` against `127.0.0.1:$TUBER_PORT` (default `11300`), so set a non-default port with `TUBER_PORT`, not `-p`. Likewise for a Unix socket: set `TUBER_LISTEN`, not `-l`, and it checks that. The check fails (connection refused) during replay and passes once the listener is up. Docker reports `starting` → `unhealthy` → `healthy` across a slow restart.
 - **External monitors (Uptime Kuma, etc.):** point them at the beanstalk port (default `11300`) with a TCP-connect probe, or run `tuber stats` via `docker exec`. Don't probe the metrics port (`9100`) with TCP-only — `/metrics` is served by the same process but exists for Prometheus scrapes, not readiness.
 - **What you'll see in the logs during replay:**
 
@@ -594,8 +594,8 @@ tuber server [OPTIONS]
 
 | Option | Env var | Default | Description |
 |---|---|---|---|
-| `-l`, `--listen` | `TUBER_LISTEN` | `0.0.0.0` | Listen address |
-| `-p`, `--port` | `TUBER_PORT` | `11300` | Listen port |
+| `-l`, `--listen` | `TUBER_LISTEN` | `0.0.0.0` | Listen address, or `unix:<path>` to listen on a [Unix socket](#unix-sockets) instead of a TCP port |
+| `-p`, `--port` | `TUBER_PORT` | `11300` | Listen port (unused with a Unix socket) |
 | `-b`, `--binlog-dir` | `TUBER_BINLOG_DIR` | — | WAL + body-store directory (enables persistence) |
 | `-s`, `--max-storage-bytes` | `TUBER_MAX_STORAGE_BYTES` | — | Combined cap on WAL + body-store disk usage. **Mandatory** when `-b` is set. PUT returns `OUT_OF_STORAGE` when the projected footprint would exceed this; state changes (reserve/release/bury/kick/delete) always succeed. Accepts suffixes: `k`, `m`, `g`, `t` (e.g. `100g`). |
 | `-i`, `--sync-interval` | `TUBER_SYNC_INTERVAL` | `100ms` | How often the WAL and body store fsync to disk. Lower = less data loss on crash, more I/O. `0` is strict mode: no reply goes out until what it reports is on disk. Accepts `ms`, `s`, `m`, `h`. See [Durability & fsync](#durability--fsync). |
@@ -610,7 +610,7 @@ tuber server [OPTIONS]
 | `--max-losses` | `TUBER_MAX_LOSSES` | `5` | Bury a job once its TTR has run out, or its worker's connection has closed, this many times in a row. `0` never does. See [Lost Jobs](#lost-jobs). |
 | `--loss-delay` | `TUBER_LOSS_DELAY` | `30` | Seconds a job waits after being lost twice in a row, doubling with each loss after that up to 5 minutes. `0` is no wait. Max 300. |
 | `--metrics-port` | `TUBER_METRICS_PORT` | — | Prometheus metrics endpoint port |
-| `--metrics-listen` | `TUBER_METRICS_LISTEN` | the `-l` address | Address the metrics endpoint listens on. Set it to keep metrics private while the queue port is public, e.g. `-l 0.0.0.0 --metrics-listen 127.0.0.1`. |
+| `--metrics-listen` | `TUBER_METRICS_LISTEN` | the `-l` address, or `127.0.0.1` if that's a Unix socket | Address the metrics endpoint listens on. Set it to keep metrics private while the queue port is public, e.g. `-l 0.0.0.0 --metrics-listen 127.0.0.1`. |
 | `--name` | `TUBER_NAME` | — | Instance name (shown in stats and metrics) |
 
 ```bash
@@ -622,7 +622,34 @@ tuber server -VV --metrics-port 9100
 
 # Memory-bounded + disk-bounded server (Docker-friendly)
 tuber server --max-jobs-size 2g -b /var/lib/tuber -s 100g --metrics-port 9100
+
+# Listen on a Unix socket instead of a port
+tuber server -l unix:/run/tuber/tuber.sock
 ```
+
+#### Unix sockets
+
+`-l unix:<path>` listens on a Unix socket instead of a TCP port, so running
+several tubers on one machine doesn't mean finding each a port. Clients dial
+the same address. A relative path is relative to the directory the command runs
+in, so every project can have the same two lines in its `.env`:
+
+```bash
+TUBER_LISTEN=unix:tmp/tuber.sock   # tuber server
+TUBER_URL=unix:tmp/tuber.sock      # tuber put, work, stats, tubes, schedules
+```
+
+- **The file.** A clean shutdown removes the socket. If a server was killed and
+  left it there, the next start replaces it. A start refuses if a server is
+  still listening there, or if the file isn't a socket. The directory has to
+  exist, and the path has to fit the system's limit (about 100 bytes).
+- **Permissions.** Connecting takes write permission on the socket, which the
+  server's umask decides. With the usual `022`, only its own user (and root)
+  can connect, where a port on loopback is open to every user on the machine.
+- **TCP only.** `-p` and `--tcp-keepalive` do nothing on a socket. `--metrics-port`
+  is still a TCP port, on `127.0.0.1` unless `--metrics-listen` says otherwise.
+- **Clients.** The `tuber` commands connect to one, as can any beanstalkd client
+  that supports Unix sockets. tuber-cli, tuber-tui and the Ruby gem can't yet.
 
 #### Sizing `--max-job-size`
 
@@ -668,7 +695,7 @@ storage and queue the key.
 
 #### Prometheus metrics
 
-Pass `--metrics-port <port>` to expose a `/metrics` endpoint in Prometheus text format. It listens on the same address as the queue port, so with the default `-l 0.0.0.0` it's on every interface too; `--metrics-listen 127.0.0.1` keeps it local. Scrape it with Prometheus, or just `curl` it:
+Pass `--metrics-port <port>` to expose a `/metrics` endpoint in Prometheus text format. It listens on the same address as the queue port (or on `127.0.0.1`, for a Unix socket), so with the default `-l 0.0.0.0` it's on every interface too; `--metrics-listen 127.0.0.1` keeps it local. Scrape it with Prometheus, or just `curl` it:
 
 ```bash
 curl localhost:9100/metrics
@@ -714,7 +741,7 @@ tuber put [OPTIONS] [BODY]
 | `-g`, `--grp` | — | Group name (for job grouping) |
 | `--aft` | — | After-group dependency (wait for this group to complete) |
 | `-c`, `--con` | — | Concurrency key — `key` or `key:N` (N = max concurrent reservations, default 1) |
-| `-a`, `--addr` | `$TUBER_URL`, `$TUBER_ADDR`, `$BEANSTALKD_URL`, or `localhost:11300` | Server address: `host:port`, `host`, or `:port` |
+| `-a`, `--addr` | `$TUBER_URL`, `$TUBER_ADDR`, `$BEANSTALKD_URL`, or `localhost:11300` | Server address: `host:port`, `host`, `:port`, or `unix:<path>` |
 
 ```bash
 # Put a job on a specific tube with priority
@@ -746,7 +773,8 @@ All client commands (`put`, `work`, `stats`, `tubes`) take the server address
 from `-a`, else the first of `TUBER_URL`, `TUBER_ADDR` and `BEANSTALKD_URL`
 that is set. `TUBER_URL` is the variable the Ruby gem reads and tuber-cli and
 tuber-tui read first, so one setting points every client at the same server.
-Despite the name it takes a bare address (`host:port`), not a URL.
+Despite the name it takes a bare address (`host:port` or `unix:<path>`), not a
+URL.
 
 ### Work
 
@@ -760,7 +788,7 @@ tuber work [OPTIONS]
 |---|---|---|
 | `-t`, `--tube` | `default` | Tube to watch |
 | `-j`, `--parallel` | `1` | Number of parallel workers |
-| `-a`, `--addr` | `$TUBER_URL`, `$TUBER_ADDR`, `$BEANSTALKD_URL`, or `localhost:11300` | Server address: `host:port`, `host`, or `:port` |
+| `-a`, `--addr` | `$TUBER_URL`, `$TUBER_ADDR`, `$BEANSTALKD_URL`, or `localhost:11300` | Server address: `host:port`, `host`, `:port`, or `unix:<path>` |
 
 ```bash
 # Process jobs from the "emails" tube with 4 workers
@@ -782,7 +810,7 @@ tuber tubes [OPTIONS]
 
 | Option | Default | Description |
 |---|---|---|
-| `-a`, `--addr` | `$TUBER_URL`, `$TUBER_ADDR`, `$BEANSTALKD_URL`, or `localhost:11300` | Server address: `host:port`, `host`, or `:port` |
+| `-a`, `--addr` | `$TUBER_URL`, `$TUBER_ADDR`, `$BEANSTALKD_URL`, or `localhost:11300` | Server address: `host:port`, `host`, `:port`, or `unix:<path>` |
 
 ```bash
 $ tuber tubes
@@ -801,7 +829,7 @@ tuber schedules [OPTIONS]
 | Option | Default | Description |
 |---|---|---|
 | `-o`, `--owner` | — | Only this owner's entries |
-| `-a`, `--addr` | `$TUBER_URL`, `$TUBER_ADDR`, `$BEANSTALKD_URL`, or `localhost:11300` | Server address: `host:port`, `host`, or `:port` |
+| `-a`, `--addr` | `$TUBER_URL`, `$TUBER_ADDR`, `$BEANSTALKD_URL`, or `localhost:11300` | Server address: `host:port`, `host`, `:port`, or `unix:<path>` |
 
 ```bash
 $ tuber schedules
@@ -820,7 +848,7 @@ tuber stats [OPTIONS]
 | Option | Default | Description |
 |---|---|---|
 | `-t`, `--tube` | — | Tube name (omit for global stats) |
-| `-a`, `--addr` | `$TUBER_URL`, `$TUBER_ADDR`, `$BEANSTALKD_URL`, or `localhost:11300` | Server address: `host:port`, `host`, or `:port` |
+| `-a`, `--addr` | `$TUBER_URL`, `$TUBER_ADDR`, `$BEANSTALKD_URL`, or `localhost:11300` | Server address: `host:port`, `host`, `:port`, or `unix:<path>` |
 
 ```bash
 # Global stats

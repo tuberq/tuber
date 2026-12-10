@@ -16,6 +16,8 @@
 
 **WAL v10.** Job and state-change records can end in extra fields, which a tuber that doesn't know them skips, so a later version can store something new about a job without another `--migrate-wal`. `docs/wal-format.md` has the layout, and a table of what each release reads and writes.
 
+**`tuber server` can listen on a Unix socket instead of a TCP port**, so running many on one machine doesn't mean finding each a port. `-l unix:<path>` (env `TUBER_LISTEN`), as beanstalkd takes it, listens there, and `put`, `work`, `stats`, `tubes` and `schedules` connect with `-a unix:<path>` or `TUBER_URL=unix:<path>`. A relative path is relative to where the command runs, so every project can use the same `unix:tmp/tuber.sock`. A clean shutdown removes the socket, and a start replaces one that a killed server left; unlike beanstalkd, it refuses to start on one another server is still listening on. tuber-cli, tuber-tui and the Ruby gem can't connect to one yet. Over TCP, nothing changes.
+
 ## v0.23.0
 
 **Upgrading from 0.22.0 needs nothing.** The WAL (v9) and TOAST (v2) formats are unchanged, so rolling back is starting the older image. One thing a client could trip on: a put with two tags of the same kind is now refused (below). From 0.16.0 or older, follow 0.17.0's upgrade note below: start once with `--migrate-wal`.
