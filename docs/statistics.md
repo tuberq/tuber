@@ -169,8 +169,9 @@ A `put` whose `idp:` key matches a job already in the tube creates nothing and r
 ### Times
 
 How long jobs spend in each state. All are in seconds, and each has the same
-seven fields, such as `time-ready-p95`. `time-reserved` has
-[two more](#groups-of-run-times).
+seven fields, such as `time-ready-p95`. `time-reserved` has three more:
+`time-reserved-ewma`, the moving average that `weighted-fair` goes by, in which
+the newest job counts for 10%, and [two more](#groups-of-run-times).
 
 | Name | Times | Recorded when |
 |---|---|---|
@@ -180,7 +181,7 @@ seven fields, such as `time-ready-p95`. `time-reserved` has
 
 | Field | Description |
 |---|---|
-| `*-mean` | Mean of the recent ones. For `time-reserved`, times the jobs a second you expect, it's the workers you need |
+| `*-mean` | Mean of the recent ones. For `time-reserved`, times the jobs a second you expect, it's the workers you need, if each takes one job at a time |
 | `*-p50`, `*-p95`, `*-p99` | Percentiles of the recent ones, to within an eighth |
 | `*-sum` | Total since the server started |
 | `*-samples` | How many since the server started |
@@ -198,6 +199,13 @@ To alert on a promise, such as 99% of jobs started within 30 seconds:
 sum by (tube) (rate(tuber_tube_time_ready_seconds_bucket{le="30"}[10m]))
   / sum by (tube) (rate(tuber_tube_time_ready_seconds_count[10m])) < 0.99
 ```
+
+A worker that takes several jobs at once, with `reserve-batch`, holds them all
+from then. If it runs them one at a time, the last one's `time-reserved` has
+the wait for all the others in it, and if it deletes them all at the end, they
+all have the time the whole batch took. So it's how long workers held the jobs,
+but not how long the work took, and `time-ready` leaves out their wait in the
+worker.
 
 ### Groups of run times
 

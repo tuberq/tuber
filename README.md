@@ -171,7 +171,7 @@ reserve
 
 Tubes default to weight 1. Here, `another-tube` is selected 3x as often as `notifications` and 6x as often as `email`.
 
-**`weighted-fair`** — like `weighted`, but adjusts for processing time so that **worker-time** (not job count) is allocated proportional to weights. Each tube's effective weight is `weight / time-reserved-mean`, how long workers have lately held its jobs, whether those succeeded or not:
+**`weighted-fair`** — like `weighted`, but adjusts for processing time so that **worker-time** (not job count) is allocated proportional to weights. Each tube's effective weight is `weight / time-reserved-ewma`, a moving average of how long workers hold its jobs, whether those succeed or not:
 
 ```text
 reserve-mode weighted-fair

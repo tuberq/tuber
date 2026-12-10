@@ -54,9 +54,14 @@ pub struct TubeStats {
     /// How long jobs were ready before a worker reserved them.
     pub time_ready: Histogram,
     /// How long workers held jobs, however that ended: a delete, a release, a
-    /// bury, a timeout or a disconnect. Its mean is what a reserve from the
-    /// tube costs in worker time, which `weighted-fair` goes by.
+    /// bury, a timeout or a disconnect. `record_held` adds to it.
     pub time_reserved: Histogram,
+    /// The moving average of those: what a reserve from the tube costs in
+    /// worker time just now, which `weighted-fair` goes by. The histogram's
+    /// recent mean is of too many jobs for that. A tube that slowed would go
+    /// on being picked as often, and once it was quick again, hardly be picked
+    /// to show it.
+    pub time_reserved_ewma: f64,
     /// How long the jobs that workers finished took, put to delete.
     pub time_total: Histogram,
 
@@ -96,6 +101,10 @@ impl IdpDedups {
 
 const RING_CAPACITY: usize = 1000;
 
+/// EWMA smoothing factor for all timing stats: what the newest sample counts
+/// for.
+pub const EWMA_ALPHA: f64 = 0.1;
+
 impl TubeStats {
 
     pub fn update_ewma(ewma: &mut f64, samples: &mut u64, value: f64, alpha: f64) {
@@ -105,6 +114,14 @@ impl TubeStats {
         } else {
             *ewma = alpha * value + (1.0 - alpha) * *ewma;
         }
+    }
+
+    /// A worker has let go of a job it held for `held`, however that ended.
+    pub fn record_held(&mut self, held: Duration, now: Instant) {
+        let mut samples = self.time_reserved.samples();
+        let secs = held.as_secs_f64();
+        Self::update_ewma(&mut self.time_reserved_ewma, &mut samples, secs, EWMA_ALPHA);
+        self.time_reserved.record(held, now);
     }
 
     pub fn record_timing(

@@ -20,13 +20,10 @@ use crate::net::{self, Conn, Listener};
 use crate::protocol::{self, BatchJob, Command, MAX_DELETE_BATCH, ReservedJob, Response};
 use crate::rate::RateKeys;
 use crate::state_times::StateTimes;
-use crate::tube::{Cooldown, Tube, TubeStats};
+use crate::tube::{Cooldown, EWMA_ALPHA, Tube, TubeStats};
 use crate::wal::{
     IdpTombstone, RecordRef, StateChangeReason, StoredPause, StoredSetting, Wal, WalObserver,
 };
-
-/// EWMA smoothing factor for all timing stats (processing time, queue time).
-const EWMA_ALPHA: f64 = 0.1;
 
 /// Threshold separating "fast" from "slow" jobs for dual EWMA tracking (seconds).
 const FAST_THRESHOLD: f64 = 0.1;
@@ -2401,7 +2398,7 @@ impl ServerState {
             if d.state == JobState::Reserved {
                 let now = Instant::now();
                 let held = now.duration_since(d.state_since);
-                tube.stat.time_reserved.record(held, now);
+                tube.stat.record_held(held, now);
                 tube.stat.time_total.record(now.duration_since(d.created_at), now);
                 let secs = held.as_secs_f64();
                 tube.stat.record_sample(secs);
@@ -2909,7 +2906,7 @@ impl ServerState {
         };
         if job.state == JobState::Reserved {
             let now = Instant::now();
-            tube.stat.time_reserved.record(now.duration_since(job.state_since), now);
+            tube.stat.record_held(now.duration_since(job.state_since), now);
         }
         Self::set_job_state(&mut self.cons, &mut self.rates, &mut self.state_times, job, state);
         job.reserver_id = None;
@@ -2958,7 +2955,7 @@ impl ServerState {
             tube.stat.buried_ct += 1;
             tube.stat.total_bury_ct += 1;
             if let Some(held) = held {
-                tube.stat.time_reserved.record(held, now);
+                tube.stat.record_held(held, now);
             }
         }
         self.stats.buried_ct += 1;
@@ -3552,6 +3549,7 @@ impl ServerState {
         let yaml = [
             yaml,
             tube.stat.time_ready.yaml("time-ready"),
+            format!("time-reserved-ewma: {:.6}\n", tube.stat.time_reserved_ewma),
             tube.stat.time_reserved.yaml("time-reserved"),
             tube.stat.time_reserved.groups_yaml("time-reserved"),
             tube.stat.time_total.yaml("time-total"),
@@ -4102,9 +4100,8 @@ impl ServerState {
 
     fn select_weighted_fair_job(&mut self, conn_id: u64) -> Option<u64> {
         self.select_weighted_job_with(conn_id, |w, tube| {
-            let held = &tube.stat.time_reserved;
-            if held.samples() >= FAIR_MIN_SAMPLES {
-                w.weight as f64 / held.recent_mean().max(FAIR_TIME_FLOOR)
+            if tube.stat.time_reserved.samples() >= FAIR_MIN_SAMPLES {
+                w.weight as f64 / tube.stat.time_reserved_ewma.max(FAIR_TIME_FLOOR)
             } else {
                 w.weight as f64
             }

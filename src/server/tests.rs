@@ -317,6 +317,14 @@ fn test_reserve_mode_weighted_fair() {
     assert!(matches!(resp, Response::Using(m) if m == "fifo"));
 }
 
+/// Workers hold `n` of `tube`'s jobs for `secs` each.
+fn hold(s: &mut ServerState, tube: &str, secs: f64, n: usize) {
+    let stat = &mut s.tubes.get_mut(tube).unwrap().stat;
+    for _ in 0..n {
+        stat.record_held(Duration::from_secs_f64(secs), Instant::now());
+    }
+}
+
 #[test]
 fn test_weighted_fair_favors_fast_tubes() {
     let mut s = make_state();
@@ -381,10 +389,7 @@ fn test_weighted_fair_favors_fast_tubes() {
 
     // fast's jobs take 0.1 s, slow's 10 s (100x slower)
     for (tube, secs) in [("fast", 0.1), ("slow", 10.0)] {
-        let times = &mut s.tubes.get_mut(tube).unwrap().stat.time_reserved;
-        for _ in 0..100 {
-            times.record(Duration::from_secs_f64(secs), Instant::now());
-        }
+        hold(&mut s, tube, secs, 100);
     }
 
     // Reserve many jobs and count which tube they came from
@@ -6713,6 +6718,7 @@ fn time_reserved_counts_every_way_a_hold_can_end() {
         let sum = stat(&mut s, 0, "time-reserved-sum").round();
         let samples = stat(&mut s, 0, "time-reserved-samples");
         assert_eq!((sum, samples), (30.0, 1.0), "{way}");
+        assert_eq!(stat(&mut s, 0, "time-reserved-ewma").round(), 30.0, "{way}");
         let finished = if way == "delete" { 1.0 } else { 0.0 };
         assert_eq!(stat(&mut s, 0, "time-total-samples"), finished, "{way}");
     }
@@ -6790,6 +6796,35 @@ fn weighted_fair_counts_the_time_lost_to_failures() {
     }
     // 1 in 61 of the reserves would be its fair share, to begin with.
     assert!(hangs < 20, "{hangs} of 100 reserves were of jobs that hang");
+}
+
+/// A tube's jobs get slow, and then quick again. `weighted-fair` goes by the
+/// last few dozen, however many came before.
+#[test]
+fn weighted_fair_keeps_up_with_a_tube_that_slows_down() {
+    let mut s = make_state();
+    let c = register(&mut s);
+    for tube in ["varies", "steady"].map(String::from) {
+        s.handle_command(c, Command::Use { tube: tube.clone() }, None);
+        s.handle_command(c, put_cmd(0, 0, 60, 1), Some(b"x".to_vec()));
+        s.handle_command(c, Command::Watch { tube: tube.clone(), weight: 1 }, None);
+        hold(&mut s, &tube, 0.1, 5000);
+    }
+    // How many picks in 1000 are of the tube that varies.
+    let picks = |s: &mut ServerState| {
+        (0..1000).filter(|_| s.select_weighted_fair_job(c) == Some(1)).count()
+    };
+    let even = picks(&mut s);
+    assert!((400..600).contains(&even), "{even}");
+
+    // A fair share of the time is now 1 pick in 101.
+    hold(&mut s, "varies", 10.0, 45);
+    let slow = picks(&mut s);
+    assert!(slow < 40, "{slow} picks once slow");
+
+    hold(&mut s, "varies", 0.1, 90);
+    let quick = picks(&mut s);
+    assert!((400..600).contains(&quick), "{quick} picks once quick again");
 }
 
 /// Until 1.0 the old names keep their old meaning: a job's whole age at each
