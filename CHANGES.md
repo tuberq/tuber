@@ -10,6 +10,8 @@
 
 **Buried jobs keep their order when the WAL is compacted.** `kick` and `peek-buried` take a tube's buried jobs oldest first, and that order came from where each job's records were in the WAL. Compaction moves them, so after it and a restart, jobs came back in no particular order. A duplicate `idp:` put that raised a buried job's priority also sent it to the back at the next restart. The WAL now saves when each job was buried. An order already lost before the upgrade stays lost.
 
+**A job's `disconnects` outlasts a restart** ([#13](https://github.com/tuberq/tuber/issues/13)). It was kept in memory only, so with `-b` it started again at 0 where `timeouts` didn't. A job a worker was holding when the server stopped still doesn't count as one.
+
 **WAL v10.** Job and state-change records can end in extra fields, which a tuber that doesn't know them skips, so a later version can store something new about a job without another `--migrate-wal`. `docs/wal-format.md` has the layout, and a table of what each release reads and writes.
 
 ## v0.23.0

@@ -91,6 +91,7 @@ const SETTING_RATE_INTERVAL: u8 = 3;
 // A FullJob's extension fields
 const EXT_RATE_KEY: u8 = 1;
 const EXT_BURIED_AT: u8 = 2;
+const EXT_DISCONNECTS: u8 = 3;
 
 // And a StateChange's, numbered separately
 const STATE_CHANGE_EXT_BURIED_AT: u8 = 1;
@@ -141,6 +142,8 @@ pub enum StateChangeReason {
     Bury = 3,
     Kick = 4,
     Timeout = 5,
+    /// The connection holding the job closed (v10+).
+    Disconnect = 6,
 }
 
 fn reason_to_u8(r: StateChangeReason) -> u8 {
@@ -154,6 +157,7 @@ fn u8_to_reason(v: u8) -> StateChangeReason {
         3 => StateChangeReason::Bury,
         4 => StateChangeReason::Kick,
         5 => StateChangeReason::Timeout,
+        6 => StateChangeReason::Disconnect,
         _ => StateChangeReason::None,
     }
 }
@@ -955,6 +959,9 @@ pub fn serialize_full_job(job: &Job) -> Vec<u8> {
     if saves_buried_at(job) {
         p.ext_field(EXT_BURIED_AT, &job.buried_at.to_le_bytes());
     }
+    if job.disconnect_ct != 0 {
+        p.ext_field(EXT_DISCONNECTS, &job.disconnect_ct.to_le_bytes());
+    }
 
     p.frame(RECORD_TYPE_FULL_JOB, job.id)
 }
@@ -1256,9 +1263,16 @@ pub fn estimate_full_job_size(job: &Job) -> usize {
     let body_external = matches!(job.body, BodyRef::External(..));
     let no_tags = JobExt::default();
     let tags = job.ext.as_deref().unwrap_or(&no_tags);
-    // an extension field: id(1) + len(2) + time(8)
-    let buried_at = if saves_buried_at(job) { 11 } else { 0 };
-    estimate_full_job_size_raw(&job.tube_name, tags, job.body.len(), body_external) + buried_at
+    let mut size =
+        estimate_full_job_size_raw(&job.tube_name, tags, job.body.len(), body_external);
+    // extension fields: id(1) + len(2) + value
+    if saves_buried_at(job) {
+        size += 3 + 8;
+    }
+    if job.disconnect_ct != 0 {
+        size += 3 + 4;
+    }
+    size
 }
 
 /// Estimate full job record size without needing a Job struct.
@@ -1570,6 +1584,7 @@ fn deserialize_full_job(data: &[u8], version: u32) -> Result<(WalRecord, usize),
     // anything here.
     let mut rate_key = None;
     let mut buried_at = 0;
+    let mut disconnect_ct = 0;
     if version >= WAL_VERSION_EXT_FIELDS {
         let mut ext = PayloadReader(&payload[off..]);
         while let Some((id, value)) = ext.ext_field()? {
@@ -1578,7 +1593,8 @@ fn deserialize_full_job(data: &[u8], version: u32) -> Result<(WalRecord, usize),
                     let key = std::str::from_utf8(value).map_err(|_| WalError::InvalidData)?;
                     rate_key = Some(key.to_owned());
                 }
-                EXT_BURIED_AT => buried_at = ext_u64(value)?,
+                EXT_BURIED_AT => buried_at = u64::from_le_bytes(ext_bytes(value)?),
+                EXT_DISCONNECTS => disconnect_ct = u32::from_le_bytes(ext_bytes(value)?),
                 _ => {}
             }
         }
@@ -1632,6 +1648,7 @@ fn deserialize_full_job(data: &[u8], version: u32) -> Result<(WalRecord, usize),
     job.created_at = now.checked_sub(since_put).unwrap_or(now);
     job.reserve_ct = reserve_ct;
     job.timeout_ct = timeout_ct;
+    job.disconnect_ct = disconnect_ct;
     job.release_ct = release_ct;
     job.bury_ct = bury_ct;
     job.kick_ct = kick_ct;
@@ -1649,10 +1666,9 @@ fn deserialize_full_job(data: &[u8], version: u32) -> Result<(WalRecord, usize),
     Ok((WalRecord::FullJob(Box::new(job)), total_len))
 }
 
-/// An extension field's value, if it's a number.
-fn ext_u64(value: &[u8]) -> Result<u64, WalError> {
-    let bytes = value.try_into().map_err(|_| WalError::InvalidData)?;
-    Ok(u64::from_le_bytes(bytes))
+/// The value of an extension field that's always `N` bytes.
+fn ext_bytes<const N: usize>(value: &[u8]) -> Result<[u8; N], WalError> {
+    value.try_into().map_err(|_| WalError::InvalidData)
 }
 
 fn deserialize_state_change(data: &[u8], version: u32) -> Result<(WalRecord, usize), WalError> {
@@ -1694,7 +1710,7 @@ fn deserialize_state_change(data: &[u8], version: u32) -> Result<(WalRecord, usi
     while let Some((id, value)) = r.ext_field()? {
         // As in a `FullJob`, one it doesn't know is skipped.
         if id == STATE_CHANGE_EXT_BURIED_AT {
-            buried_at = ext_u64(value)?;
+            buried_at = u64::from_le_bytes(ext_bytes(value)?);
         }
     }
 
@@ -3135,6 +3151,9 @@ impl Wal {
                                                 StateChangeReason::Bury => job.bury_ct += 1,
                                                 StateChangeReason::Kick => job.kick_ct += 1,
                                                 StateChangeReason::Timeout => job.timeout_ct += 1,
+                                                StateChangeReason::Disconnect => {
+                                                    job.disconnect_ct += 1
+                                                }
                                                 StateChangeReason::None => {}
                                             }
 
@@ -3642,6 +3661,7 @@ mod tests {
         );
         job.reserve_ct = 3;
         job.timeout_ct = 1;
+        job.disconnect_ct = 4;
         job.release_ct = 2;
         job.bury_ct = 0;
         job.kick_ct = 1;
@@ -3669,6 +3689,7 @@ mod tests {
             assert_eq!(j.tube_name.as_ref(), "test-tube");
             assert_eq!(j.reserve_ct, 3);
             assert_eq!(j.timeout_ct, 1);
+            assert_eq!(j.disconnect_ct, 4);
             assert_eq!(j.release_ct, 2);
             assert_eq!(j.bury_ct, 0);
             assert_eq!(j.kick_ct, 1);
@@ -4046,6 +4067,7 @@ mod tests {
             assert_eq!(read(WAL_VERSION), plain);
             // Before v10 there were none to read, known or not.
             job.ext_mut().rate_key = None;
+            job.disconnect_ct = 0;
             assert_eq!(read(9), serialize_full_job(&job));
         }
     }
@@ -6266,7 +6288,15 @@ mod tests {
                 StateChangeReason::Timeout,
             )
             .unwrap();
-            // reserve #3
+            // reserve #3, lost to a disconnect
+            for (state, reason) in [
+                (JobState::Reserved, StateChangeReason::Reserve),
+                (JobState::Ready, StateChangeReason::Disconnect),
+            ] {
+                wal.write_state_change(&mut job, Some(state), 10, Duration::ZERO, 0, reason)
+                    .unwrap();
+            }
+            // reserve #4
             job.reserve_ct += 1;
             wal.write_state_change(
                 &mut job,
@@ -6299,7 +6329,7 @@ mod tests {
                 StateChangeReason::Kick,
             )
             .unwrap();
-            // reserve #4 (to bury again)
+            // reserve #5 (to bury again)
             job.reserve_ct += 1;
             wal.write_state_change(
                 &mut job,
@@ -6330,9 +6360,10 @@ mod tests {
 
             let job = jobs.get(&1).expect("job 1 should exist after replay");
             assert_eq!(job.state, JobState::Buried);
-            assert_eq!(job.reserve_ct, 4, "reserve_ct: 4 reserves");
+            assert_eq!(job.reserve_ct, 5, "reserve_ct: 5 reserves");
             assert_eq!(job.release_ct, 1, "release_ct: 1 release");
             assert_eq!(job.timeout_ct, 1, "timeout_ct: 1 timeout");
+            assert_eq!(job.disconnect_ct, 1, "disconnect_ct: 1 disconnect");
             assert_eq!(job.bury_ct, 2, "bury_ct: 2 buries");
             assert_eq!(job.kick_ct, 1, "kick_ct: 1 kick");
         }

@@ -234,6 +234,15 @@ struct TestConn {
 }
 
 impl TestConn {
+    async fn to(port: u16) -> Self {
+        let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let (read_half, writer) = stream.into_split();
+        TestConn {
+            reader: BufReader::new(read_half),
+            writer,
+        }
+    }
+
     async fn mustsend(&mut self, s: &str) {
         self.writer.write_all(s.as_bytes()).await.unwrap();
     }
@@ -1188,6 +1197,100 @@ async fn test_binlog_sigterm_flushes_wal() {
     c2.mustsend("peek 1\r\n").await;
     c2.ckresp("FOUND 1 12\r\n").await;
     c2.ckresp("sigterm-test\r\n").await;
+}
+
+/// A job's `disconnects` outlasts a restart, and the restart itself isn't one:
+/// a worker still holding the job when the server stops hasn't lost it.
+#[tokio::test]
+async fn test_binlog_disconnects_survive_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let hold_job_1 = async |port: u16| {
+        let mut c = TestConn::to(port).await;
+        c.mustsend("reserve-job 1\r\n").await;
+        c.ckresp("RESERVED 1 1\r\n").await;
+        c.ckresp("x\r\n").await;
+        c
+    };
+
+    let (mut server, port) = spawn_wal_server(dir.path()).await;
+    let mut c = TestConn::to(port).await;
+    c.mustsend("put 0 0 60 1\r\nx\r\n").await;
+    c.ckresp("INSERTED 1\r\n").await;
+    for lost in 1..=2 {
+        drop(hold_job_1(port).await);
+        until_disconnects(&mut c, lost).await;
+    }
+    let held = hold_job_1(port).await;
+    sigterm(&mut server).await;
+    drop(held);
+
+    // From its state changes, then from the record compaction rewrote it in.
+    for _ in 0..2 {
+        let (mut server, port) = spawn_wal_server(dir.path()).await;
+        let mut c = TestConn::to(port).await;
+        ck_stats(&mut c, "stats-job 1", &["disconnects: 2", "reserves: 3"]).await;
+        assert!(wal_segment_collected(dir.path(), 1).await);
+        sigterm(&mut server).await;
+    }
+}
+
+/// Wait until job 1's `disconnects` is `n`: the server hears of a closed
+/// connection a moment after the client is gone.
+async fn until_disconnects(c: &mut TestConn, n: u64) {
+    for _ in 0..100 {
+        c.mustsend("stats-job 1\r\n").await;
+        if stat(&c.read_ok_body().await, "disconnects") == n {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("job 1's disconnects never reached {n}");
+}
+
+/// The real binary serving `dir`, once it's listening, and its port. The port is
+/// only free until the server binds it, and another test's server can get there
+/// first, so check it's this one that answers.
+async fn spawn_wal_server(dir: &Path) -> (tokio::process::Child, u16) {
+    for _ in 0..5 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_tuber"))
+            .args(["server", "-l", "127.0.0.1", "-p", &port.to_string()])
+            .args(["-b", dir.to_str().unwrap(), "--max-storage-bytes", "1g"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("failed to start tuber subprocess");
+        for _ in 0..100 {
+            if child.try_wait().unwrap().is_some() {
+                break;
+            }
+            if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+                let mut c = TestConn::to(port).await;
+                c.mustsend("stats\r\n").await;
+                let pid = stat(&c.read_ok_body().await, "pid");
+                if child.id().map(u64::from) == Some(pid) {
+                    return (child, port);
+                }
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    panic!("the server never started");
+}
+
+async fn sigterm(server: &mut tokio::process::Child) {
+    let pid = server.id().expect("no child pid");
+    unsafe {
+        libc::kill(pid as i32, libc::SIGTERM);
+    }
+    tokio::time::timeout(Duration::from_secs(5), server.wait())
+        .await
+        .expect("server did not exit within 5s after SIGTERM")
+        .expect("failed to wait on child");
 }
 
 /// TOAST: when -b is set, a `toast/` subdirectory exists and bodies land in

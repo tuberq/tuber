@@ -230,7 +230,7 @@ Returns per-job statistics in YAML format.
 | `time-reserved` | Seconds this job has been reserved (0 if not reserved) |
 | `reserves` | Times this job has been reserved |
 | `timeouts` | Times this job has timed out (TTR expired) |
-| `disconnects` | Times this job was put back because the connection holding it closed (including `quit`). Not persisted: it starts again at 0 after a restart, where `timeouts` doesn't |
+| `disconnects` | Times this job was put back because the connection holding it closed (including `quit`) |
 | `releases` | Times this job has been released |
 | `buries` | Times this job has been buried |
 | `kicks` | Times this job has been kicked |

@@ -315,8 +315,7 @@ hello
   a time, say, is sent as epoch seconds or `2026-12-09T05:02:12Z`.
 - **Find fields by key, not by position.** They come in no fixed order, and
   more may be added. Ignore keys you don't know.
-- `disconnects` is kept in memory only, so it starts again at 0 when the server
-  restarts. With `-b`, the other counts and `age` survive a restart.
+- With `-b`, the counts and `age` survive a restart.
 - `delay` is the job's latest delay: the put's, or the last `release`'s. So on a
   job's first reserve, `age - delay` is how long it waited for a worker.
 

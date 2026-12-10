@@ -189,7 +189,7 @@ $ tuber job-history 48213
 ```
 
 - **Record history only once a job leaves the normal path.** Put → reserve → delete records nothing. The first timeout, disconnect, release, bury or kick gives the job a small ring in `JobExt`: the last ~8 events, each a time, the event and the connection address. The reserve that led to it is filled in from the job's current reservation. Memory grows with the number of troubled jobs, not with all jobs, and counts against `--max-jobs-size`. A ring per tube of recent events wouldn't work: on a busy tube it holds seconds of history, and the job you look up has usually been failing for an hour.
-- **In memory only**, like `disconnects`: no WAL change, and the history is gone after a restart.
+- **In memory only**: no WAL change, and the history is gone after a restart.
 - **A cheaper first step** is an INFO line for each such event, giving job id, tube, event and connection address. Today a TTR timeout is only counted (`src/server/tick.rs`). These events are rare enough to log, the lines survive restarts in the log pipeline, and they can be grepped.
 - **The reply** is a YAML list like `list-tubes`. tuber-tui could show it beside a buried job.
 

@@ -9,7 +9,7 @@ side by side:
 
 - **WAL** (`binlog.NNNNNN`) — metadata records (FullJob carrying either an
   inline body or a `BodyId` reference, StateChange for
-  delete/release/bury/kick/timeout). Replays on startup to rebuild the
+  delete/release/bury/kick/timeout/disconnect). Replays on startup to rebuild the
   in-memory job map.
 - **TOAST** (`toast/body.NNNNNN`) — append-only body segments holding raw job
   payload bytes, addressed by `BodyId`. Holds only bodies large enough to
@@ -181,8 +181,9 @@ overhead and compaction contention for small-body workloads.
 
 ### 0x02 — StateChange (v4+)
 
-Written on `delete`, `bury`, `release`, `kick`, `timeout`. Fixed-size
-payload (22 bytes in v4+; v3 was 21 bytes — see version history).
+Written on `reserve`, `delete`, `bury`, `release`, `kick`, a timeout, and
+a disconnect (v10+). Fixed-size payload (22 bytes in v4+; v3 was 21 bytes —
+see version history).
 
 ```
 +------+----------+-------------+----------------------+-----+
@@ -361,6 +362,9 @@ kind.
 | `3`   | Bury     | `bury_ct`                    |
 | `4`   | Kick     | `kick_ct`                    |
 | `5`   | Timeout  | `timeout_ct`                 |
+| `6`   | Disconnect | `disconnect_ct` (v10+)     |
+
+A reader takes a reason it doesn't know as `0`.
 
 ### option_string
 
@@ -394,6 +398,7 @@ The two record types number their fields separately. A FullJob's:
 |-----|-------------|--------------------------------------------------------|
 | `1` | `rate:` key | the key, UTF-8                                         |
 | `2` | buried at   | when the job was buried, if it still is: u64 LE, nanoseconds since the epoch |
+| `3` | disconnects | `disconnect_ct`, if not 0: u32 LE                      |
 
 A StateChange's:
 

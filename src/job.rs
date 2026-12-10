@@ -265,8 +265,6 @@ pub struct Job {
     pub reserve_ct: u32,
     pub timeout_ct: u32,
     /// Times the job was put back because the connection holding it closed.
-    /// In memory only: the WAL doesn't carry it, so it starts again at 0
-    /// after a restart.
     pub disconnect_ct: u32,
     pub release_ct: u32,
     pub bury_ct: u32,

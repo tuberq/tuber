@@ -1188,6 +1188,15 @@ impl ServerState {
                         }
                     }
                 }
+                let pri = self.job_pri(job_id);
+                self.wal_write_state_change(
+                    job_id,
+                    Some(JobState::Ready),
+                    pri,
+                    Duration::ZERO,
+                    0,
+                    StateChangeReason::Disconnect,
+                );
             }
 
             self.process_queue();
