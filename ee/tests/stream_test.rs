@@ -11,7 +11,8 @@ use tuber::ee::replication::wire::{self, FLAG_BODY_MISSING, Frame};
 use tuber::ee::replication::{StreamLost, StreamReceiver, TeeFrame, stream_channel};
 use tuber::job::{BodyId, BodyRef, Job, JobState};
 use tuber::wal::{
-    Position, ScheduleRecord, StateChangeReason, StoredSetting, Wal, WalConfig, WalRecord,
+    Position, ScheduleRecord, StateChange, StateChangeReason, StoredSetting, Wal, WalConfig,
+    WalRecord,
 };
 
 fn make_job(id: u64, body_id: BodyId) -> Job {
@@ -113,13 +114,13 @@ fn tee_to_wire_roundtrip() {
     match frame {
         Frame::Record {
             record:
-                WalRecord::StateChange {
+                WalRecord::StateChange(StateChange {
                     job_id,
                     new_state,
                     new_priority,
                     reason,
                     ..
-                },
+                }),
             ..
         } => {
             assert_eq!(job_id, 1);

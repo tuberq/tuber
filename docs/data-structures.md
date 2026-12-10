@@ -112,7 +112,6 @@ pub struct Tube {
     pub watching_ct: u32,
     pub pause: Duration,
     pub unpause_at: Option<Instant>,
-    pub pause_record: Option<RecordRef>, // its WAL record
 }
 ```
 

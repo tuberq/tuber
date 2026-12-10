@@ -68,6 +68,9 @@ impl ServerState {
             {
                 tube.pause = Duration::ZERO;
                 tube.unpause_at = None;
+                if let Some(wal) = self.wal.as_mut() {
+                    wal.end_pause(&tube.name);
+                }
             }
         }
 
@@ -277,60 +280,17 @@ impl ServerState {
             }
 
             // And settings: con: limits, rate: intervals and tube pauses.
-            let in_target = |r: Option<RecordRef>| r.is_some_and(|r| r.seq == target_seq);
-            let limits: Vec<(String, Option<RecordRef>)> = self
-                .cons
-                .iter()
-                .filter(|(_, k)| in_target(k.limit_record))
-                .map(|(key, k)| (key.clone(), k.limit_record))
-                .take(count)
-                .collect();
-            let intervals: Vec<(String, Option<RecordRef>)> = self
-                .rates
-                .iter()
-                .filter(|(_, k)| in_target(k.record))
-                .map(|(key, k)| (key.clone(), k.record))
-                .take(count)
-                .collect();
-            let pauses: Vec<String> = self
-                .tubes
-                .iter()
-                .filter(|(_, t)| in_target(t.pause_record) && t.is_paused())
-                .map(|(name, _)| name.clone())
-                .take(count)
-                .collect();
-            let op = "compaction setting write";
-            for (key, record) in limits {
-                self.record_con_limit(op, &key, record);
-                let Some(wal) = self.wal.as_mut() else { break };
-                wal.record_migration();
-            }
-            for (key, record) in intervals {
-                self.record_rate_interval(op, &key, record);
-                let Some(wal) = self.wal.as_mut() else { break };
-                wal.record_migration();
-            }
-            for tube_name in pauses {
-                self.record_tube_pause(op, &tube_name);
-                let Some(wal) = self.wal.as_mut() else { break };
-                wal.record_migration();
+            if let Some(wal) = self.wal.as_mut()
+                && let Err(e) = wal.migrate_settings(target_seq, count)
+            {
+                self.fail_wal("compaction setting write", e);
             }
         }
 
-        let wal = &mut self.wal;
-        self.tubes.retain(|name, tube| {
-            // A pause that's over needs no record to say so: replay ignores
-            // it.
-            if tube.pause_record.is_some()
-                && !tube.is_paused()
-                && let (Some(record), Some(wal)) = (tube.pause_record.take(), wal.as_mut())
-            {
-                wal.release_record(record);
-            }
-            // New connections default to "use default" + "watch default", so
-            // always keep it
-            name == "default" || !tube.is_idle()
-        });
+        // New connections default to "use default" + "watch default", so
+        // always keep it
+        self.tubes
+            .retain(|name, tube| name == "default" || !tube.is_idle());
 
         if now >= self.shrink_check_at {
             self.shrink_check_at = now + SHRINK_CHECK_INTERVAL;
@@ -340,17 +300,20 @@ impl ServerState {
 
     /// Restore the settings a WAL replay found: `con:` limits, `rate:`
     /// intervals and pauses.
-    pub(super) fn restore_settings(&mut self, settings: Vec<(StoredSetting, RecordRef)>) {
-        for (setting, record) in settings {
-            match setting {
+    pub(super) fn restore_settings<'a>(
+        &mut self,
+        settings: impl Iterator<Item = &'a StoredSetting>,
+    ) {
+        for setting in settings {
+            match setting.clone() {
                 StoredSetting::ConLimit {
                     key,
                     limit: Some(limit),
-                } => self.cons.restore_limit(key, limit, record),
+                } => self.cons.restore_limit(key, limit),
                 StoredSetting::RateInterval {
                     key,
                     interval: Some(interval),
-                } => self.rates.restore(key, interval, record),
+                } => self.rates.restore(key, interval),
                 StoredSetting::TubePause {
                     tube: tube_name,
                     pause: Some(pause),
@@ -361,10 +324,9 @@ impl ServerState {
                         tube.pause = pause.length;
                         tube.unpause_at =
                             Some(Instant::now() + Duration::try_from(left).unwrap_or_default());
-                        tube.pause_record = Some(record);
                     }
                 }
-                // Replay returns none of these.
+                // These aren't in force, so the WAL keeps none.
                 StoredSetting::ConLimit { limit: None, .. }
                 | StoredSetting::RateInterval { interval: None, .. }
                 | StoredSetting::TubePause { pause: None, .. }

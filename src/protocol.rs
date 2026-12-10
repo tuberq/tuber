@@ -14,11 +14,7 @@ pub enum Command {
         delay: u32,
         ttr: u32,
         bytes: u32,
-        idempotency_key: Option<(String, u32)>,
-        group: Option<String>,
-        after_group: Option<String>,
-        concurrency_key: Option<(String, u32)>,
-        rate_key: Option<String>,
+        ext: JobExt,
     },
     Use {
         tube: String,
@@ -650,7 +646,7 @@ fn parse_tag(tags: &mut JobExt, part: &str) -> Result<bool, Response> {
         if !is_valid_key(val) {
             return Err(Response::BadFormat);
         }
-        once(&mut tags.rate_key, val.to_string())?;
+        once(&mut tags.rate_key, val.into())?;
     } else {
         return Ok(false);
     }
@@ -716,11 +712,7 @@ fn parse_put(rest: &str) -> Result<Command, Response> {
         delay,
         ttr,
         bytes,
-        idempotency_key: tags.idempotency_key,
-        group: tags.group,
-        after_group: tags.after_group,
-        concurrency_key: tags.concurrency_key,
-        rate_key: tags.rate_key,
+        ext: tags,
     })
 }
 
@@ -1270,11 +1262,7 @@ mod tests {
             delay,
             ttr,
             bytes,
-            idempotency_key: None,
-            group: None,
-            after_group: None,
-            concurrency_key: None,
-            rate_key: None,
+            ext: JobExt::default(),
         }
     }
 
@@ -1308,11 +1296,10 @@ mod tests {
                 delay: 0,
                 ttr: 10,
                 bytes: 5,
-                idempotency_key: Some(("abc123".into(), 0)),
-                group: None,
-                after_group: None,
-                concurrency_key: None,
-                rate_key: None,
+                ext: JobExt {
+                    idempotency_key: Some(("abc123".into(), 0)),
+                    ..Default::default()
+                },
             }
         );
     }
@@ -1326,11 +1313,13 @@ mod tests {
                 delay: 0,
                 ttr: 10,
                 bytes: 5,
-                idempotency_key: Some(("k1".into(), 0)),
-                group: Some("g1".into()),
-                after_group: Some("g0".into()),
-                concurrency_key: Some(("c1".into(), 1)),
-                rate_key: None,
+                ext: JobExt {
+                    idempotency_key: Some(("k1".into(), 0)),
+                    group: Some("g1".into()),
+                    after_group: Some("g0".into()),
+                    concurrency_key: Some(("c1".into(), 1)),
+                    ..Default::default()
+                },
             }
         );
     }
@@ -1344,11 +1333,11 @@ mod tests {
                 delay: 0,
                 ttr: 10,
                 bytes: 5,
-                idempotency_key: Some(("k1".into(), 0)),
-                group: None,
-                after_group: None,
-                concurrency_key: Some(("c1".into(), 1)),
-                rate_key: None,
+                ext: JobExt {
+                    idempotency_key: Some(("k1".into(), 0)),
+                    concurrency_key: Some(("c1".into(), 1)),
+                    ..Default::default()
+                },
             }
         );
     }
@@ -1747,11 +1736,10 @@ mod tests {
                 delay: 0,
                 ttr: 10,
                 bytes: 5,
-                idempotency_key: None,
-                group: None,
-                after_group: None,
-                concurrency_key: Some(("api".into(), 5)),
-                rate_key: None,
+                ext: JobExt {
+                    concurrency_key: Some(("api".into(), 5)),
+                    ..Default::default()
+                },
             }
         );
     }
@@ -1765,11 +1753,10 @@ mod tests {
                 delay: 0,
                 ttr: 10,
                 bytes: 5,
-                idempotency_key: None,
-                group: None,
-                after_group: None,
-                concurrency_key: Some(("mykey".into(), 1)),
-                rate_key: None,
+                ext: JobExt {
+                    concurrency_key: Some(("mykey".into(), 1)),
+                    ..Default::default()
+                },
             }
         );
     }
@@ -1793,11 +1780,10 @@ mod tests {
                 delay: 0,
                 ttr: 10,
                 bytes: 5,
-                idempotency_key: None,
-                group: None,
-                after_group: None,
-                concurrency_key: Some(("api".into(), 1)),
-                rate_key: None,
+                ext: JobExt {
+                    concurrency_key: Some(("api".into(), 1)),
+                    ..Default::default()
+                },
             }
         );
     }
@@ -1811,11 +1797,10 @@ mod tests {
                 delay: 0,
                 ttr: 10,
                 bytes: 5,
-                idempotency_key: Some(("key".into(), 60)),
-                group: None,
-                after_group: None,
-                concurrency_key: None,
-                rate_key: None,
+                ext: JobExt {
+                    idempotency_key: Some(("key".into(), 60)),
+                    ..Default::default()
+                },
             }
         );
     }
@@ -1829,11 +1814,10 @@ mod tests {
                 delay: 0,
                 ttr: 10,
                 bytes: 5,
-                idempotency_key: Some(("key".into(), 0)),
-                group: None,
-                after_group: None,
-                concurrency_key: None,
-                rate_key: None,
+                ext: JobExt {
+                    idempotency_key: Some(("key".into(), 0)),
+                    ..Default::default()
+                },
             }
         );
     }

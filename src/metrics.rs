@@ -734,7 +734,11 @@ async fn rate_metrics(client: &mut TuberClient, out: &mut String) -> io::Result<
             "interval",
             "The rate: key's interval between starts",
         ),
-        ("tuber_rate_ready_jobs", "ready", "The rate: key's ready jobs"),
+        (
+            "tuber_rate_ready_jobs",
+            "ready",
+            "The rate: key's ready jobs",
+        ),
     ];
     key_metrics(&families, &stats, out);
     Ok(())

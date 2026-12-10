@@ -16,7 +16,6 @@ use std::time::{Duration, Instant};
 
 use crate::con::{Expect, MAX_SETTINGS};
 use crate::job::Job;
-use crate::wal::RecordRef;
 
 /// A parsed `rate-set`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,9 +44,6 @@ pub struct RateKey {
     pub ready: u32,
     /// At least this long between starts.
     pub interval: Option<Duration>,
-    /// The interval's WAL record, which holds a reference on its segment.
-    /// `None` without persistence.
-    pub record: Option<RecordRef>,
     /// When the key's last job was reserved, kept while it has an interval.
     last_start: Option<Instant>,
 }
@@ -124,7 +120,7 @@ impl RateKeys {
         let Some(key) = job.rate_key() else {
             return;
         };
-        match self.keys.get_mut(key.as_str()) {
+        match self.keys.get_mut(key) {
             Some(k) if add => k.ready += 1,
             Some(k) => {
                 k.ready = k.ready.saturating_sub(1);
@@ -132,7 +128,7 @@ impl RateKeys {
             }
             None if add => {
                 self.keys.insert(
-                    key.clone(),
+                    key.to_owned(),
                     RateKey {
                         ready: 1,
                         ..RateKey::default()
@@ -159,12 +155,7 @@ impl RateKeys {
     /// Apply a `rate-set`.
     pub fn set(&mut self, rs: &RateSet) -> SetOutcome {
         let current = self.interval(&rs.key);
-        let as_expected = match rs.if_interval {
-            None => true,
-            Some(Expect::Unset) => current.is_none(),
-            Some(Expect::Is(d)) => current == Some(d),
-        };
-        if !as_expected {
+        if rs.if_interval.is_some_and(|want| want != current.into()) {
             return SetOutcome::Changed(current.unwrap_or_default());
         }
         if current.is_none() && rs.interval.is_some() && self.with_interval >= MAX_SETTINGS {
@@ -175,16 +166,8 @@ impl RateKeys {
     }
 
     /// Set `key`'s interval to one the WAL held at startup.
-    pub fn restore(&mut self, key: String, interval: Duration, record: RecordRef) {
-        self.set_interval(key.clone(), Some(interval));
-        self.set_record(&key, Some(record));
-    }
-
-    /// Note the WAL record that holds `key`'s interval.
-    pub fn set_record(&mut self, key: &str, record: Option<RecordRef>) {
-        if let Some(k) = self.keys.get_mut(key) {
-            k.record = record;
-        }
+    pub fn restore(&mut self, key: String, interval: Duration) {
+        self.set_interval(key, Some(interval));
     }
 
     fn set_interval(&mut self, key: String, interval: Option<Duration>) {

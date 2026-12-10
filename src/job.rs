@@ -3,6 +3,8 @@ use std::time::Duration;
 use std::time::Instant;
 use std::time::SystemTime;
 
+use crate::wal::StateChangeReason;
+
 pub const MAX_TUBE_NAME_LEN: usize = 200;
 pub const URGENT_THRESHOLD: u32 = 1024;
 /// Default per-job body cap. Raised from beanstalkd's 65535 once bodies
@@ -182,7 +184,8 @@ pub struct JobExt {
     pub group: Option<String>,
     pub after_group: Option<String>,
     pub concurrency_key: Option<(String, u32)>,
-    pub rate_key: Option<String>,
+    /// A `Box<str>`, as every job with any tag pays for this field.
+    pub rate_key: Option<Box<str>>,
 }
 
 /// The tags as a put line would carry them, defaults left out.
@@ -244,7 +247,7 @@ pub struct Job {
 
     // Future feature extension fields
     /// Rarely-used extension keys (`idp:`/`grp:`/`aft:`/`con:`/`rate:` put tags),
-    /// boxed so the common untagged job pays 8 bytes instead of 112.
+    /// boxed so the common untagged job pays 8 bytes instead of 128.
     /// `Job` lives by value in the server's job table, so its inline size
     /// multiplies across every slot (including empty ones); keep cold,
     /// mostly-absent fields behind a pointer.
@@ -289,6 +292,35 @@ pub struct Job {
 }
 
 impl Job {
+    /// Count a change to `state` for `reason` in the job's counters. The server
+    /// calls it as it journals a change (`ServerState::record_state_change`)
+    /// and replay as it reads one back, so a restart leaves the counts as they
+    /// were.
+    pub fn count_change(&mut self, state: JobState, reason: StateChangeReason) {
+        match reason {
+            StateChangeReason::None => {}
+            StateChangeReason::Reserve => self.reserve_ct += 1,
+            StateChangeReason::Release => self.release_ct += 1,
+            StateChangeReason::Bury => self.bury_ct += 1,
+            StateChangeReason::Kick => self.kick_ct += 1,
+            StateChangeReason::Timeout => self.timeout_ct += 1,
+            StateChangeReason::Disconnect => self.disconnect_ct += 1,
+        }
+        match reason {
+            StateChangeReason::None | StateChangeReason::Reserve => {}
+            StateChangeReason::Release | StateChangeReason::Bury | StateChangeReason::Kick => {
+                self.loss_streak = 0;
+            }
+            StateChangeReason::Timeout | StateChangeReason::Disconnect => {
+                self.loss_streak = self.loss_streak.saturating_add(1);
+                // One loss too many in a row (`LossPolicy`).
+                if state == JobState::Buried {
+                    self.bury_ct += 1;
+                }
+            }
+        }
+    }
+
     pub fn new(
         id: u64,
         priority: u32,
@@ -349,8 +381,9 @@ impl Job {
     /// a field by its key. `docs/protocol.md` promises that no key holds a
     /// space or `=`, no value a space, and that the order isn't fixed: a field
     /// added here must keep to that. `con` is the job's `con:` limit and
-    /// interval in force (`ServerState::con_in_force`), which the key's
-    /// settings decide, not the job.
+    /// interval in force (`ServerState::con_in_force`), and `rate` its `rate:`
+    /// interval (`rate_in_force`), which the keys' settings decide, not the
+    /// job.
     pub fn reserve_meta(&self, now: Instant, con: (u32, Duration), rate: Duration) -> String {
         use std::fmt::Write;
         let mut meta = String::with_capacity(128);
@@ -412,8 +445,8 @@ impl Job {
         self.ext.as_ref().and_then(|e| e.concurrency_key.as_ref())
     }
 
-    pub fn rate_key(&self) -> Option<&String> {
-        self.ext.as_ref().and_then(|e| e.rate_key.as_ref())
+    pub fn rate_key(&self) -> Option<&str> {
+        self.ext.as_ref().and_then(|e| e.rate_key.as_deref())
     }
 
     /// Mutable access to the extension keys, allocating the box on first

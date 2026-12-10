@@ -13,7 +13,6 @@ use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::time::{Duration, Instant};
 
 use crate::job::Job;
-use crate::wal::RecordRef;
 
 /// Most keys with settings. Bounds the table `list-cons` walks.
 pub const MAX_SETTINGS: usize = 10_000;
@@ -79,9 +78,6 @@ pub struct ConKey {
     pub declared: BTreeMap<u32, u32>,
     /// `con-set`'s limit, overriding `declared` both ways. 0 pauses the key.
     pub limit: Option<u32>,
-    /// The limit's WAL record, which holds a reference on its segment.
-    /// `None` without persistence.
-    pub limit_record: Option<RecordRef>,
     /// `con-set`'s interval: at least this long between starts.
     pub interval: Option<Duration>,
     /// When the key's last job was reserved, kept while it has an interval.
@@ -339,20 +335,12 @@ impl ConKeys {
     }
 
     /// Set `key`'s limit to one the WAL held at startup.
-    pub fn restore_limit(&mut self, key: String, limit: u32, record: RecordRef) {
+    pub fn restore_limit(&mut self, key: String, limit: u32) {
         let k = self.keys.entry(key).or_default();
         if !k.has_settings() {
             self.with_settings += 1;
         }
         k.limit = Some(limit);
-        k.limit_record = Some(record);
-    }
-
-    /// Note the WAL record that holds `key`'s limit.
-    pub fn set_limit_record(&mut self, key: &str, record: Option<RecordRef>) {
-        if let Some(k) = self.keys.get_mut(key) {
-            k.limit_record = record;
-        }
     }
 
     /// When the soonest interval ends, if any key is waiting one out.

@@ -41,10 +41,9 @@ impl LossPolicy {
         if losses < 2 {
             return Some(Duration::ZERO);
         }
-        let doublings = 1u32.checked_shl(losses - 2).unwrap_or(u32::MAX);
         let delay = self
             .delay
-            .saturating_mul(doublings)
+            .saturating_mul(2u32.saturating_pow(losses - 2))
             .min(Duration::from_secs(MAX_LOSS_DELAY_SECS));
         Some(delay * (800 + (random % 401) as u32) / 1000)
     }
@@ -56,31 +55,20 @@ impl ServerState {
     pub(super) fn lose_job(&mut self, job_id: u64, reason: StateChangeReason) {
         self.release_concurrency_key(job_id);
         let random = self.next_rng();
-        let timed_out = reason == StateChangeReason::Timeout;
-        let Some(job) = self.jobs.get_mut(&job_id) else {
+        let Some(job) = self.jobs.get(&job_id) else {
             return;
         };
-        job.loss_streak = job.loss_streak.saturating_add(1);
-        if timed_out {
-            job.timeout_ct += 1;
-        } else {
-            job.disconnect_ct += 1;
-        }
-        job.reserver_id = None;
-        job.reserved_at = None;
-        job.deadline_at = None;
-        let (tube_name, pri, losses) = (job.tube_name.clone(), job.priority, job.loss_streak);
-        let delay = self.loss_policy.delay_after(losses, random);
+        let tube_name = job.tube_name.clone();
+        let losses = job.loss_streak.saturating_add(1);
 
-        // See cmd_release: never let a missing tube strand the job.
+        // See requeue_job: never let a missing tube strand the job.
         self.ensure_tube(&tube_name);
-        let (Some(job), Some(tube)) = (self.jobs.get_mut(&job_id), self.tubes.get_mut(&*tube_name))
-        else {
+        let Some(tube) = self.tubes.get_mut(&*tube_name) else {
             return;
         };
         self.stats.reserved_ct = self.stats.reserved_ct.saturating_sub(1);
         tube.stat.reserved_ct = tube.stat.reserved_ct.saturating_sub(1);
-        if timed_out {
+        if reason == StateChangeReason::Timeout {
             self.stats.timeout_ct += 1;
             tube.stat.total_timeout_ct += 1;
         } else {
@@ -88,33 +76,16 @@ impl ServerState {
             tube.stat.total_disconnect_ct += 1;
         }
 
-        let Some(delay) = delay else {
-            self.stats.loss_bury_ct += 1;
-            tube.stat.total_loss_bury_ct += 1;
-            tracing::warn!(
-                "job {job_id} in tube '{tube_name}' was lost {losses} times in a row; burying it"
-            );
-            self.bury_job(job_id, reason);
-            return;
-        };
-
-        let state = if delay.is_zero() {
-            Self::set_job_state(&mut self.cons, &mut self.rates, job, JobState::Ready);
-            tube.ready.insert(job);
-            self.ready_ct += 1;
-            if pri < URGENT_THRESHOLD {
-                self.stats.urgent_ct += 1;
-                tube.stat.urgent_ct += 1;
+        match self.loss_policy.delay_after(losses, random) {
+            Some(delay) => self.requeue_job(job_id, delay, reason),
+            None => {
+                self.stats.loss_bury_ct += 1;
+                tube.stat.total_loss_bury_ct += 1;
+                tracing::warn!(
+                    "job {job_id} in tube '{tube_name}' was lost {losses} times in a row; burying it"
+                );
+                self.bury_job(job_id, reason);
             }
-            JobState::Ready
-        } else {
-            let due = Instant::now() + delay;
-            Self::set_job_state(&mut self.cons, &mut self.rates, job, JobState::Delayed);
-            job.delay = delay;
-            job.deadline_at = Some(due);
-            tube.delay.insert((due, job_id), job_id);
-            JobState::Delayed
-        };
-        self.wal_write_state_change(job_id, Some(state), pri, delay, 0, reason);
+        }
     }
 }

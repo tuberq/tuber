@@ -150,28 +150,7 @@ pub fn serialize_for_wire(
             // pre-TOAST records surfaced by a catch-up scan).
             _ => (serialize_full_job(job), 0),
         },
-        WalRecord::StateChange {
-            job_id,
-            new_state,
-            new_priority,
-            new_delay_nanos,
-            expiry_epoch_secs,
-            reason,
-            change_epoch_secs,
-            buried_at,
-        } => (
-            serialize_state_change(
-                *job_id,
-                *new_state,
-                *new_priority,
-                *new_delay_nanos,
-                *expiry_epoch_secs,
-                *reason,
-                *change_epoch_secs,
-                *buried_at,
-            ),
-            0,
-        ),
+        WalRecord::StateChange(change) => (serialize_state_change(change), 0),
         WalRecord::Tombstone {
             job_id,
             tube,

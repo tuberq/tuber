@@ -6,16 +6,12 @@ use crate::rate::{RateSet, SetOutcome};
 
 impl ServerState {
     pub(super) fn cmd_rate_set(&mut self, rs: &RateSet) -> Response {
-        // Noted first: clearing a key's interval can drop its entry.
-        let (old_interval, old_record) = match self.rates.get(&rs.key) {
-            Some(k) => (k.interval, k.record),
-            None => (None, None),
-        };
         match self.rates.set(rs) {
             SetOutcome::Set(interval) => {
-                if rs.interval != old_interval {
-                    self.record_rate_interval("rate-set write", &rs.key, old_record);
-                }
+                self.record_setting(&StoredSetting::RateInterval {
+                    key: rs.key.clone(),
+                    interval: rs.interval,
+                });
                 // A shorter or cleared interval can let a parked reserve
                 // start now.
                 self.process_queue();
@@ -30,18 +26,6 @@ impl ServerState {
             },
             SetOutcome::Full => Response::OutOfMemory,
         }
-    }
-
-    /// Persist `key`'s interval as it now stands, releasing `old`, the record
-    /// it supersedes. `op` names the write if it fails.
-    pub(super) fn record_rate_interval(&mut self, op: &str, key: &str, old: Option<RecordRef>) {
-        let setting = StoredSetting::RateInterval {
-            key: key.to_owned(),
-            interval: self.rates.interval(key),
-        };
-        let record = self.record_setting(op, &setting);
-        self.rates.set_record(key, record);
-        self.release_wal_record(old);
     }
 
     pub(super) fn cmd_stats_rate(&self, key: &str) -> Response {

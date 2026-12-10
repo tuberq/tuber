@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -199,8 +199,9 @@ pub struct ReadyQueue {
     /// The best job of each pair of keys, ordered by its `rate:` key, or none,
     /// and then ready key.
     con_heads: BTreeSet<(Option<Arc<str>>, ReadyKey)>,
-    /// The best job of each `rate:` key, and of the jobs without one.
-    rate_heads: BTreeSet<ReadyKey>,
+    /// The best job of each `rate:` key, and of the jobs without one, with the
+    /// key: a reserve checks it for every blocked one it passes.
+    rate_heads: BTreeMap<ReadyKey, Option<Arc<str>>>,
 }
 
 impl ReadyQueue {
@@ -234,7 +235,7 @@ impl ReadyQueue {
 
     /// The best ready job, blocked or not: what `peek-ready` shows.
     pub fn peek(&self) -> Option<(ReadyKey, u64)> {
-        let keyed = self.rate_heads.first().map(|&rk| (rk, rk.1));
+        let keyed = self.rate_heads.keys().next().map(|&rk| (rk, rk.1));
         self.free.peek().copied().into_iter().chain(keyed).min()
     }
 
@@ -243,7 +244,7 @@ impl ReadyQueue {
     pub fn insert(&mut self, job: &Job) {
         let (rk, id) = (job.ready_key(), job.id);
         let con = job.concurrency_key().map(|(key, _)| key.as_str());
-        let rate = job.rate_key().map(String::as_str);
+        let rate = job.rate_key();
         if self.entry_of.contains_key(&id) {
             return;
         }
@@ -284,25 +285,25 @@ impl ReadyQueue {
         *self = Self::default();
     }
 
-    /// The best job that neither of its keys blocks. `con_blocked` and
-    /// `rate_blocked` are asked about the key of the job given, and only
-    /// about the heads ahead of the best job found so far.
+    /// The best job that neither of its keys blocks. `con_blocked` is asked
+    /// about the `con:` key of the job given and `rate_blocked` about the
+    /// `rate:` key given, and only for the heads ahead of the best job found
+    /// so far.
     pub fn best_unblocked(
         &self,
         con_blocked: impl Fn(u64) -> bool,
-        rate_blocked: impl Fn(u64) -> bool,
+        rate_blocked: impl Fn(&str) -> bool,
     ) -> Option<(ReadyKey, u64)> {
         let mut best = self.free.peek().map(|&(rk, _)| rk);
         let ahead = |rk: ReadyKey, best: Option<ReadyKey>| best.is_none_or(|b| rk < b);
-        for &head in &self.rate_heads {
+        for (&head, rate) in &self.rate_heads {
             if !ahead(head, best) {
                 break;
             }
-            if rate_blocked(head.1) {
+            if rate.as_deref().is_some_and(&rate_blocked) {
                 continue;
             }
             // The group's pairs of keys, the one with the best job first.
-            let rate = &self.entry_of[&head.1].0.0;
             let unblocked = self
                 .con_heads
                 .range((rate.clone(), head)..)
@@ -348,7 +349,7 @@ impl ReadyQueue {
                 self.rate_heads.remove(&was);
             }
             if let Some(is) = is {
-                self.rate_heads.insert(is);
+                self.rate_heads.insert(is, rate.clone());
             }
         }
     }
@@ -374,7 +375,7 @@ impl ReadyQueue {
         }
         let want: BTreeSet<_> = pairs.iter().map(|(p, rk)| (p.0.clone(), *rk)).collect();
         assert_eq!(self.con_heads, want, "con_heads are not each pair's best");
-        let want: BTreeSet<_> = rates.values().copied().collect();
+        let want: BTreeMap<_, _> = rates.iter().map(|(&r, &rk)| (rk, r.clone())).collect();
         assert_eq!(self.rate_heads, want, "rate_heads are not each key's best");
     }
 }
@@ -406,9 +407,6 @@ pub struct Tube {
     pub watching_ct: u32,
     pub pause: Duration,
     pub unpause_at: Option<Instant>,
-    /// The pause's WAL record, which holds a reference on its segment until
-    /// the pause ends. `None` without persistence.
-    pub pause_record: Option<crate::wal::RecordRef>,
     /// The parked reserves watching this tube, by arrival (`seq`), so the
     /// first is the one a job here should go to.
     pub waiters: BTreeSet<u64>,
@@ -428,7 +426,6 @@ impl Tube {
             watching_ct: 0,
             pause: Duration::ZERO,
             unpause_at: None,
-            pause_record: None,
             waiters: BTreeSet::new(),
         }
     }
@@ -489,8 +486,8 @@ impl Tube {
     /// nothing unbounded — `unpause_at` expires on its own, and the next
     /// tick reaps the tube then. Deliberate divergence from beanstalkd,
     /// which frees the tube on its refcount without consulting the pause.
-    /// Checked last so the clock read only happens for a tube that is
-    /// otherwise idle.
+    /// One that has run out counts until the tick sweeps it, which lets its
+    /// WAL record go.
     pub fn is_idle(&self) -> bool {
         self.ready.is_empty()
             && self.delay.is_empty()
@@ -502,7 +499,7 @@ impl Tube {
             && self.idempotency_cooldowns.is_empty()
             && self.using_ct == 0
             && self.watching_ct == 0
-            && !self.is_paused()
+            && self.unpause_at.is_none()
     }
 }
 
@@ -642,7 +639,7 @@ mod tests {
         );
         job.set_ext(JobExt {
             concurrency_key: con.map(|key| (key.to_string(), 1)),
-            rate_key: rate.map(str::to_string),
+            rate_key: rate.map(Into::into),
             ..Default::default()
         });
         job
@@ -716,7 +713,7 @@ mod tests {
             asked.set(asked.get() + 1);
             id <= 1000
         };
-        let free = |_| false;
+        let free = |_: &str| false;
         assert_eq!(q.best_unblocked(blocked, free), Some(((0, 1001), 1001)));
         assert_eq!(asked.get(), 2, "a's head, then b's head: not a's backlog");
 
@@ -748,18 +745,18 @@ mod tests {
 
         let asked = std::cell::RefCell::new(Vec::new());
         let con_blocked = |id: u64| {
-            asked.borrow_mut().push(id);
+            asked.borrow_mut().push(id.to_string());
             [1001, 1002].contains(&id)
         };
-        let rate_blocked = |id: u64| {
-            asked.borrow_mut().push(id);
-            id <= 1000
+        let rate_blocked = |key: &str| {
+            asked.borrow_mut().push(key.to_string());
+            key == "shopify"
         };
         let best = q.best_unblocked(con_blocked, rate_blocked);
         assert_eq!(best, Some(((2, 1003), 1003)));
-        // shopify's head; stripe's, then its con: keys' heads; and the head
-        // of the jobs with no rate: key.
-        assert_eq!(asked.take(), [1, 1001, 1001, 1003, 1002, 1002]);
+        // shopify; stripe, then its con: keys' heads; and the head of the jobs
+        // with no rate: key.
+        assert_eq!(asked.take(), ["shopify", "stripe", "1001", "1003", "1002"]);
 
         // The groups' heads follow their best job as it comes and goes.
         assert_eq!(q.peek(), Some(((0, 1), 1)));
@@ -824,9 +821,14 @@ mod tests {
         t.unpause_at = Some(Instant::now() + Duration::from_secs(60));
         assert!(!t.is_idle(), "a live pause holds a drained tube open");
 
-        // An expired pause must not pin the tube forever.
+        // One that's over holds it only until the tick sweeps it.
         t.unpause_at = Some(Instant::now() - Duration::from_secs(1));
         assert!(!t.is_paused());
-        assert!(t.is_idle(), "expired pause releases the tube to the reaper");
+        assert!(!t.is_idle());
+        t.unpause_at = None;
+        assert!(
+            t.is_idle(),
+            "an ended pause releases the tube to the reaper"
+        );
     }
 }

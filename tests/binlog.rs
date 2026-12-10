@@ -419,7 +419,8 @@ async fn test_binlog_a_raised_buried_job_keeps_its_place() {
     let srv = TestServer::start_with_wal(dir.path()).await;
     let mut c = srv.connect().await;
     for id in 1..=3 {
-        c.mustsend(&format!("put 10 0 60 1 idp:k{id}\r\nx\r\n")).await;
+        c.mustsend(&format!("put 10 0 60 1 idp:k{id}\r\nx\r\n"))
+            .await;
         c.ckresp(&format!("INSERTED {id}\r\n")).await;
         c.mustsend(&format!("reserve-job {id}\r\n")).await;
         c.ckresp(&format!("RESERVED {id} 1\r\n")).await;
@@ -2946,7 +2947,7 @@ async fn test_flush_tube_cooldowns_stay_cleared_after_a_restart() {
 /// deleted, its delete record carrying the cooldown's expiry.
 fn write_v7_wal_with_cooldown(dir: &Path, id: u64) {
     use tuber::job::{Job, JobExt};
-    use tuber::wal::{StateChangeReason, serialize_full_job, serialize_state_change};
+    use tuber::wal::{StateChange, serialize_full_job, serialize_state_change};
     let mut job = Job::new(
         id,
         0,
@@ -2968,16 +2969,11 @@ fn write_v7_wal_with_cooldown(dir: &Path, id: u64) {
     file.extend_from_slice(&7u32.to_le_bytes());
     file.extend_from_slice(&0u32.to_le_bytes());
     file.extend_from_slice(&serialize_full_job(&job));
-    file.extend_from_slice(&serialize_state_change(
-        id,
-        None,
-        0,
-        0,
-        expiry,
-        StateChangeReason::None,
-        0,
-        0,
-    ));
+    file.extend_from_slice(&serialize_state_change(&StateChange {
+        job_id: id,
+        expiry_epoch_secs: expiry,
+        ..StateChange::default()
+    }));
     std::fs::create_dir_all(dir).unwrap();
     std::fs::write(dir.join("binlog.000001"), file).unwrap();
 }
@@ -3680,7 +3676,11 @@ async fn ck_wal_v9_fixture(c: &mut TestConn) {
     let big = "B".repeat(1000);
     let buried = ["state: buried", "pri: 61", "reserves: 1", "buries: 1"];
     let jobs: [(u64, &str, &[&str]); 11] = [
-        (1, "plain", &["tube: \"plain\"", "state: ready", "pri: 10", "ttr: 60"]),
+        (
+            1,
+            "plain",
+            &["tube: \"plain\"", "state: ready", "pri: 10", "ttr: 60"],
+        ),
         (
             2,
             "tagged",
@@ -3712,7 +3712,15 @@ async fn ck_wal_v9_fixture(c: &mut TestConn) {
             ],
         ),
         (12, "parked", &["state: delayed", "pri: 81", "releases: 1"]),
-        (13, "fired", &["tube: \"cron\"", "state: ready", "concurrency-key: \"cron\""]),
+        (
+            13,
+            "fired",
+            &[
+                "tube: \"cron\"",
+                "state: ready",
+                "concurrency-key: \"cron\"",
+            ],
+        ),
         (14, "second", &["state: ready", "pri: 100"]),
     ];
     for (id, body, stats) in jobs {
@@ -3727,13 +3735,13 @@ async fn ck_wal_v9_fixture(c: &mut TestConn) {
     for id in [5, 12] {
         c.mustsend(&format!("stats-job {id}\r\n")).await;
         let stats = c.read_ok_body().await;
-        let left = stats.lines().find_map(|l| l.strip_prefix("time-left: "));
-        assert!(left.unwrap().parse::<u64>().unwrap() > 1_000_000_000, "{stats}");
+        assert!(stat(&stats, "time-left") > 1_000_000_000, "{stats}");
     }
     // The cooldown.
     c.mustsend("use gone\r\n").await;
     c.ckresp("USING gone\r\n").await;
-    c.mustsend("put 0 0 60 4 idp:paid-9:4000000000\r\npaid\r\n").await;
+    c.mustsend("put 0 0 60 4 idp:paid-9:4000000000\r\npaid\r\n")
+        .await;
     c.ckresp("INSERTED 9 DELETED\r\n").await;
     ck_stats(
         c,
@@ -3783,10 +3791,7 @@ async fn test_a_v9_wal_survives_the_upgrade() {
     drop(c);
     srv.shutdown();
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(
-        wal_segment_version(dir.path(), 2),
-        tuber::wal::WAL_VERSION
-    );
+    assert_eq!(wal_segment_version(dir.path(), 2), tuber::wal::WAL_VERSION);
 
     let srv = TestServer::try_start_with_migrate_wal(dir.path(), false)
         .await
@@ -3912,10 +3917,7 @@ async fn test_a_pause_survives_a_restart() {
         ck_stats(&mut c, "stats-tube p", &["pause: 3600"]).await;
         c.mustsend("stats-tube p\r\n").await;
         let stats = c.read_ok_body().await;
-        let left = stats
-            .lines()
-            .find_map(|l| l.strip_prefix("pause-time-left: "));
-        let left: u64 = left.unwrap().parse().unwrap();
+        let left = stat(&stats, "pause-time-left");
         assert!((3500..=3600).contains(&left), "{stats}");
 
         c.mustsend("use p\r\n").await;

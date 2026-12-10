@@ -26,11 +26,7 @@ fn put_cmd(pri: u32, delay: u32, ttr: u32, bytes: u32) -> Command {
         delay,
         ttr,
         bytes,
-        idempotency_key: None,
-        group: None,
-        after_group: None,
-        concurrency_key: None,
-        rate_key: None,
+        ext: JobExt::default(),
     }
 }
 
@@ -40,11 +36,10 @@ fn put_con_cmd(pri: u32, ttr: u32, bytes: u32, key: &str, limit: u32) -> Command
         delay: 0,
         ttr,
         bytes,
-        idempotency_key: None,
-        group: None,
-        after_group: None,
-        concurrency_key: Some((key.to_string(), limit)),
-        rate_key: None,
+        ext: JobExt {
+            concurrency_key: Some((key.to_string(), limit)),
+            ..Default::default()
+        },
     }
 }
 
@@ -606,11 +601,13 @@ fn test_stats_job_with_extensions() {
         delay: 0,
         ttr: 10,
         bytes: 5,
-        idempotency_key: Some(("12345".into(), 0)),
-        group: Some("yes".into()),
-        after_group: Some("2026-12-09".into()),
-        concurrency_key: Some(("0123".into(), 1)),
-        rate_key: None,
+        ext: JobExt {
+            idempotency_key: Some(("12345".into(), 0)),
+            group: Some("yes".into()),
+            after_group: Some("2026-12-09".into()),
+            concurrency_key: Some(("0123".into(), 1)),
+            ..Default::default()
+        },
     };
     s.handle_command(c, cmd, Some(b"hello".to_vec()));
 
@@ -851,11 +848,10 @@ fn a_delayed_job_does_not_hold_its_con_key_to_its_limit() {
         delay: 3600,
         ttr: 120,
         bytes: 1,
-        idempotency_key: None,
-        group: None,
-        after_group: None,
-        concurrency_key: Some(("k".to_string(), 1)),
-        rate_key: None,
+        ext: JobExt {
+            concurrency_key: Some(("k".to_string(), 1)),
+            ..Default::default()
+        },
     };
     assert_eq!(
         s.handle_command(c1, delayed, Some(b"x".to_vec())),
@@ -1217,11 +1213,13 @@ fn test_find_best_unblocked_matches_brute_force_under_random_ops() {
                         delay: if next(10) == 0 { 60 } else { 0 },
                         ttr: 120,
                         bytes: 1,
-                        idempotency_key,
-                        group,
-                        after_group,
-                        concurrency_key,
-                        rate_key: (next(10) < 4).then(|| KEYS[next(4) as usize].to_string()),
+                        ext: JobExt {
+                            idempotency_key,
+                            group,
+                            after_group,
+                            concurrency_key,
+                            rate_key: (next(10) < 4).then(|| KEYS[next(4) as usize].into()),
+                        },
                     };
                     s.handle_command(c, cmd, Some(b"x".to_vec()));
                 }
@@ -1407,7 +1405,7 @@ fn test_find_best_unblocked_matches_brute_force_under_random_ops() {
             let mut ready: HashMap<String, u32> = HashMap::new();
             for j in s.jobs.values().filter(|j| j.state == JobState::Ready) {
                 if let Some(key) = j.rate_key() {
-                    *ready.entry(key.clone()).or_default() += 1;
+                    *ready.entry(key.to_owned()).or_default() += 1;
                 }
             }
             let kept: HashMap<String, u32> = s
@@ -1443,11 +1441,10 @@ fn test_idempotency_ttl_cooldown() {
         delay: 0,
         ttr: 10,
         bytes: 5,
-        idempotency_key: Some(("mykey".into(), 5)),
-        group: None,
-        after_group: None,
-        concurrency_key: None,
-        rate_key: None,
+        ext: JobExt {
+            idempotency_key: Some(("mykey".into(), 5)),
+            ..Default::default()
+        },
     };
     let resp = s.handle_command(c, cmd, Some(b"hello".to_vec()));
     assert_eq!(resp, Response::Inserted(1));
@@ -1464,11 +1461,10 @@ fn test_idempotency_ttl_cooldown() {
         delay: 0,
         ttr: 10,
         bytes: 5,
-        idempotency_key: Some(("mykey".into(), 5)),
-        group: None,
-        after_group: None,
-        concurrency_key: None,
-        rate_key: None,
+        ext: JobExt {
+            idempotency_key: Some(("mykey".into(), 5)),
+            ..Default::default()
+        },
     };
     let resp = s.handle_command(c, cmd, Some(b"world".to_vec()));
     assert!(matches!(resp, Response::InsertedDup(1, "DELETED", None)));
@@ -1485,11 +1481,10 @@ fn test_idempotency_no_ttl_no_cooldown() {
         delay: 0,
         ttr: 10,
         bytes: 5,
-        idempotency_key: Some(("mykey".into(), 0)),
-        group: None,
-        after_group: None,
-        concurrency_key: None,
-        rate_key: None,
+        ext: JobExt {
+            idempotency_key: Some(("mykey".into(), 0)),
+            ..Default::default()
+        },
     };
     let resp = s.handle_command(c, cmd, Some(b"hello".to_vec()));
     assert_eq!(resp, Response::Inserted(1));
@@ -1506,11 +1501,10 @@ fn test_idempotency_no_ttl_no_cooldown() {
         delay: 0,
         ttr: 10,
         bytes: 5,
-        idempotency_key: Some(("mykey".into(), 0)),
-        group: None,
-        after_group: None,
-        concurrency_key: None,
-        rate_key: None,
+        ext: JobExt {
+            idempotency_key: Some(("mykey".into(), 0)),
+            ..Default::default()
+        },
     };
     let resp = s.handle_command(c, cmd, Some(b"world".to_vec()));
     assert_eq!(resp, Response::Inserted(2));
@@ -1527,11 +1521,10 @@ fn test_idempotency_ttl_flush_clears_cooldowns() {
         delay: 0,
         ttr: 10,
         bytes: 5,
-        idempotency_key: Some(("mykey".into(), 60)),
-        group: None,
-        after_group: None,
-        concurrency_key: None,
-        rate_key: None,
+        ext: JobExt {
+            idempotency_key: Some(("mykey".into(), 60)),
+            ..Default::default()
+        },
     };
     let resp = s.handle_command(c, cmd, Some(b"hello".to_vec()));
     assert_eq!(resp, Response::Inserted(1));
@@ -1558,11 +1551,10 @@ fn test_idempotency_ttl_flush_clears_cooldowns() {
         delay: 0,
         ttr: 10,
         bytes: 5,
-        idempotency_key: Some(("mykey".into(), 60)),
-        group: None,
-        after_group: None,
-        concurrency_key: None,
-        rate_key: None,
+        ext: JobExt {
+            idempotency_key: Some(("mykey".into(), 60)),
+            ..Default::default()
+        },
     };
     let resp = s.handle_command(c, cmd, Some(b"world".to_vec()));
     assert_eq!(resp, Response::Inserted(2));
@@ -1579,11 +1571,10 @@ fn start_cooldown(s: &mut ServerState, c: u64, tube: &str, key: &str, ttl: u32) 
             delay: 0,
             ttr: 10,
             bytes: 1,
-            idempotency_key: Some((key.into(), ttl)),
-            group: None,
-            after_group: None,
-            concurrency_key: None,
-            rate_key: None,
+            ext: JobExt {
+                idempotency_key: Some((key.into(), ttl)),
+                ..Default::default()
+            },
         },
         Some(b"x".to_vec()),
     );
@@ -1654,11 +1645,10 @@ fn stats_idp_finds_a_live_job_in_its_tube() {
         delay: 0,
         ttr: 10,
         bytes: 1,
-        idempotency_key: Some(("k".into(), 60)),
-        group: None,
-        after_group: None,
-        concurrency_key: None,
-        rate_key: None,
+        ext: JobExt {
+            idempotency_key: Some(("k".into(), 60)),
+            ..Default::default()
+        },
     };
     let resp = s.handle_command(c, put, Some(b"x".to_vec()));
     assert_eq!(resp, Response::Inserted(1));
@@ -1785,11 +1775,10 @@ fn put_idp(s: &mut ServerState, c: u64, key: &str, ttl: u32) -> Response {
             delay: 0,
             ttr: 10,
             bytes: 1,
-            idempotency_key: Some((key.into(), ttl)),
-            group: None,
-            after_group: None,
-            concurrency_key: None,
-            rate_key: None,
+            ext: JobExt {
+                idempotency_key: Some((key.into(), ttl)),
+                ..Default::default()
+            },
         },
         Some(b"x".to_vec()),
     )
@@ -1888,11 +1877,10 @@ fn the_cooldown_index_matches_the_cooldowns_under_random_ops() {
                             delay: 0,
                             ttr: 10,
                             bytes: 1,
-                            idempotency_key: Some((key, ttl)),
-                            group: None,
-                            after_group: None,
-                            concurrency_key: None,
-                            rate_key: None,
+                            ext: JobExt {
+                                idempotency_key: Some((key, ttl)),
+                                ..Default::default()
+                            },
                         },
                         Some(b"x".to_vec()),
                     );
@@ -1932,11 +1920,10 @@ fn test_idempotency_dedup_returns_ready_state() {
         delay: 0,
         ttr: 10,
         bytes: 5,
-        idempotency_key: Some(("mykey".into(), 0)),
-        group: None,
-        after_group: None,
-        concurrency_key: None,
-        rate_key: None,
+        ext: JobExt {
+            idempotency_key: Some(("mykey".into(), 0)),
+            ..Default::default()
+        },
     };
     let resp = s.handle_command(c, cmd.clone(), Some(b"hello".to_vec()));
     assert_eq!(resp, Response::Inserted(1));
@@ -1956,11 +1943,10 @@ fn test_idempotency_dedup_returns_reserved_state() {
         delay: 0,
         ttr: 60,
         bytes: 5,
-        idempotency_key: Some(("mykey".into(), 0)),
-        group: None,
-        after_group: None,
-        concurrency_key: None,
-        rate_key: None,
+        ext: JobExt {
+            idempotency_key: Some(("mykey".into(), 0)),
+            ..Default::default()
+        },
     };
     s.handle_command(c, cmd.clone(), Some(b"hello".to_vec()));
 
@@ -1982,11 +1968,10 @@ fn test_idempotency_dedup_returns_buried_state() {
         delay: 0,
         ttr: 60,
         bytes: 5,
-        idempotency_key: Some(("mykey".into(), 0)),
-        group: None,
-        after_group: None,
-        concurrency_key: None,
-        rate_key: None,
+        ext: JobExt {
+            idempotency_key: Some(("mykey".into(), 0)),
+            ..Default::default()
+        },
     };
     s.handle_command(c, cmd.clone(), Some(b"hello".to_vec()));
 
@@ -2009,11 +1994,10 @@ fn test_idempotency_dedup_returns_delayed_state() {
         delay: 3600,
         ttr: 60,
         bytes: 5,
-        idempotency_key: Some(("mykey".into(), 0)),
-        group: None,
-        after_group: None,
-        concurrency_key: None,
-        rate_key: None,
+        ext: JobExt {
+            idempotency_key: Some(("mykey".into(), 0)),
+            ..Default::default()
+        },
     };
     s.handle_command(c, cmd.clone(), Some(b"hello".to_vec()));
 
@@ -2032,11 +2016,10 @@ fn test_idempotency_cooldown_dedup_returns_deleted_state() {
         delay: 0,
         ttr: 10,
         bytes: 5,
-        idempotency_key: Some(("mykey".into(), 60)),
-        group: None,
-        after_group: None,
-        concurrency_key: None,
-        rate_key: None,
+        ext: JobExt {
+            idempotency_key: Some(("mykey".into(), 60)),
+            ..Default::default()
+        },
     };
     s.handle_command(c, cmd, Some(b"hello".to_vec()));
 
@@ -2050,11 +2033,10 @@ fn test_idempotency_cooldown_dedup_returns_deleted_state() {
         delay: 0,
         ttr: 10,
         bytes: 5,
-        idempotency_key: Some(("mykey".into(), 60)),
-        group: None,
-        after_group: None,
-        concurrency_key: None,
-        rate_key: None,
+        ext: JobExt {
+            idempotency_key: Some(("mykey".into(), 60)),
+            ..Default::default()
+        },
     };
     let resp = s.handle_command(c, cmd2, Some(b"world".to_vec()));
     assert!(matches!(resp, Response::InsertedDup(1, "DELETED", None)));
@@ -2071,11 +2053,10 @@ fn test_idempotency_priority_upgrade_ready() {
         delay: 0,
         ttr: 10,
         bytes: 5,
-        idempotency_key: Some(("mykey".into(), 0)),
-        group: None,
-        after_group: None,
-        concurrency_key: None,
-        rate_key: None,
+        ext: JobExt {
+            idempotency_key: Some(("mykey".into(), 0)),
+            ..Default::default()
+        },
     };
     let resp = s.handle_command(c, cmd1, Some(b"hello".to_vec()));
     assert_eq!(resp, Response::Inserted(1));
@@ -2086,11 +2067,7 @@ fn test_idempotency_priority_upgrade_ready() {
         delay: 0,
         ttr: 10,
         bytes: 5,
-        idempotency_key: None,
-        group: None,
-        after_group: None,
-        concurrency_key: None,
-        rate_key: None,
+        ext: JobExt::default(),
     };
     let resp = s.handle_command(c, cmd2, Some(b"other".to_vec()));
     assert_eq!(resp, Response::Inserted(2));
@@ -2101,11 +2078,10 @@ fn test_idempotency_priority_upgrade_ready() {
         delay: 0,
         ttr: 10,
         bytes: 5,
-        idempotency_key: Some(("mykey".into(), 0)),
-        group: None,
-        after_group: None,
-        concurrency_key: None,
-        rate_key: None,
+        ext: JobExt {
+            idempotency_key: Some(("mykey".into(), 0)),
+            ..Default::default()
+        },
     };
     let resp = s.handle_command(c, cmd3, Some(b"world".to_vec()));
     assert!(matches!(resp, Response::InsertedDup(1, "READY", Some(50))));
@@ -2130,11 +2106,10 @@ fn test_idempotency_priority_upgrade_no_downgrade() {
         delay: 0,
         ttr: 10,
         bytes: 5,
-        idempotency_key: Some(("mykey".into(), 0)),
-        group: None,
-        after_group: None,
-        concurrency_key: None,
-        rate_key: None,
+        ext: JobExt {
+            idempotency_key: Some(("mykey".into(), 0)),
+            ..Default::default()
+        },
     };
     let resp = s.handle_command(c, cmd1, Some(b"hello".to_vec()));
     assert_eq!(resp, Response::Inserted(1));
@@ -2145,11 +2120,10 @@ fn test_idempotency_priority_upgrade_no_downgrade() {
         delay: 0,
         ttr: 10,
         bytes: 5,
-        idempotency_key: Some(("mykey".into(), 0)),
-        group: None,
-        after_group: None,
-        concurrency_key: None,
-        rate_key: None,
+        ext: JobExt {
+            idempotency_key: Some(("mykey".into(), 0)),
+            ..Default::default()
+        },
     };
     let resp = s.handle_command(c, cmd2, Some(b"world".to_vec()));
     assert!(matches!(resp, Response::InsertedDup(1, "READY", None)));
@@ -2169,11 +2143,10 @@ fn test_idempotency_priority_upgrade_reserved() {
         delay: 0,
         ttr: 60,
         bytes: 5,
-        idempotency_key: Some(("mykey".into(), 0)),
-        group: None,
-        after_group: None,
-        concurrency_key: None,
-        rate_key: None,
+        ext: JobExt {
+            idempotency_key: Some(("mykey".into(), 0)),
+            ..Default::default()
+        },
     };
     s.handle_command(c, cmd1, Some(b"hello".to_vec()));
     let reserve = Command::ReserveWithTimeout { timeout: 0 };
@@ -2185,11 +2158,10 @@ fn test_idempotency_priority_upgrade_reserved() {
         delay: 0,
         ttr: 60,
         bytes: 5,
-        idempotency_key: Some(("mykey".into(), 0)),
-        group: None,
-        after_group: None,
-        concurrency_key: None,
-        rate_key: None,
+        ext: JobExt {
+            idempotency_key: Some(("mykey".into(), 0)),
+            ..Default::default()
+        },
     };
     let resp = s.handle_command(c, cmd2, Some(b"world".to_vec()));
     assert!(matches!(
@@ -2212,11 +2184,10 @@ fn test_idempotency_priority_upgrade_buried() {
         delay: 0,
         ttr: 60,
         bytes: 5,
-        idempotency_key: Some(("mykey".into(), 0)),
-        group: None,
-        after_group: None,
-        concurrency_key: None,
-        rate_key: None,
+        ext: JobExt {
+            idempotency_key: Some(("mykey".into(), 0)),
+            ..Default::default()
+        },
     };
     s.handle_command(c, cmd1, Some(b"hello".to_vec()));
     let reserve = Command::ReserveWithTimeout { timeout: 0 };
@@ -2230,11 +2201,10 @@ fn test_idempotency_priority_upgrade_buried() {
         delay: 0,
         ttr: 60,
         bytes: 5,
-        idempotency_key: Some(("mykey".into(), 0)),
-        group: None,
-        after_group: None,
-        concurrency_key: None,
-        rate_key: None,
+        ext: JobExt {
+            idempotency_key: Some(("mykey".into(), 0)),
+            ..Default::default()
+        },
     };
     let resp = s.handle_command(c, cmd2, Some(b"world".to_vec()));
     assert!(matches!(resp, Response::InsertedDup(1, "BURIED", Some(20))));
@@ -2252,11 +2222,10 @@ fn test_idempotency_priority_upgrade_delayed() {
         delay: 3600,
         ttr: 10,
         bytes: 5,
-        idempotency_key: Some(("mykey".into(), 0)),
-        group: None,
-        after_group: None,
-        concurrency_key: None,
-        rate_key: None,
+        ext: JobExt {
+            idempotency_key: Some(("mykey".into(), 0)),
+            ..Default::default()
+        },
     };
     let resp = s.handle_command(c, cmd1, Some(b"hello".to_vec()));
     assert_eq!(resp, Response::Inserted(1));
@@ -2267,11 +2236,10 @@ fn test_idempotency_priority_upgrade_delayed() {
         delay: 0,
         ttr: 10,
         bytes: 5,
-        idempotency_key: Some(("mykey".into(), 0)),
-        group: None,
-        after_group: None,
-        concurrency_key: None,
-        rate_key: None,
+        ext: JobExt {
+            idempotency_key: Some(("mykey".into(), 0)),
+            ..Default::default()
+        },
     };
     let resp = s.handle_command(c, cmd2, Some(b"world".to_vec()));
     assert!(matches!(
@@ -2294,11 +2262,10 @@ fn a_priority_upgrade_keeps_a_delayed_jobs_countdown_across_a_restart() {
         delay: 3600,
         ttr: 10,
         bytes: 1,
-        idempotency_key: Some(("k".into(), 0)),
-        group: None,
-        after_group: None,
-        concurrency_key: None,
-        rate_key: None,
+        ext: JobExt {
+            idempotency_key: Some(("k".into(), 0)),
+            ..Default::default()
+        },
     };
     assert_eq!(
         s.handle_command(c, put(100), Some(b"a".to_vec())),
@@ -2338,11 +2305,10 @@ fn test_idempotency_priority_upgrade_urgent_stats() {
         delay: 0,
         ttr: 10,
         bytes: 5,
-        idempotency_key: Some(("mykey".into(), 0)),
-        group: None,
-        after_group: None,
-        concurrency_key: None,
-        rate_key: None,
+        ext: JobExt {
+            idempotency_key: Some(("mykey".into(), 0)),
+            ..Default::default()
+        },
     };
     s.handle_command(c, cmd1, Some(b"hello".to_vec()));
     assert_eq!(s.stats.urgent_ct, 0);
@@ -2353,11 +2319,10 @@ fn test_idempotency_priority_upgrade_urgent_stats() {
         delay: 0,
         ttr: 10,
         bytes: 5,
-        idempotency_key: Some(("mykey".into(), 0)),
-        group: None,
-        after_group: None,
-        concurrency_key: None,
-        rate_key: None,
+        ext: JobExt {
+            idempotency_key: Some(("mykey".into(), 0)),
+            ..Default::default()
+        },
     };
     let resp = s.handle_command(c, cmd2, Some(b"world".to_vec()));
     assert!(matches!(resp, Response::InsertedDup(1, "READY", Some(500))));
@@ -2381,11 +2346,10 @@ fn test_stats_group_pending() {
         delay: 0,
         ttr: 10,
         bytes: 5,
-        idempotency_key: None,
-        group: Some("g1".into()),
-        after_group: None,
-        concurrency_key: None,
-        rate_key: None,
+        ext: JobExt {
+            group: Some("g1".into()),
+            ..Default::default()
+        },
     };
     s.handle_command(c, cmd, Some(b"hello".to_vec()));
 
@@ -2412,11 +2376,11 @@ fn put_tagged(s: &mut ServerState, c: u64, group: Option<&str>, after: Option<&s
             delay: 0,
             ttr: 10,
             bytes: 1,
-            idempotency_key: None,
-            group: group.map(Into::into),
-            after_group: after.map(Into::into),
-            concurrency_key: None,
-            rate_key: None,
+            ext: JobExt {
+                group: group.map(Into::into),
+                after_group: after.map(Into::into),
+                ..Default::default()
+            },
         },
         Some(b"x".to_vec()),
     );
@@ -2482,11 +2446,10 @@ fn test_chained_aft_pipeline() {
             delay: 0,
             ttr: 10,
             bytes: 5,
-            idempotency_key: None,
-            group: Some("extract".into()),
-            after_group: None,
-            concurrency_key: None,
-            rate_key: None,
+            ext: JobExt {
+                group: Some("extract".into()),
+                ..Default::default()
+            },
         },
         Some(b"ext-1".to_vec()),
     );
@@ -2499,11 +2462,10 @@ fn test_chained_aft_pipeline() {
             delay: 0,
             ttr: 10,
             bytes: 5,
-            idempotency_key: None,
-            group: Some("extract".into()),
-            after_group: None,
-            concurrency_key: None,
-            rate_key: None,
+            ext: JobExt {
+                group: Some("extract".into()),
+                ..Default::default()
+            },
         },
         Some(b"ext-2".to_vec()),
     );
@@ -2518,11 +2480,11 @@ fn test_chained_aft_pipeline() {
             delay: 0,
             ttr: 10,
             bytes: 5,
-            idempotency_key: None,
-            group: Some("transform".into()),
-            after_group: Some("extract".into()),
-            concurrency_key: None,
-            rate_key: None,
+            ext: JobExt {
+                group: Some("transform".into()),
+                after_group: Some("extract".into()),
+                ..Default::default()
+            },
         },
         Some(b"xform".to_vec()),
     );
@@ -2537,11 +2499,10 @@ fn test_chained_aft_pipeline() {
             delay: 0,
             ttr: 10,
             bytes: 5,
-            idempotency_key: None,
-            group: None,
-            after_group: Some("transform".into()),
-            concurrency_key: None,
-            rate_key: None,
+            ext: JobExt {
+                after_group: Some("transform".into()),
+                ..Default::default()
+            },
         },
         Some(b"load!".to_vec()),
     );
@@ -2613,11 +2574,10 @@ fn test_stats_group_buried() {
         delay: 0,
         ttr: 60,
         bytes: 5,
-        idempotency_key: None,
-        group: Some("g1".into()),
-        after_group: None,
-        concurrency_key: None,
-        rate_key: None,
+        ext: JobExt {
+            group: Some("g1".into()),
+            ..Default::default()
+        },
     };
     s.handle_command(c, cmd, Some(b"hello".to_vec()));
 
@@ -2648,11 +2608,10 @@ fn test_stats_job_idempotency_ttl() {
         delay: 0,
         ttr: 10,
         bytes: 5,
-        idempotency_key: Some(("mykey".into(), 30)),
-        group: None,
-        after_group: None,
-        concurrency_key: None,
-        rate_key: None,
+        ext: JobExt {
+            idempotency_key: Some(("mykey".into(), 30)),
+            ..Default::default()
+        },
     };
     s.handle_command(c, cmd, Some(b"hello".to_vec()));
 
@@ -2910,11 +2869,10 @@ fn test_memory_limit_put_with_idp_accounts_for_tombstone() {
         delay: 0,
         ttr: 60,
         bytes: 5,
-        idempotency_key: Some(("k1".to_string(), 30)), // TTL > 0 → tombstone cost
-        group: None,
-        after_group: None,
-        concurrency_key: None,
-        rate_key: None,
+        ext: JobExt {
+            idempotency_key: Some(("k1".to_string(), 30)), // TTL > 0 → tombstone cost
+            ..Default::default()
+        },
     };
     let r1 = s.handle_command(c, cmd_idp1, Some(b"hello".to_vec()));
     assert!(matches!(r1, Response::Inserted(1)), "got {r1:?}");
@@ -2924,11 +2882,10 @@ fn test_memory_limit_put_with_idp_accounts_for_tombstone() {
         delay: 0,
         ttr: 60,
         bytes: 5,
-        idempotency_key: Some(("k2".to_string(), 30)),
-        group: None,
-        after_group: None,
-        concurrency_key: None,
-        rate_key: None,
+        ext: JobExt {
+            idempotency_key: Some(("k2".to_string(), 30)),
+            ..Default::default()
+        },
     };
     let r2 = s.handle_command(c, cmd_idp2, Some(b"world".to_vec()));
     assert!(matches!(r2, Response::OutOfMemory), "got {r2:?}");
@@ -3018,11 +2975,10 @@ fn test_memory_accounting_flush_tube_drains_tombstones() {
         delay: 0,
         ttr: 60,
         bytes: 5,
-        idempotency_key: Some(("k1".to_string(), 30)),
-        group: None,
-        after_group: None,
-        concurrency_key: None,
-        rate_key: None,
+        ext: JobExt {
+            idempotency_key: Some(("k1".to_string(), 30)),
+            ..Default::default()
+        },
     };
     s.handle_command(c, cmd, Some(b"hello".to_vec()));
     s.handle_command(c, Command::Delete { id: 1 }, None);
@@ -3169,11 +3125,11 @@ fn a_released_aft_job_is_not_held_again_after_a_delayed_release() {
             delay: 0,
             ttr: 120,
             bytes: 1,
-            idempotency_key: None,
-            group: group.map(Into::into),
-            after_group: after.map(Into::into),
-            concurrency_key: None,
-            rate_key: None,
+            ext: JobExt {
+                group: group.map(Into::into),
+                after_group: after.map(Into::into),
+                ..Default::default()
+            },
         };
         s.handle_command(c, cmd, Some(b"x".to_vec()))
     };
@@ -3237,11 +3193,10 @@ fn test_reserve_job_respects_after_group() {
             delay: 0,
             ttr: 10,
             bytes: 4,
-            idempotency_key: None,
-            group: Some("g1".into()),
-            after_group: None,
-            concurrency_key: None,
-            rate_key: None,
+            ext: JobExt {
+                group: Some("g1".into()),
+                ..Default::default()
+            },
         },
         Some(b"pre1".to_vec()),
     );
@@ -3255,11 +3210,10 @@ fn test_reserve_job_respects_after_group() {
             delay: 0,
             ttr: 10,
             bytes: 4,
-            idempotency_key: None,
-            group: None,
-            after_group: Some("g1".into()),
-            concurrency_key: None,
-            rate_key: None,
+            ext: JobExt {
+                after_group: Some("g1".into()),
+                ..Default::default()
+            },
         },
         Some(b"dep1".to_vec()),
     );
@@ -3302,11 +3256,10 @@ fn an_aft_job_whose_group_has_no_members_leaves_no_group_behind() {
                 delay: 0,
                 ttr: 10,
                 bytes: 1,
-                idempotency_key: None,
-                group: None,
-                after_group: Some(format!("g{i}")),
-                concurrency_key: None,
-                rate_key: None,
+                ext: JobExt {
+                    after_group: Some(format!("g{i}")),
+                    ..Default::default()
+                },
             },
             Some(b"x".to_vec()),
         );
@@ -3912,12 +3865,11 @@ fn no_parked_worker_could_take_a_job_after_any_command_under_random_ops() {
                         delay: if next(10) == 0 { 60 } else { 0 },
                         ttr: 120,
                         bytes: 1,
-                        idempotency_key: None,
-                        group: None,
-                        after_group: None,
-                        concurrency_key: (next(10) < 6)
-                            .then(|| (["k", "l"][next(2) as usize].into(), 1 + next(2) as u32)),
-                        rate_key: None,
+                        ext: JobExt {
+                            concurrency_key: (next(10) < 6)
+                                .then(|| (["k", "l"][next(2) as usize].into(), 1 + next(2) as u32)),
+                            ..Default::default()
+                        },
                     };
                     s.handle_command(producer, cmd, Some(b"x".to_vec()));
                 }
@@ -4015,11 +3967,11 @@ fn a_held_put_whose_wal_write_fails_is_not_counted_as_held() {
         delay: 0,
         ttr: 60,
         bytes: 1,
-        idempotency_key: None,
-        group: group.map(Into::into),
-        after_group: after_group.map(Into::into),
-        concurrency_key: None,
-        rate_key: None,
+        ext: JobExt {
+            group: group.map(Into::into),
+            after_group: after_group.map(Into::into),
+            ..Default::default()
+        },
     };
     let resp = s.handle_command(c, put(Some("g"), None), Some(b"a".to_vec()));
     assert_eq!(resp, Response::Inserted(1));
@@ -4061,14 +4013,7 @@ fn con_set(
     limit: Setting<u32>,
     interval: Setting<Duration>,
 ) -> Response {
-    let cs = ConSet {
-        key: "k".into(),
-        limit,
-        interval,
-        if_limit: None,
-        if_interval: None,
-    };
-    s.handle_command(c, Command::ConSet(cs), None)
+    s.handle_command(c, con_set_cmd("k", limit, interval), None)
 }
 
 fn rate_set(s: &mut ServerState, c: u64, ms: Option<u64>) -> Response {
@@ -4133,11 +4078,11 @@ fn a_job_lost_again_and_again_backs_off_then_is_buried() {
             delay: 0,
             ttr: 60,
             bytes: 1,
-            idempotency_key: None,
-            group: Some("g".into()),
-            after_group: None,
-            concurrency_key: Some(("k".into(), 1)),
-            rate_key: None,
+            ext: JobExt {
+                group: Some("g".into()),
+                concurrency_key: Some(("k".into(), 1)),
+                ..Default::default()
+            },
         };
         s.handle_command(c, put, Some(b"x".to_vec()));
 
@@ -4296,7 +4241,10 @@ fn settings_still_apply_once_the_wal_has_failed() {
     s.wal.as_mut().unwrap().inject_io_failure();
 
     let resp = con_set(&mut s, c, Setting::Set(0), Setting::Keep);
-    assert!(matches!(resp, Response::ConSet { limit: 0, .. }), "{resp:?}");
+    assert!(
+        matches!(resp, Response::ConSet { limit: 0, .. }),
+        "{resp:?}"
+    );
     assert!(s.wal_failed);
     let pause = Command::PauseTube {
         tube: "default".into(),
@@ -4356,11 +4304,12 @@ fn a_put_taken_back_leaves_no_trace() {
                 delay: 0,
                 ttr: 60,
                 bytes: 1,
-                idempotency_key: Some(("k".into(), 60)),
-                group: Some("g".into()),
-                after_group: None,
-                concurrency_key: Some(("c".into(), 2)),
-                rate_key: None,
+                ext: JobExt {
+                    idempotency_key: Some(("k".into(), 60)),
+                    group: Some("g".into()),
+                    concurrency_key: Some(("c".into(), 2)),
+                    ..Default::default()
+                },
             },
             body: Some(b"a".to_vec()),
             reply_tx,
@@ -5014,11 +4963,11 @@ fn a_fire_refused_as_a_cycle_is_lost_but_not_recorded_as_a_fire() {
             delay: 0,
             ttr: 60,
             bytes: 1,
-            idempotency_key: None,
-            group: Some(group.into()),
-            after_group: after.map(Into::into),
-            concurrency_key: None,
-            rate_key: None,
+            ext: JobExt {
+                group: Some(group.into()),
+                after_group: after.map(Into::into),
+                ..Default::default()
+            },
         };
         s.handle_command(c, cmd, Some(b"x".to_vec()))
     };
@@ -5177,8 +5126,8 @@ impl crate::wal::WalObserver for JobIdObserver {
     fn on_record(&mut self, _pos: crate::wal::Position, event: crate::wal::WalEvent<'_>) {
         let id = match event {
             crate::wal::WalEvent::Put { job } => job.id,
-            crate::wal::WalEvent::StateChange { job_id, .. }
-            | crate::wal::WalEvent::Tombstone { job_id, .. } => job_id,
+            crate::wal::WalEvent::StateChange(change) => change.job_id,
+            crate::wal::WalEvent::Tombstone { job_id, .. } => job_id,
             crate::wal::WalEvent::IdMark { .. }
             | crate::wal::WalEvent::ToastMark(_)
             | crate::wal::WalEvent::ScheduleSet { .. }
@@ -5317,11 +5266,10 @@ fn a_burst_of_jobs_does_not_leave_its_bookkeeping_behind() {
         delay,
         ttr: 60,
         bytes: body.len() as u32,
-        idempotency_key: key.map(|k| (k, 0)),
-        group: None,
-        after_group: None,
-        concurrency_key: None,
-        rate_key: None,
+        ext: JobExt {
+            idempotency_key: key.map(|k| (k, 0)),
+            ..Default::default()
+        },
     };
     for i in 0..N {
         s.handle_command(c, put(0, None), Some(body.clone()));
@@ -5389,11 +5337,12 @@ fn a_burst_of_groups_con_keys_and_tubes_does_not_leave_its_bookkeeping_behind() 
             delay: 0,
             ttr: 60,
             bytes: 1,
-            idempotency_key: None,
-            group: Some(format!("g{i}")),
-            after_group: None,
-            concurrency_key: Some((format!("k{i}"), 1)),
-            rate_key: Some(format!("r{i}")),
+            ext: JobExt {
+                group: Some(format!("g{i}")),
+                concurrency_key: Some((format!("k{i}"), 1)),
+                rate_key: Some(format!("r{i}").into()),
+                ..Default::default()
+            },
         };
         s.handle_command(producer, put, Some(b"x".to_vec()));
         s.handle_command(worker, Command::Watch { tube, weight: 1 }, None);
@@ -5440,11 +5389,7 @@ fn clear_buried_from_the_front(what: &str, remove: impl Fn(&mut ServerState, u64
         delay: 0,
         ttr: 60,
         bytes: 1,
-        idempotency_key: None,
-        group: None,
-        after_group: None,
-        concurrency_key: None,
-        rate_key: None,
+        ext: JobExt::default(),
     };
     for _ in 0..N {
         s.handle_command(c, put.clone(), Some(b"x".to_vec()));
@@ -5505,11 +5450,11 @@ fn a_long_lived_group_keeps_only_its_waiting_jobs_for_the_cycle_check() {
             delay,
             ttr: 120,
             bytes: 1,
-            idempotency_key: None,
-            group: Some(group.into()),
-            after_group: after.map(Into::into),
-            concurrency_key: None,
-            rate_key: None,
+            ext: JobExt {
+                group: Some(group.into()),
+                after_group: after.map(Into::into),
+                ..Default::default()
+            },
         };
         match s.handle_command(c, cmd, Some(b"x".to_vec())) {
             Response::Inserted(id) => id,
@@ -5547,11 +5492,11 @@ fn a_long_lived_group_keeps_only_its_waiting_jobs_for_the_cycle_check() {
         delay: 60,
         ttr: 120,
         bytes: 1,
-        idempotency_key: None,
-        group: Some("y".into()),
-        after_group: Some("x".into()),
-        concurrency_key: None,
-        rate_key: None,
+        ext: JobExt {
+            group: Some("y".into()),
+            after_group: Some("x".into()),
+            ..Default::default()
+        },
     };
     assert_eq!(
         s.handle_command(c, cmd, Some(b"x".to_vec())),
@@ -5574,11 +5519,11 @@ fn building_a_long_group_chain_or_a_wide_fan_in_stays_cheap() {
             delay: 60,
             ttr: 120,
             bytes: 1,
-            idempotency_key: None,
-            group: Some(group.into()),
-            after_group: Some(after.into()),
-            concurrency_key: None,
-            rate_key: None,
+            ext: JobExt {
+                group: Some(group.into()),
+                after_group: Some(after.into()),
+                ..Default::default()
+            },
         };
         s.handle_command(c, cmd, Some(b"x".to_vec()))
     };
@@ -5633,11 +5578,11 @@ fn a_long_lived_group_keeps_only_the_waits_it_still_has() {
             delay,
             ttr: 120,
             bytes: 1,
-            idempotency_key: None,
-            group: Some(group.into()),
-            after_group: after.map(Into::into),
-            concurrency_key: None,
-            rate_key: None,
+            ext: JobExt {
+                group: Some(group.into()),
+                after_group: after.map(Into::into),
+                ..Default::default()
+            },
         };
         match s.handle_command(c, cmd, Some(b"x".to_vec())) {
             Response::Inserted(id) => id,
@@ -5729,11 +5674,11 @@ fn the_cycle_check_matches_a_brute_force_search_and_nothing_deadlocks() {
                         delay,
                         ttr: 120,
                         bytes: 1,
-                        idempotency_key: None,
-                        group: group.clone(),
-                        after_group: after.clone(),
-                        concurrency_key: None,
-                        rate_key: None,
+                        ext: JobExt {
+                            group: group.clone(),
+                            after_group: after.clone(),
+                            ..Default::default()
+                        },
                     };
                     let resp = s.handle_command(c, cmd, Some(b"x".to_vec()));
                     assert_eq!(
@@ -5860,11 +5805,11 @@ fn a_cycle_restored_from_the_wal_is_searched_safely_and_freed_by_a_delete() {
             delay,
             ttr: 60,
             bytes: 1,
-            idempotency_key: None,
-            group: group.map(Into::into),
-            after_group: after.map(Into::into),
-            concurrency_key: None,
-            rate_key: None,
+            ext: JobExt {
+                group: group.map(Into::into),
+                after_group: after.map(Into::into),
+                ..Default::default()
+            },
         };
         s.handle_command(c, cmd, Some(b"x".to_vec()))
     };
@@ -5903,11 +5848,11 @@ fn a_burst_of_group_waits_gives_its_room_back_once_pruned() {
             delay: 60,
             ttr: 120,
             bytes: 1,
-            idempotency_key: None,
-            group: Some(group.into()),
-            after_group: Some(after.into()),
-            concurrency_key: None,
-            rate_key: None,
+            ext: JobExt {
+                group: Some(group.into()),
+                after_group: Some(after.into()),
+                ..Default::default()
+            },
         };
         let Response::Inserted(id) = s.handle_command(c, cmd, Some(b"x".to_vec())) else {
             panic!("put refused");
@@ -6340,11 +6285,13 @@ fn reserve_meta_adds_the_tags_the_job_was_put_with() {
         delay: 0,
         ttr: 60,
         bytes: 1,
-        idempotency_key: Some(("isbn-978".into(), 60)),
-        group: Some("import".into()),
-        after_group: Some("fetch".into()),
-        concurrency_key: Some(("api".into(), 5)),
-        rate_key: None,
+        ext: JobExt {
+            idempotency_key: Some(("isbn-978".into(), 60)),
+            group: Some("import".into()),
+            after_group: Some("fetch".into()),
+            concurrency_key: Some(("api".into(), 5)),
+            ..Default::default()
+        },
     };
     assert_eq!(
         s.handle_command(c, put, Some(b"x".to_vec())),
