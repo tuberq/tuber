@@ -281,6 +281,10 @@ pub struct Job {
     pub wal_file_seq: Option<std::num::NonZeroU32>,
     pub wal_used: u32,
     pub created_at_epoch: u64,
+    /// When the job was last buried, in nanoseconds since the epoch: the order
+    /// a tube's buried jobs are kicked in. No two jobs share one
+    /// (`ServerState::next_buried_at`). 0 if never buried.
+    pub buried_at: u64,
 }
 
 impl Job {
@@ -324,6 +328,7 @@ impl Job {
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs(),
+            buried_at: 0,
         }
     }
 

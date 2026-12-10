@@ -4108,6 +4108,17 @@ fn con_set_writes_only_a_limit_that_changes() {
     assert!(reopen(dir.path()).cons.get("k").is_none());
 }
 
+/// Jobs sort in the order they were buried even if the clock goes back.
+#[test]
+fn a_bury_is_after_the_last_whatever_the_clock_says() {
+    let mut s = make_state();
+    let now = s.next_buried_at();
+    let ahead = now + 3_600_000_000_000;
+    s.last_buried_at = ahead;
+    let (a, b) = (s.next_buried_at(), s.next_buried_at());
+    assert!(ahead < a && a < b, "{ahead} {a} {b}");
+}
+
 #[test]
 fn rate_set_writes_only_an_interval_that_changes() {
     let dir = tempfile::tempdir().unwrap();
@@ -5700,7 +5711,7 @@ fn a_cycle_restored_from_the_wal_is_searched_safely_and_freed_by_a_delete() {
         job.state = JobState::Delayed;
         jobs.insert(id, job);
     }
-    s.restore_jobs(jobs, 5, Vec::new(), Vec::new());
+    s.restore_jobs(jobs, 5, Vec::new());
     s.tick();
     assert_eq!(s.groups["x"].waiting_jobs, [2]);
     assert_eq!(s.groups["y"].waiting_jobs, [1]);

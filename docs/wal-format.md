@@ -390,11 +390,18 @@ fields, up to the end of the payload:
 
 The two record types number their fields separately. A FullJob's:
 
-| Id  | Field      | Value            |
-|-----|------------|------------------|
-| `1` | `rate:` key | the key, UTF-8  |
+| Id  | Field       | Value                                                  |
+|-----|-------------|--------------------------------------------------------|
+| `1` | `rate:` key | the key, UTF-8                                         |
+| `2` | buried at   | when the job was buried, if it still is: u64 LE, nanoseconds since the epoch |
 
-StateChange has none yet. A record with no fields is what v9 wrote.
+A StateChange's:
+
+| Id  | Field     | Value                                                    |
+|-----|-----------|----------------------------------------------------------|
+| `1` | buried at | on a change to Buried: as a FullJob's                    |
+
+A record with no fields is what v9 wrote.
 
 - **A field is added without a version bump.** A reader skips an id it
   doesn't know. So an older v10 tuber starts on the directory but loses the
@@ -456,6 +463,11 @@ On startup, files are read in sequence order. For each record:
   otherwise the setting is gone.
 - **StateChange (other)**: Update the job's state, priority, and delay.
   Increment the counter named by `reason` (v4+).
+
+A tube's buried jobs are kicked oldest bury first, by each one's `buried at`,
+so it doesn't matter where in the log compaction has put its record. One
+without it, buried before v10, gets the second its StateChange was written,
+or failing that its place in the log.
 
 State adjustments during replay:
 

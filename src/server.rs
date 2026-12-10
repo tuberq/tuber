@@ -592,6 +592,8 @@ struct ServerState {
     /// Each `rate:` key's ready jobs, counted as `cons`'s limits are, and its
     /// interval.
     rates: RateKeys,
+    /// The last job buried's `buried_at`.
+    last_buried_at: u64,
     /// Waiter replies that `process_queue` produced during the current engine
     /// step but must not be sent yet. In strict durability mode a `RESERVED`
     /// ack for a parked consumer has to wait for the same fsync as the write
@@ -724,6 +726,7 @@ impl ServerState {
             group_waiters: HashMap::new(),
             cons: ConKeys::default(),
             rates: RateKeys::default(),
+            last_buried_at: 0,
             deferred_replies: Vec::new(),
             wal_failed: false,
             fd_budget,
@@ -2269,8 +2272,10 @@ impl ServerState {
         }
 
         // Move to buried.
+        let buried_at = self.next_buried_at();
         if let Some(job) = self.jobs.get_mut(&job_id) {
             Self::set_job_state(&mut self.cons, &mut self.rates, job, JobState::Buried);
+            job.buried_at = buried_at;
             job.reserver_id = None;
             job.reserved_at = None;
             job.deadline_at = None;
@@ -2980,9 +2985,11 @@ impl ServerState {
             tube.stat.reserved_ct = tube.stat.reserved_ct.saturating_sub(1);
         }
 
+        let buried_at = self.next_buried_at();
         if let Some(job) = self.jobs.get_mut(&id) {
             job.priority = pri;
             Self::set_job_state(&mut self.cons, &mut self.rates, job, JobState::Buried);
+            job.buried_at = buried_at;
             job.reserver_id = None;
             job.reserved_at = None;
             job.deadline_at = None;
@@ -4719,6 +4726,17 @@ impl ServerState {
         }
     }
 
+    /// A new `Job::buried_at`: the time now, or just after the last bury's if
+    /// the clock has gone back since, so buried jobs always sort in the order
+    /// they were buried.
+    fn next_buried_at(&mut self) -> u64 {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        self.last_buried_at = (now.as_nanos() as u64).max(self.last_buried_at + 1);
+        self.last_buried_at
+    }
+
     /// Journal an `aft:` job's release by its group as a change to Ready, so
     /// a restart doesn't hold it again (see `held_by_group`).
     fn wal_write_group_release(&mut self, job_id: u64) {
@@ -5065,7 +5083,7 @@ fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
             crate::wal::format_bytes(on_disk),
             dir,
         );
-        let (mut jobs, next_id, tombstones, orphan_bodies, buried_order) = wal.replay()?;
+        let (mut jobs, next_id, tombstones, orphan_bodies) = wal.replay()?;
         let replayed_schedules = wal.take_replayed_schedules();
         let replayed_settings = wal.take_replayed_settings();
         let job_count = jobs.len();
@@ -5218,7 +5236,7 @@ fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
             );
         }
 
-        state.restore_jobs(jobs, next_id, tombstones, buried_order);
+        state.restore_jobs(jobs, next_id, tombstones);
         state.restore_settings(replayed_settings);
 
         // Hand the body store to the WAL so every WAL fsync is preceded

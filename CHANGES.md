@@ -8,6 +8,8 @@
 
 **`rate:` keys: how often jobs start** ([#13](https://github.com/tuberq/tuber/issues/13)). A job has one `con:` key, and since 0.22.0 that key has set both how many of its jobs run at once and how often they start, so a job couldn't have a lock of its own and share a pace with others. Now it can: `con:order-9 rate:shopify`, with `rate-set shopify interval=500` on the server to start `shopify`'s jobs at least 500 ms apart. A key with no interval holds nothing back, so jobs can carry one before there's a limit. `rate-set`, `stats-rate` and `list-rates` work as their `con:` counterparts do, `put` in the CLI takes `--rate`, and with `-b` the intervals survive a restart. `stats-job` and `reserve-meta` gain `rate-key` and `rate-interval`, and `/metrics` `tuber_rate_interval_seconds` and `tuber_rate_ready_jobs`. **`con-set`'s `interval` is deprecated** and goes by 1.0.
 
+**Buried jobs keep their order when the WAL is compacted.** `kick` and `peek-buried` take a tube's buried jobs oldest first, and that order came from where each job's records were in the WAL. Compaction moves them, so after it and a restart, jobs came back in no particular order. A duplicate `idp:` put that raised a buried job's priority also sent it to the back at the next restart. The WAL now saves when each job was buried. An order already lost before the upgrade stays lost.
+
 **WAL v10.** Job and state-change records can end in extra fields, which a tuber that doesn't know them skips, so a later version can store something new about a job without another `--migrate-wal`. `docs/wal-format.md` has the layout, and a table of what each release reads and writes.
 
 ## v0.23.0

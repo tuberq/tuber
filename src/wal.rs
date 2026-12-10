@@ -90,6 +90,11 @@ const SETTING_RATE_INTERVAL: u8 = 3;
 
 // A FullJob's extension fields
 const EXT_RATE_KEY: u8 = 1;
+const EXT_BURIED_AT: u8 = 2;
+
+// And a StateChange's, numbered separately
+const STATE_CHANGE_EXT_BURIED_AT: u8 = 1;
+
 /// Size of an id-mark record: type(1) + high_water(8) + payload_len(4) + crc(4).
 #[cfg(test)]
 const ID_MARK_RECORD_SIZE: usize = 1 + 8 + 4 + 4;
@@ -481,13 +486,12 @@ impl StoredSetting {
 }
 
 /// What [`Wal::replay`] returns: `(jobs, next_job_id, idempotency
-/// tombstones, orphaned body ids, buried order)`.
+/// tombstones, orphaned body ids)`.
 pub type ReplayOutcome = (
     HashMap<u64, Box<Job>>,
     u64,
     Vec<IdpTombstone>,
     Vec<BodyId>,
-    Vec<u64>,
 );
 
 #[derive(Debug)]
@@ -505,6 +509,8 @@ pub enum WalRecord {
         // than resetting to the full delay on every restart. 0 = absent
         // (pre-v7 record) → fall back to full delay.
         change_epoch_secs: u64,
+        // For a bury, the job's `buried_at` (v10+). 0 = absent.
+        buried_at: u64,
     },
     /// An `idp:` cooldown (v8+): `key` in `tube` stays taken by `job_id`
     /// until `expires_epoch_secs`. Supersedes any earlier record for the
@@ -557,6 +563,7 @@ impl WalRecord {
                 expiry_epoch_secs,
                 reason,
                 change_epoch_secs,
+                buried_at,
             } => WalEvent::StateChange {
                 job_id: *job_id,
                 new_state: *new_state,
@@ -565,6 +572,7 @@ impl WalRecord {
                 expiry_epoch_secs: *expiry_epoch_secs,
                 reason: *reason,
                 change_epoch_secs: *change_epoch_secs,
+                buried_at: *buried_at,
             },
             WalRecord::Tombstone {
                 job_id,
@@ -701,6 +709,7 @@ pub enum WalEvent<'a> {
         expiry_epoch_secs: u64,
         reason: StateChangeReason,
         change_epoch_secs: u64,
+        buried_at: u64,
     },
     /// A Tombstone record was appended: an `idp:` cooldown set, or cleared
     /// when `expires_epoch_secs == 0`.
@@ -943,10 +952,20 @@ pub fn serialize_full_job(job: &Job) -> Vec<u8> {
     if let Some(key) = job.rate_key() {
         p.ext_field(EXT_RATE_KEY, key.as_bytes());
     }
+    if saves_buried_at(job) {
+        p.ext_field(EXT_BURIED_AT, &job.buried_at.to_le_bytes());
+    }
 
     p.frame(RECORD_TYPE_FULL_JOB, job.id)
 }
 
+/// Whether `job`'s record holds its `buried_at`. It matters only while the job
+/// is buried.
+fn saves_buried_at(job: &Job) -> bool {
+    job.state == JobState::Buried && job.buried_at != 0
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn serialize_state_change(
     job_id: u64,
     state: Option<JobState>,
@@ -955,9 +974,10 @@ pub fn serialize_state_change(
     expiry_epoch_secs: u64,
     reason: StateChangeReason,
     change_epoch_secs: u64,
+    buried_at: u64,
 ) -> Vec<u8> {
     // payload (v7): state + priority + delay_nanos + expiry_epoch_secs + reason
-    //             + change_epoch_secs
+    //             + change_epoch_secs, then extension fields (v10)
     let mut p = Payload::with_capacity(STATE_CHANGE_PAYLOAD_LEN as usize);
     let state_byte = match state {
         Some(s) => state_to_u8(s),
@@ -969,6 +989,9 @@ pub fn serialize_state_change(
     p.0.extend_from_slice(&expiry_epoch_secs.to_le_bytes());
     p.0.push(reason_to_u8(reason));
     p.0.extend_from_slice(&change_epoch_secs.to_le_bytes());
+    if buried_at != 0 {
+        p.ext_field(STATE_CHANGE_EXT_BURIED_AT, &buried_at.to_le_bytes());
+    }
     p.frame(RECORD_TYPE_STATE_CHANGE, job_id)
 }
 
@@ -1233,7 +1256,9 @@ pub fn estimate_full_job_size(job: &Job) -> usize {
     let body_external = matches!(job.body, BodyRef::External(..));
     let no_tags = JobExt::default();
     let tags = job.ext.as_deref().unwrap_or(&no_tags);
-    estimate_full_job_size_raw(&job.tube_name, tags, job.body.len(), body_external)
+    // an extension field: id(1) + len(2) + time(8)
+    let buried_at = if saves_buried_at(job) { 11 } else { 0 };
+    estimate_full_job_size_raw(&job.tube_name, tags, job.body.len(), body_external) + buried_at
 }
 
 /// Estimate full job record size without needing a Job struct.
@@ -1544,12 +1569,17 @@ fn deserialize_full_job(data: &[u8], version: u32) -> Result<(WalRecord, usize),
     // doesn't fit is damage. Earlier versions wrote none, and ignored
     // anything here.
     let mut rate_key = None;
+    let mut buried_at = 0;
     if version >= WAL_VERSION_EXT_FIELDS {
         let mut ext = PayloadReader(&payload[off..]);
         while let Some((id, value)) = ext.ext_field()? {
-            if id == EXT_RATE_KEY {
-                let key = std::str::from_utf8(value).map_err(|_| WalError::InvalidData)?;
-                rate_key = Some(key.to_owned());
+            match id {
+                EXT_RATE_KEY => {
+                    let key = std::str::from_utf8(value).map_err(|_| WalError::InvalidData)?;
+                    rate_key = Some(key.to_owned());
+                }
+                EXT_BURIED_AT => buried_at = ext_u64(value)?,
+                _ => {}
             }
         }
     }
@@ -1594,6 +1624,7 @@ fn deserialize_full_job(data: &[u8], version: u32) -> Result<(WalRecord, usize),
     job.state = replay_state;
     job.deadline_at = deadline_at;
     job.created_at_epoch = created_at_epoch;
+    job.buried_at = buried_at;
     // `age` counts from the put, not from this replay (`stats-job`,
     // `stats-tube`'s oldest ages, `reserve-meta`). An Instant can't reach back
     // past its clock's start, the boot on macOS, so a job older than that
@@ -1616,6 +1647,12 @@ fn deserialize_full_job(data: &[u8], version: u32) -> Result<(WalRecord, usize),
     job.reserver_id = None;
 
     Ok((WalRecord::FullJob(Box::new(job)), total_len))
+}
+
+/// An extension field's value, if it's a number.
+fn ext_u64(value: &[u8]) -> Result<u64, WalError> {
+    let bytes = value.try_into().map_err(|_| WalError::InvalidData)?;
+    Ok(u64::from_le_bytes(bytes))
 }
 
 fn deserialize_state_change(data: &[u8], version: u32) -> Result<(WalRecord, usize), WalError> {
@@ -1653,8 +1690,13 @@ fn deserialize_state_change(data: &[u8], version: u32) -> Result<(WalRecord, usi
     } else {
         0
     };
-    // None are defined yet: as in a `FullJob`, each is skipped.
-    while r.ext_field()?.is_some() {}
+    let mut buried_at = 0;
+    while let Some((id, value)) = r.ext_field()? {
+        // As in a `FullJob`, one it doesn't know is skipped.
+        if id == STATE_CHANGE_EXT_BURIED_AT {
+            buried_at = ext_u64(value)?;
+        }
+    }
 
     Ok((
         WalRecord::StateChange {
@@ -1665,6 +1707,7 @@ fn deserialize_state_change(data: &[u8], version: u32) -> Result<(WalRecord, usi
             expiry_epoch_secs,
             reason,
             change_epoch_secs,
+            buried_at,
         },
         total_len,
     ))
@@ -2530,6 +2573,10 @@ impl Wal {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        let buried_at = match new_state {
+            Some(JobState::Buried) => job.buried_at,
+            _ => 0,
+        };
         self.append(
             &serialize_state_change(
                 job.id,
@@ -2539,6 +2586,7 @@ impl Wal {
                 expiry_epoch_secs,
                 reason,
                 change_epoch_secs,
+                buried_at,
             ),
             WalEvent::StateChange {
                 job_id: job.id,
@@ -2548,6 +2596,7 @@ impl Wal {
                 expiry_epoch_secs,
                 reason,
                 change_epoch_secs,
+                buried_at,
             },
         )?;
 
@@ -2781,11 +2830,8 @@ impl Wal {
     }
 
     /// Rebuild job state from the WAL. Returns `(jobs, next_job_id,
-    /// idempotency tombstones, orphaned body ids, buried order)`. The
-    /// buried order lists every job that ends replay in `Buried` state, in
-    /// the WAL order of its last bury event — callers use it to rebuild
-    /// each tube's buried FIFO oldest-first, which a bare iteration over
-    /// the returned map cannot (hash order loses bury order).
+    /// idempotency tombstones, orphaned body ids)`. Every buried job has its
+    /// `buried_at`, for rebuilding each tube's buried FIFO oldest-first.
     ///
     /// A crash can only damage the newest segment, by cutting its last
     /// writes short, and replay truncates that quietly. Anything else — a
@@ -2801,11 +2847,17 @@ impl Wal {
         // ones, rebuilt from a pre-v8 delete record, have no record of their
         // own (`record: None`).
         let mut cooldowns: HashMap<(Arc<str>, String), IdpTombstone> = HashMap::new();
-        // Every record that leaves a job buried, in WAL order. Stale
-        // entries (job later kicked, deleted, or re-buried) are filtered
-        // after the loop; keeping raw events avoids per-transition
-        // bookkeeping in the hot replay path.
-        let mut bury_events: Vec<u64> = Vec::new();
+        // When a job was buried, from what its record saved. Before v10 that
+        // was the second of the bury, or for a job compaction had rewritten,
+        // nothing: such buries keep their order in the WAL.
+        let mut last_bury = 0;
+        let mut buried_at = |saved: u64, epoch_secs: u64| {
+            if saved != 0 {
+                return saved;
+            }
+            last_bury = epoch_secs.saturating_mul(1_000_000_000).max(last_bury + 1);
+            last_bury
+        };
         // Bodies referenced by jobs that the WAL says are deleted. The
         // runtime delete path calls `BodyStore::delete` after the WAL
         // delete record lands, but a crash between the two leaves the
@@ -2983,7 +3035,7 @@ impl Wal {
 
                                 self.incref_file(*seq, record_size);
                                 if job.state == JobState::Buried {
-                                    bury_events.push(job.id);
+                                    job.buried_at = buried_at(job.buried_at, 0);
                                 }
                                 // The record already owns a Box<Job>; move it in
                                 // whole — no unbox-and-copy into the table slot.
@@ -2997,6 +3049,7 @@ impl Wal {
                                 expiry_epoch_secs,
                                 reason,
                                 change_epoch_secs,
+                                buried_at: saved_buried_at,
                             } => {
                                 if job_id > max_id {
                                     max_id = job_id;
@@ -3043,7 +3096,8 @@ impl Wal {
                                             };
                                             job.state = replay_state;
                                             if replay_state == JobState::Buried {
-                                                bury_events.push(job_id);
+                                                job.buried_at =
+                                                    buried_at(saved_buried_at, change_epoch_secs);
                                             }
                                             job.priority = new_priority;
                                             job.delay = Duration::from_nanos(new_delay_nanos);
@@ -3306,22 +3360,10 @@ impl Wal {
         let live_body_ids = crate::job::live_external_body_ids(jobs.values().map(Box::as_ref));
         orphan_bodies.retain(|id| !live_body_ids.contains(id));
 
-        // Reduce raw bury events to the final order: keep only the last
-        // event of each job that is still buried, preserving WAL
-        // (chronological) order across the survivors.
-        let mut seen_buried: std::collections::HashSet<u64> = std::collections::HashSet::new();
-        let mut buried_order: Vec<u64> = Vec::new();
-        for &id in bury_events.iter().rev() {
-            if jobs.get(&id).is_some_and(|j| j.state == JobState::Buried) && seen_buried.insert(id)
-            {
-                buried_order.push(id);
-            }
-        }
-        buried_order.reverse();
         self.replayed_schedules = schedules;
         self.replayed_settings = settings.into_values().collect();
 
-        Ok((jobs, max_id + 1, tombstones, orphan_bodies, buried_order))
+        Ok((jobs, max_id + 1, tombstones, orphan_bodies))
     }
 
     // --- GC and compaction ---
@@ -3804,11 +3846,12 @@ mod tests {
             0,
             StateChangeReason::Bury,
             1_700_000_000,
+            1_700_000_000_123_456_789,
         );
-        assert_eq!(record.len(), STATE_CHANGE_RECORD_SIZE);
+        assert_eq!(record.len(), STATE_CHANGE_RECORD_SIZE + 11);
 
         let (rec, consumed) = deserialize_record(&record, WAL_VERSION).unwrap();
-        assert_eq!(consumed, STATE_CHANGE_RECORD_SIZE);
+        assert_eq!(consumed, record.len());
 
         if let WalRecord::StateChange {
             job_id,
@@ -3818,6 +3861,7 @@ mod tests {
             expiry_epoch_secs,
             reason,
             change_epoch_secs,
+            buried_at,
         } = rec
         {
             assert_eq!(job_id, 99);
@@ -3827,6 +3871,7 @@ mod tests {
             assert_eq!(expiry_epoch_secs, 0);
             assert_eq!(reason, StateChangeReason::Bury);
             assert_eq!(change_epoch_secs, 1_700_000_000);
+            assert_eq!(buried_at, 1_700_000_000_123_456_789);
         } else {
             panic!("expected StateChange");
         }
@@ -3834,7 +3879,7 @@ mod tests {
 
     #[test]
     fn test_serialize_deserialize_state_change_deleted() {
-        let record = serialize_state_change(77, None, 0, 0, 0, StateChangeReason::None, 0);
+        let record = serialize_state_change(77, None, 0, 0, 0, StateChangeReason::None, 0, 0);
         let (rec, _) = deserialize_record(&record, WAL_VERSION).unwrap();
 
         if let WalRecord::StateChange { new_state, .. } = rec {
@@ -3846,8 +3891,16 @@ mod tests {
 
     #[test]
     fn test_crc32_validation() {
-        let mut record =
-            serialize_state_change(99, Some(JobState::Ready), 0, 0, 0, StateChangeReason::None, 0);
+        let mut record = serialize_state_change(
+            99,
+            Some(JobState::Ready),
+            0,
+            0,
+            0,
+            StateChangeReason::None,
+            0,
+            0,
+        );
         // Corrupt a byte in the middle
         record[5] ^= 0xFF;
         let result = deserialize_record(&record, WAL_VERSION);
@@ -3951,6 +4004,7 @@ mod tests {
             expiry,
             StateChangeReason::Release,
             epoch,
+            0,
         );
         assert_eq!(record, expected);
     }
@@ -3971,7 +4025,7 @@ mod tests {
 
     fn a_state_change() -> Vec<u8> {
         let reason = StateChangeReason::Release;
-        serialize_state_change(7, Some(JobState::Delayed), 1, 2, 3, reason, 4)
+        serialize_state_change(7, Some(JobState::Delayed), 1, 2, 3, reason, 4, 0)
     }
 
     #[test]
@@ -4092,8 +4146,16 @@ mod tests {
 
     #[test]
     fn test_corrupted_state_change_crc() {
-        let mut record =
-            serialize_state_change(1, Some(JobState::Ready), 100, 0, 0, StateChangeReason::None, 0);
+        let mut record = serialize_state_change(
+            1,
+            Some(JobState::Ready),
+            100,
+            0,
+            0,
+            StateChangeReason::None,
+            0,
+            0,
+        );
         let len = record.len();
         record[len - 2] ^= 0xFF;
         assert!(matches!(deserialize_record(&record, WAL_VERSION), Err(WalError::BadCrc)));
@@ -4119,8 +4181,16 @@ mod tests {
 
     #[test]
     fn test_invalid_state_byte_in_state_change() {
-        let mut record =
-            serialize_state_change(1, Some(JobState::Ready), 0, 0, 0, StateChangeReason::None, 0);
+        let mut record = serialize_state_change(
+            1,
+            Some(JobState::Ready),
+            0,
+            0,
+            0,
+            StateChangeReason::None,
+            0,
+            0,
+        );
         // State byte is at offset 13 in state change record
         record[13] = 0xEE; // invalid state (not 0-3 or 0xFF)
         // Recompute CRC
@@ -4255,7 +4325,7 @@ mod tests {
 
         // Replay should recover both valid jobs, skip the garbage
         let mut wal = Wal::open(dir_path, WalConfig::with_max_file_size(1024 * 1024)).unwrap();
-        let (jobs, next_id, _, _, _) = wal.replay().unwrap();
+        let (jobs, next_id, ..) = wal.replay().unwrap();
         assert_eq!(jobs.len(), 2);
         assert!(jobs.contains_key(&1));
         assert!(jobs.contains_key(&2));
@@ -4298,7 +4368,7 @@ mod tests {
 
         // Replay must quarantine the segment (preserve it), not skip-then-GC it.
         let mut wal = Wal::open(dir_path, WalConfig::with_max_file_size(1024 * 1024)).unwrap();
-        let (jobs, _, _, _, _) = wal.replay().unwrap();
+        let (jobs, ..) = wal.replay().unwrap();
         assert!(jobs.is_empty(), "corrupt segment's jobs are not loaded");
         assert!(!seg.exists(), "corrupt segment must be renamed away");
         assert!(
@@ -4336,7 +4406,7 @@ mod tests {
         fs::write(&stub, b"TB").unwrap();
 
         let mut wal = Wal::open(dir_path, WalConfig::with_max_file_size(1024 * 1024)).unwrap();
-        let (jobs, _, _, _, _) = wal.replay().unwrap();
+        let (jobs, ..) = wal.replay().unwrap();
         assert_eq!(jobs.len(), 1, "jobs from older segments are unaffected");
         assert!(!stub.exists(), "headerless newest segment is removed");
         assert!(
@@ -5324,13 +5394,75 @@ mod tests {
         drop(wal);
 
         let mut wal = Wal::open(dir.path(), WalConfig::with_max_file_size(1024 * 1024)).unwrap();
-        let (jobs, _, _, _, buried_order) = wal.replay().unwrap();
+        let (jobs, ..) = wal.replay().unwrap();
         assert_eq!(jobs.len(), 5);
         assert_eq!(
-            buried_order,
+            bury_order(&jobs),
             vec![4, 5, 1, 2],
             "buried order must follow the last bury event of each job, in WAL order"
         );
+    }
+
+    /// The buried jobs a replay returned, in the order they were buried.
+    fn bury_order(jobs: &HashMap<u64, Box<Job>>) -> Vec<u64> {
+        let buried = jobs.values().filter(|j| j.state == JobState::Buried);
+        let mut order: Vec<(u64, u64)> = buried.map(|j| (j.buried_at, j.id)).collect();
+        order.sort();
+        order.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// Compaction rewrites buried jobs in any order, some after jobs buried
+    /// later than them, whose own records it hasn't reached.
+    #[test]
+    fn bury_order_survives_rewritten_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = || WalConfig::with_max_file_size(1024 * 1024);
+        let mut wal = Wal::open(dir.path(), config()).unwrap();
+        let mut jobs: Vec<Job> = (1..=5).map(|id| make_test_job(id, b"")).collect();
+        for job in &mut jobs {
+            wal.write_put(job).unwrap();
+        }
+        let buries = [4, 2, 5, 1, 3];
+        for (i, &id) in buries.iter().enumerate() {
+            let job = &mut jobs[id as usize - 1];
+            job.state = JobState::Buried;
+            job.buried_at = 1_700_000_000_000_000_000 + i as u64;
+            let reason = StateChangeReason::Bury;
+            wal.write_state_change(job, Some(JobState::Buried), 10, Duration::ZERO, 0, reason)
+                .unwrap();
+        }
+        for id in [5, 4] {
+            wal.write_put(&mut jobs[id - 1]).unwrap();
+        }
+        drop(wal);
+
+        let mut wal = Wal::open(dir.path(), config()).unwrap();
+        let (mut jobs, ..) = wal.replay().unwrap();
+        assert_eq!(bury_order(&jobs), buries);
+
+        // And again, rewritten from what that replay read.
+        for id in [3, 1, 2, 5, 4] {
+            wal.write_put(jobs.get_mut(&id).unwrap()).unwrap();
+        }
+        drop(wal);
+        let mut wal = Wal::open(dir.path(), config()).unwrap();
+        let (jobs, ..) = wal.replay().unwrap();
+        assert_eq!(bury_order(&jobs), buries);
+    }
+
+    /// A job's record saves when it was buried only while it's buried.
+    #[test]
+    fn buried_at_is_saved_while_the_job_is_buried() {
+        let mut job = make_test_job(1, b"");
+        job.buried_at = 1_700_000_000_123_456_789;
+        let read = |job: &Job| match deserialize_record(&serialize_full_job(job), WAL_VERSION) {
+            Ok((WalRecord::FullJob(job), _)) => job.buried_at,
+            other => panic!("expected FullJob, got {other:?}"),
+        };
+        assert_eq!(read(&job), 0);
+        job.state = JobState::Buried;
+        assert_eq!(read(&job), 1_700_000_000_123_456_789);
+        assert_eq!(estimate_full_job_size(&job), serialize_full_job(&job).len());
     }
 
     #[test]
@@ -5372,6 +5504,7 @@ mod tests {
             0,
             StateChangeReason::Release,
             now_epoch - 7200,
+            0,
         );
         let no_ts = serialize_state_change(
             2,
@@ -5380,6 +5513,7 @@ mod tests {
             one_hour_nanos,
             0,
             StateChangeReason::Release,
+            0,
             0,
         );
 
@@ -5395,7 +5529,7 @@ mod tests {
         }
 
         let mut wal = Wal::open(dir_path, WalConfig::with_max_file_size(1024 * 1024)).unwrap();
-        let (jobs, _, _, _, _) = wal.replay().unwrap();
+        let (jobs, ..) = wal.replay().unwrap();
 
         let j1 = jobs.get(&1).unwrap();
         assert_eq!(j1.state, JobState::Delayed);
@@ -5446,7 +5580,7 @@ mod tests {
 
         // Replay should skip the bad file, recover nothing
         let mut wal = Wal::open(dir_path, WalConfig::with_max_file_size(1024 * 1024)).unwrap();
-        let (jobs, _, _, _, _) = wal.replay().unwrap();
+        let (jobs, ..) = wal.replay().unwrap();
         assert!(jobs.is_empty());
     }
 
@@ -5495,7 +5629,7 @@ mod tests {
 
         // Should recover job 1 only
         let mut wal = Wal::open(dir_path, WalConfig::with_max_file_size(1024 * 1024)).unwrap();
-        let (jobs, next_id, _, _, _) = wal.replay().unwrap();
+        let (jobs, next_id, ..) = wal.replay().unwrap();
         assert_eq!(jobs.len(), 1);
         assert!(jobs.contains_key(&1));
         assert!(next_id >= 2);
@@ -5638,7 +5772,7 @@ mod tests {
         // Replay
         {
             let mut wal = Wal::open(dir_path, WalConfig::with_max_file_size(1024 * 1024)).unwrap();
-            let (jobs, next_id, _, _, _) = wal.replay().unwrap();
+            let (jobs, next_id, ..) = wal.replay().unwrap();
 
             // Job 1 was deleted
             assert!(!jobs.contains_key(&1));
@@ -5996,7 +6130,7 @@ mod tests {
         // Reopen and replay — job must survive
         {
             let mut wal = Wal::open(dir.path(), WalConfig::with_max_file_size(64)).unwrap();
-            let (jobs, _next_id, _tombstones, _orphans, _) = wal.replay().unwrap();
+            let (jobs, ..) = wal.replay().unwrap();
 
             assert!(jobs.contains_key(&1), "job 1 must survive replay after GC");
             let job = jobs.get(&1).unwrap();
@@ -6192,7 +6326,7 @@ mod tests {
         // Replay and verify all counters
         {
             let mut wal = Wal::open(dir_path, WalConfig::with_max_file_size(1024 * 1024)).unwrap();
-            let (jobs, _, _, _, _) = wal.replay().unwrap();
+            let (jobs, ..) = wal.replay().unwrap();
 
             let job = jobs.get(&1).expect("job 1 should exist after replay");
             assert_eq!(job.state, JobState::Buried);
@@ -6394,7 +6528,7 @@ mod tests {
             config_with_interval(1024 * 1024, Duration::from_secs(3600)),
         )
         .unwrap();
-        let (jobs, _, _, _, _) = wal.replay().unwrap();
+        let (jobs, ..) = wal.replay().unwrap();
         assert!(jobs.contains_key(&1), "job should survive buffered replay");
         assert!(matches!(&jobs[&1].body, BodyRef::External(..)));
     }
@@ -6429,7 +6563,7 @@ mod tests {
             config_with_interval(1024 * 1024, Duration::from_secs(3600)),
         )
         .unwrap();
-        let (jobs, _, _, _, _) = wal.replay().unwrap();
+        let (jobs, ..) = wal.replay().unwrap();
         assert!(jobs.contains_key(&1));
     }
 
@@ -6465,7 +6599,7 @@ mod tests {
         }
 
         let mut wal = Wal::open(dir.path(), config_with_interval(1024 * 1024, Duration::from_secs(3600))).unwrap();
-        let (jobs, _, _, orphans, _) = wal.replay().unwrap();
+        let (jobs, _, _, orphans) = wal.replay().unwrap();
         assert!(jobs.is_empty(), "deleted job must not survive replay");
         assert_eq!(orphans, vec![BodyId(42)]);
     }
@@ -6503,7 +6637,7 @@ mod tests {
         }
 
         let mut wal = Wal::open(dir.path(), config_with_interval(1024 * 1024, Duration::from_secs(3600))).unwrap();
-        let (jobs, _, _, orphans, _) = wal.replay().unwrap();
+        let (jobs, _, _, orphans) = wal.replay().unwrap();
         assert!(jobs.contains_key(&7), "re-put job must survive replay");
         assert!(
             orphans.is_empty(),

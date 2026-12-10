@@ -402,6 +402,91 @@ async fn test_binlog_buried_order_survives_restart() {
     c2.ckresp("NOT_FOUND\r\n").await;
 }
 
+/// A duplicate put that raises a buried job's priority journals its state
+/// again, which isn't another bury: the job keeps its place.
+#[tokio::test]
+async fn test_binlog_a_raised_buried_job_keeps_its_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = TestServer::start_with_wal(dir.path()).await;
+    let mut c = srv.connect().await;
+    for id in 1..=3 {
+        c.mustsend(&format!("put 10 0 60 1 idp:k{id}\r\nx\r\n")).await;
+        c.ckresp(&format!("INSERTED {id}\r\n")).await;
+        c.mustsend(&format!("reserve-job {id}\r\n")).await;
+        c.ckresp(&format!("RESERVED {id} 1\r\n")).await;
+        c.ckresp("x\r\n").await;
+        c.mustsend(&format!("bury {id} 10\r\n")).await;
+        c.ckresp("BURIED\r\n").await;
+    }
+    c.mustsend("put 5 0 60 1 idp:k1\r\nx\r\n").await;
+    c.ckresp("INSERTED 1 BURIED 5\r\n").await;
+    drop(c);
+    srv.shutdown();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let srv = TestServer::start_with_wal(dir.path()).await;
+    let mut c = srv.connect().await;
+    for id in 1..=3 {
+        c.mustsend("peek-buried\r\n").await;
+        c.ckresp(&format!("FOUND {id} 1\r\n")).await;
+        c.ckresp("x\r\n").await;
+        c.mustsend("kick 1\r\n").await;
+        c.ckresp("KICKED 1\r\n").await;
+    }
+}
+
+/// And once compaction has rewritten some of them, in whatever order, with
+/// more buried after.
+#[tokio::test]
+async fn test_binlog_buried_order_survives_compaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = TestServer::start_with_wal(dir.path()).await;
+    let mut c = srv.connect().await;
+    let mut bury_order: Vec<u64> = (1..=12).map(|i| i * 5 % 13).collect();
+    let bury = async |c: &mut TestConn, id: u64| {
+        c.mustsend(&format!("reserve-job {id}\r\n")).await;
+        c.ckresp(&format!("RESERVED {id} 1\r\n")).await;
+        c.ckresp("x\r\n").await;
+        c.mustsend(&format!("bury {id} 0\r\n")).await;
+        c.ckresp("BURIED\r\n").await;
+    };
+    for id in 1..=14 {
+        c.mustsend("put 0 0 60 1\r\nx\r\n").await;
+        c.ckresp(&format!("INSERTED {id}\r\n")).await;
+    }
+    for &id in &bury_order {
+        bury(&mut c, id).await;
+    }
+    drop(c);
+    srv.shutdown();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // Each start opens a segment, and compaction empties the one before it.
+    for (segment, id) in [(1, 13), (2, 14)] {
+        let srv = TestServer::start_with_wal(dir.path()).await;
+        let mut c = srv.connect().await;
+        assert!(wal_segment_collected(dir.path(), segment).await);
+        bury(&mut c, id).await;
+        bury_order.push(id);
+        drop(c);
+        srv.shutdown();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    let srv = TestServer::start_with_wal(dir.path()).await;
+    let mut c = srv.connect().await;
+    let mut order = Vec::new();
+    for _ in &bury_order {
+        c.mustsend("peek-buried\r\n").await;
+        let line = c.readline().await;
+        order.push(line.split(' ').nth(1).unwrap().parse::<u64>().unwrap());
+        c.ckresp("x\r\n").await;
+        c.mustsend("kick 1\r\n").await;
+        c.ckresp("KICKED 1\r\n").await;
+    }
+    assert_eq!(order, bury_order);
+}
+
 /// flush-buried deletes buried jobs durably: bury two jobs, flush-buried,
 /// restart, and confirm nothing comes back (and external bodies are reclaimed).
 #[tokio::test]
@@ -2837,6 +2922,7 @@ fn write_v7_wal_with_cooldown(dir: &Path, id: u64) {
         expiry,
         StateChangeReason::None,
         0,
+        0,
     ));
     std::fs::create_dir_all(dir).unwrap();
     std::fs::write(dir.join("binlog.000001"), file).unwrap();
@@ -3628,8 +3714,7 @@ async fn test_a_v9_wal_survives_the_upgrade() {
         .unwrap();
     let mut c = srv.connect().await;
     ck_wal_v9_fixture(&mut c).await;
-    // The order they were buried in. Not checked again below: a restart
-    // after compaction loses it, as compaction rewrites jobs in any order.
+    // The order they were buried in.
     c.mustsend("use buried\r\n").await;
     c.ckresp("USING buried\r\n").await;
     c.mustsend("peek-buried\r\n").await;
@@ -3654,6 +3739,11 @@ async fn test_a_v9_wal_survives_the_upgrade() {
         .unwrap();
     let mut c = srv.connect().await;
     ck_wal_v9_fixture(&mut c).await;
+    c.mustsend("use buried\r\n").await;
+    c.ckresp("USING buried\r\n").await;
+    c.mustsend("peek-buried\r\n").await;
+    c.ckresp("FOUND 7 10\r\n").await;
+    c.ckresp("buried-1st\r\n").await;
 
     // The group still holds job 3 back, and ids carry on from the last.
     c.mustsend("delete 2\r\n").await;

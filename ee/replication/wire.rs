@@ -158,6 +158,7 @@ pub fn serialize_for_wire(
             expiry_epoch_secs,
             reason,
             change_epoch_secs,
+            buried_at,
         } => (
             serialize_state_change(
                 *job_id,
@@ -167,6 +168,7 @@ pub fn serialize_for_wire(
                 *expiry_epoch_secs,
                 *reason,
                 *change_epoch_secs,
+                *buried_at,
             ),
             0,
         ),

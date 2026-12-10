@@ -143,6 +143,7 @@ impl WalObserver for StreamSender {
                 expiry_epoch_secs,
                 reason,
                 change_epoch_secs,
+                buried_at,
             } => WalRecord::StateChange {
                 job_id,
                 new_state,
@@ -151,6 +152,7 @@ impl WalObserver for StreamSender {
                 expiry_epoch_secs,
                 reason,
                 change_epoch_secs,
+                buried_at,
             },
             WalEvent::Tombstone {
                 job_id,
