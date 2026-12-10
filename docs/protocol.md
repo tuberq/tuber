@@ -9,7 +9,8 @@ terminated by `\r\n`. Job bodies are raw bytes of the declared length.
 
 Insert a job. Body must be exactly `<bytes>` bytes followed by `\r\n`.
 
-Optional extension tags (space-separated, after `<bytes>`):
+Optional extension tags (space-separated, after `<bytes>`), at most one of
+each: a second is refused with `BAD_FORMAT`. Before 0.23.0 the last one won.
 
 | Tag | Description |
 |---|---|
@@ -367,7 +368,7 @@ Stage one entry. Framed like `put`: `<body>` is what every fire puts into
 spec, which runs to the end of the line:
 
 - Tags: `idp:`, `grp:`, `aft:`, `con:` as on `put`, carried by every fire,
-  plus `catchup:<seconds>`: fire a missed tick only if it is at most that
+  plus `catchup:<seconds>`, at most one of each: fire a missed tick only if it is at most that
   old (`catchup:0`: never). Without it, a run of missed ticks fires once.
 - Spec: 5-field cron with an optional trailing IANA zone, or a `CRON_TZ=`
   prefix; `@hourly`, `@daily`/`@midnight`, `@weekly`, `@monthly`,
@@ -542,6 +543,24 @@ Statistics for a job group (used with `grp:`/`aft:` features).
 Response: `OK <bytes>\r\n<yaml>\r\n` or `NOT_FOUND\r\n`
 
 YAML fields: `name`, `ready`, `reserved`, `delayed`, `buried`, `waiting-jobs`.
+
+### list-groups\r\n
+
+The unfinished groups, one `- <name>` line each, as `list-tubes` lists tubes:
+those with jobs not yet deleted, buried ones included, or `aft:` jobs waiting.
+To find why an `aft:` job isn't running, look for a group with
+`waiting-jobs` in `stats-group`.
+
+Response: `OK <bytes>\r\n<yaml>\r\n`
+
+### stats-idp \<tube\> \<key\>\r\n
+
+What an `idp:` key names in a tube: what a put with the key would be answered
+with, without putting a job.
+
+Response: `OK <bytes>\r\n<yaml>\r\n`, or `NOT_FOUND\r\n` for a key that names
+no job there, live or in cooldown. Fields are in
+[statistics.md](statistics.md#idempotency-key-stats-stats-idp-tube-key).
 
 ### list-tubes\r\n / list-tube-used\r\n / list-tubes-watched\r\n
 

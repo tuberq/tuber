@@ -1593,6 +1593,70 @@ fn expire_cooldown(s: &mut ServerState, tube: &str, key: &str) {
     s.insert_tombstone(tube, key.into(), ended);
 }
 
+fn stats_idp(s: &mut ServerState, c: u64, tube: &str, key: &str) -> Option<String> {
+    let cmd = Command::StatsIdp {
+        tube: tube.into(),
+        key: key.into(),
+    };
+    match s.handle_command(c, cmd, None) {
+        Response::Ok(data) => Some(String::from_utf8(data).unwrap()),
+        Response::NotFound => None,
+        resp => panic!("{resp:?}"),
+    }
+}
+
+#[test]
+fn stats_idp_finds_a_live_job_in_its_tube() {
+    let mut s = make_state();
+    let c = register(&mut s);
+    assert_eq!(stats_idp(&mut s, c, "default", "k"), None, "no such key");
+    assert_eq!(stats_idp(&mut s, c, "nope", "k"), None, "no such tube");
+    assert!(!s.tubes.contains_key("nope"), "asking makes no tube");
+
+    let put = Command::Put {
+        pri: 0,
+        delay: 0,
+        ttr: 10,
+        bytes: 1,
+        idempotency_key: Some(("k".into(), 60)),
+        group: None,
+        after_group: None,
+        concurrency_key: None,
+    };
+    let resp = s.handle_command(c, put, Some(b"x".to_vec()));
+    assert_eq!(resp, Response::Inserted(1));
+    let want = |state: &str| {
+        Some(format!(
+            "---\ntube: \"default\"\nkey: \"k\"\nid: 1\nstate: {state}\ncooldown-left: 0\n"
+        ))
+    };
+    assert_eq!(stats_idp(&mut s, c, "default", "k"), want("ready"));
+    s.handle_command(c, Command::ReserveJob { id: 1 }, None);
+    assert_eq!(stats_idp(&mut s, c, "default", "k"), want("reserved"));
+    s.handle_command(c, Command::Bury { id: 1, pri: 0 }, None);
+    assert_eq!(stats_idp(&mut s, c, "default", "k"), want("buried"));
+
+    // A key is its tube's alone, and asking isn't a dedup.
+    s.handle_command(c, Command::Use { tube: "other".into() }, None);
+    assert_eq!(stats_idp(&mut s, c, "other", "k"), None);
+    assert_eq!(s.tubes["default"].stat.idp_dedups.buried, 0);
+}
+
+#[test]
+fn stats_idp_shows_a_cooldown_until_it_ends() {
+    let mut s = make_state();
+    let c = register(&mut s);
+    start_cooldown(&mut s, c, "t", "k", 60);
+    let yaml = stats_idp(&mut s, c, "t", "k").expect("in cooldown");
+    assert!(yaml.contains("\nid: 1\nstate: deleted\n"), "{yaml}");
+    // Rounded up, so a cooldown still running never shows 0.
+    assert!(yaml.ends_with("cooldown-left: 60\n"), "{yaml}");
+
+    // Ended, though no tick has swept it yet.
+    expire_cooldown(&mut s, "t", "k");
+    assert_eq!(stats_idp(&mut s, c, "t", "k"), None);
+}
+
 fn cooldown_keys(s: &ServerState, tube: &str) -> Vec<String> {
     let mut keys: Vec<String> = s.tubes[tube]
         .idempotency_cooldowns
@@ -2277,6 +2341,68 @@ fn test_stats_group_pending() {
         }
         _ => panic!("expected Ok, got {:?}", resp),
     }
+}
+
+fn put_tagged(s: &mut ServerState, c: u64, group: Option<&str>, after: Option<&str>) -> u64 {
+    let resp = s.handle_command(
+        c,
+        Command::Put {
+            pri: 0,
+            delay: 0,
+            ttr: 10,
+            bytes: 1,
+            idempotency_key: None,
+            group: group.map(Into::into),
+            after_group: after.map(Into::into),
+            concurrency_key: None,
+        },
+        Some(b"x".to_vec()),
+    );
+    let Response::Inserted(id) = resp else {
+        panic!("{resp:?}")
+    };
+    id
+}
+
+fn list_groups(s: &mut ServerState, c: u64) -> Vec<String> {
+    let Response::Ok(data) = s.handle_command(c, Command::ListGroups, None) else {
+        panic!("list-groups failed");
+    };
+    let yaml = String::from_utf8(data).unwrap();
+    let mut names: Vec<String> = yaml
+        .strip_prefix("---\n")
+        .unwrap()
+        .lines()
+        .map(|l| l.strip_prefix("- ").unwrap().to_string())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn list_groups_lists_the_unfinished_ones() {
+    let mut s = make_state();
+    let c = register(&mut s);
+    assert!(list_groups(&mut s, c).is_empty());
+
+    let a = put_tagged(&mut s, c, Some("a"), None);
+    let b = put_tagged(&mut s, c, Some("b"), None);
+    put_tagged(&mut s, c, None, None);
+    let held = put_tagged(&mut s, c, None, Some("a"));
+    assert_eq!(list_groups(&mut s, c), ["a", "b"]);
+
+    // A buried job keeps its group unfinished.
+    s.handle_command(c, Command::ReserveJob { id: b }, None);
+    let resp = s.handle_command(c, Command::Bury { id: b, pri: 0 }, None);
+    assert_eq!(resp, Response::Buried);
+    assert_eq!(list_groups(&mut s, c), ["a", "b"]);
+
+    // Deleting a group's last job finishes it, and releases what waited.
+    s.handle_command(c, Command::Delete { id: a }, None);
+    assert_eq!(list_groups(&mut s, c), ["b"]);
+    assert_eq!(s.jobs[&held].state, JobState::Ready);
+    s.handle_command(c, Command::Delete { id: b }, None);
+    assert!(list_groups(&mut s, c).is_empty());
 }
 
 #[test]

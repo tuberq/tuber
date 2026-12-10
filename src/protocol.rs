@@ -119,6 +119,11 @@ pub enum Command {
     StatsGroup {
         group: String,
     },
+    ListGroups,
+    StatsIdp {
+        tube: String,
+        key: String,
+    },
     /// `con-set <key> [limit=..] [interval=..] [if-limit=..] [if-interval=..]`.
     ConSet(ConSet),
     StatsCon {
@@ -453,6 +458,10 @@ pub fn parse_command(line: &str) -> Result<Command, Response> {
         parse_stats_tube(rest)
     } else if let Some(rest) = line.strip_prefix("stats-group ") {
         parse_stats_group(rest)
+    } else if line == "list-groups" {
+        Ok(Command::ListGroups)
+    } else if let Some(rest) = line.strip_prefix("stats-idp ") {
+        parse_stats_idp(rest)
     } else if let Some(rest) = line.strip_prefix("stats-con ") {
         if !is_valid_key(rest) {
             return Err(Response::BadFormat);
@@ -550,8 +559,17 @@ fn is_valid_key(s: &str) -> bool {
     is_valid_tube_name(s)
 }
 
+/// Fill a slot that a line may give only once.
+fn once<T>(slot: &mut Option<T>, v: T) -> Result<(), Response> {
+    match slot.replace(v) {
+        Some(_) => Err(Response::BadFormat),
+        None => Ok(()),
+    }
+}
+
 /// Parse one `idp:`/`grp:`/`aft:`/`con:` tag into `tags`. `Ok(false)`
-/// when `part` is none of them.
+/// when `part` is none of them. A job has at most one of each, so a second
+/// is refused rather than quietly dropped.
 fn parse_tag(tags: &mut JobExt, part: &str) -> Result<bool, Response> {
     if let Some(val) = part.strip_prefix("idp:") {
         // Parse idp:key or idp:key:N
@@ -562,23 +580,23 @@ fn parse_tag(tags: &mut JobExt, part: &str) -> Result<bool, Response> {
                 return Err(Response::BadFormat);
             }
             let ttl: u32 = ttl_part.parse().map_err(|_| Response::BadFormat)?;
-            tags.idempotency_key = Some((key_part.to_string(), ttl));
+            once(&mut tags.idempotency_key, (key_part.to_string(), ttl))?;
         } else {
             if !is_valid_key(val) {
                 return Err(Response::BadFormat);
             }
-            tags.idempotency_key = Some((val.to_string(), 0));
+            once(&mut tags.idempotency_key, (val.to_string(), 0))?;
         }
     } else if let Some(val) = part.strip_prefix("grp:") {
         if !is_valid_key(val) {
             return Err(Response::BadFormat);
         }
-        tags.group = Some(val.to_string());
+        once(&mut tags.group, val.to_string())?;
     } else if let Some(val) = part.strip_prefix("aft:") {
         if !is_valid_key(val) {
             return Err(Response::BadFormat);
         }
-        tags.after_group = Some(val.to_string());
+        once(&mut tags.after_group, val.to_string())?;
     } else if let Some(val) = part.strip_prefix("con:") {
         // Parse con:key or con:key:N
         if let Some(colon_pos) = val.rfind(':') {
@@ -591,12 +609,12 @@ fn parse_tag(tags: &mut JobExt, part: &str) -> Result<bool, Response> {
             if limit == 0 {
                 return Err(Response::BadFormat);
             }
-            tags.concurrency_key = Some((key_part.to_string(), limit));
+            once(&mut tags.concurrency_key, (key_part.to_string(), limit))?;
         } else {
             if !is_valid_key(val) {
                 return Err(Response::BadFormat);
             }
-            tags.concurrency_key = Some((val.to_string(), 1));
+            once(&mut tags.concurrency_key, (val.to_string(), 1))?;
         }
     } else {
         return Ok(false);
@@ -867,14 +885,15 @@ fn parse_schedule_line(parts: &[&str]) -> Result<Line, Response> {
     bytes.parse::<u32>().map_err(|_| Response::BadFormat)?;
 
     let mut tags = JobExt::default();
-    let mut catchup = Catchup::Once;
+    let mut catchup = None;
     let spec_at = rest.iter().position(|t| !t.contains(':')).unwrap_or(rest.len());
     for part in &rest[..spec_at] {
         if let Some(secs) = part.strip_prefix("catchup:") {
-            catchup = match secs.parse::<u32>().map_err(|_| Response::BadFormat)? {
+            let value = match secs.parse::<u32>().map_err(|_| Response::BadFormat)? {
                 0 => Catchup::Never,
                 secs => Catchup::Within(secs),
             };
+            once(&mut catchup, value)?;
         } else if !parse_tag(&mut tags, part)? {
             return Err(Response::BadFormat);
         }
@@ -895,7 +914,7 @@ fn parse_schedule_line(parts: &[&str]) -> Result<Line, Response> {
         delay,
         ttr,
         tags,
-        catchup,
+        catchup: catchup.unwrap_or(Catchup::Once),
         spec,
         spec_text,
     })
@@ -1068,6 +1087,20 @@ fn parse_stats_group(rest: &str) -> Result<Command, Response> {
     })
 }
 
+fn parse_stats_idp(rest: &str) -> Result<Command, Response> {
+    let parts: Vec<&str> = rest.split(' ').collect();
+    let [tube, key] = parts[..] else {
+        return Err(Response::BadFormat);
+    };
+    if !is_valid_tube_name(tube) || !is_valid_key(key) {
+        return Err(Response::BadFormat);
+    }
+    Ok(Command::StatsIdp {
+        tube: tube.to_string(),
+        key: key.to_string(),
+    })
+}
+
 /// `con-set`'s arguments: a key, then `name=value` fields, each at most once
 /// and at least one of them a setting. `-` clears a setting or, in an `if-`
 /// check, expects none; an interval of 0 means the same.
@@ -1095,12 +1128,6 @@ fn parse_con_set(rest: &str) -> Result<Command, Response> {
     }
     fn expect<T>(v: Option<T>) -> Expect<T> {
         v.map_or(Expect::Unset, Expect::Is)
-    }
-    fn once<T>(slot: &mut Option<T>, v: T) -> Result<(), Response> {
-        match slot.replace(v) {
-            Some(_) => Err(Response::BadFormat),
-            None => Ok(()),
-        }
     }
 
     let mut parts = rest.split_whitespace();
@@ -1788,6 +1815,69 @@ mod tests {
     fn test_parse_stats_group_bad_name() {
         assert!(parse_command("stats-group -bad").is_err());
         assert!(parse_command("stats-group ").is_err());
+    }
+
+    #[test]
+    fn test_parse_list_groups() {
+        assert_eq!(parse_command("list-groups"), Ok(Command::ListGroups));
+        assert_eq!(parse_command("list-groups x"), Err(Response::UnknownCommand));
+    }
+
+    #[test]
+    fn test_parse_stats_idp() {
+        assert_eq!(
+            parse_command("stats-idp covers cover-9"),
+            Ok(Command::StatsIdp { tube: "covers".into(), key: "cover-9".into() })
+        );
+        for line in [
+            "stats-idp covers",
+            "stats-idp covers ",
+            "stats-idp covers a b",
+            "stats-idp covers  cover-9",
+            "stats-idp -bad cover-9",
+            "stats-idp covers -bad",
+            // A key has no TTL here.
+            "stats-idp covers cover-9:60",
+        ] {
+            assert_eq!(parse_command(line), Err(Response::BadFormat), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn test_a_repeated_tag_is_refused() {
+        // The last one won, and the rest were dropped without a word.
+        for tags in [
+            "idp:a idp:b",
+            "idp:a:60 idp:a",
+            "grp:a grp:b",
+            "aft:a aft:b",
+            "con:a con:b",
+            "con:a con:a",
+            "con:a:2 idp:x con:a",
+        ] {
+            assert_eq!(
+                parse_command(&format!("put 0 0 10 5 {tags}")),
+                Err(Response::BadFormat),
+                "{tags}"
+            );
+            let frame = format!("0 0 10 1 {tags}\r\nx\r\n");
+            assert_eq!(
+                parse_put_batch_frame(frame.as_bytes(), 1, 65535).unwrap_err(),
+                Response::BadFormat,
+                "{tags}"
+            );
+            assert_eq!(
+                parse_schedule_put_line(&format!("a t 0 0 1 2 {tags} @daily")).unwrap_err(),
+                Response::BadFormat,
+                "{tags}"
+            );
+        }
+        assert_eq!(
+            parse_schedule_put_line("a t 0 0 1 2 catchup:0 catchup:60 @daily").unwrap_err(),
+            Response::BadFormat
+        );
+        // One of each is fine, whatever the names.
+        assert!(parse_command("put 0 0 10 5 idp:a grp:a con:a aft:b").is_ok());
     }
 
     #[test]

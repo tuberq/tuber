@@ -265,6 +265,18 @@ counter bookkeeping at every transition. Field names are intentionally
 bare (no `current-jobs-` prefix) since `stats-group` is a tuber
 extension and has no beanstalkd-client compatibility surface.
 
+## Idempotency Key Stats (`stats-idp <tube> <key>`)
+
+The job an `idp:` key names in a tube, in YAML. `NOT_FOUND` if it names none,
+live or in cooldown, so a put with the key would queue a new job.
+
+| Field | Description |
+|---|---|
+| `tube`, `key` | As asked for |
+| `id` | The job's id |
+| `state` | `ready`, `reserved`, `delayed` or `buried`; `deleted` for a key in cooldown, whose job is gone |
+| `cooldown-left` | Seconds until the cooldown ends, rounded up (0 unless `deleted`) |
+
 ## Con Key Stats (`stats-con <key>`)
 
 One `con:` key, in YAML. `NOT_FOUND` for a key with no settings and no ready

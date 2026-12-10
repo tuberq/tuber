@@ -1,5 +1,15 @@
 # Changes
 
+## Unreleased
+
+**Upgrading from 0.22.0 needs nothing.** The WAL (v9) and TOAST (v2) formats are unchanged, so rolling back is starting the older image. One thing a client could trip on: a put with two tags of the same kind is now refused (below). From 0.16.0 or older, follow 0.17.0's upgrade note below: start once with `--migrate-wal`.
+
+**A tag given twice is refused.** A put with two `con:` keys, or two `idp:`, `grp:` or `aft:` tags, kept the last and dropped the rest without a word, so a job meant to hold two keys ran under one. Now it gets `BAD_FORMAT`, as do `put-batch` and `schedule-put`, and a second `catchup:`.
+
+**`list-groups` lists the unfinished job groups.** `stats-group` shows why an `aft:` job is stuck, but only once you know which group to ask about. `list-groups` gives the names of those with jobs not yet deleted, or `aft:` jobs waiting.
+
+**`stats-idp <tube> <key>` looks up an `idp:` key.** It shows the job the key names: its id and state, or, in cooldown, `deleted` and the seconds left. `NOT_FOUND` means a put with the key would queue a new job. Until now the only way to ask was to put one.
+
 ## v0.22.0
 
 **Upgrading from 0.21.0 needs nothing.** The WAL (v9) and TOAST (v2) formats are unchanged, so rolling back is starting the older image. One reply changes meaning: **`concurrency-limit` in `stats-job` and `reserve-meta` is now the key's limit in force, not the job's own `:N`**, and both carry a new `concurrency-interval` (below). With no `con-set` they differ only for a job whose `:N` isn't its key's strictest. A client reading the field as the job's own declaration should read the tag it put instead. Like 0.21.0, this version refuses a newer tuber's WAL cleanly, so it can be the release that goes in place before one that writes a new format. From 0.16.0 or older, follow 0.17.0's upgrade note below: start once with `--migrate-wal`.

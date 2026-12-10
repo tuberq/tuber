@@ -85,6 +85,12 @@ tuber-cli stats-job 42
 
 # Group statistics (debug why aft: jobs aren't running)
 tuber-cli stats-group batch-1
+
+# Which groups are unfinished, and whether an idp: key is queued (tuber 0.23+;
+# tuber-cli has no commands for these yet)
+printf 'list-groups\r\n' | nc -w 1 localhost 11300
+printf 'stats-idp emails welcome-user-42\r\n' | nc -w 1 localhost 11300
+# id, state (deleted = in cooldown) and cooldown-left; NOT_FOUND = not queued
 ```
 
 To see what a worker would get next, use `peek-ready`, not `reserve` — a
@@ -149,7 +155,7 @@ server.
 
 ### Tuber extensions
 
-Tuber adds four optional tags to `put`:
+Tuber adds four optional tags to `put`, at most one of each:
 
 | Tag | `tuber-cli put` | `tuber put` | Effect |
 | --- | --- | --- | --- |

@@ -61,10 +61,7 @@ A tuber rolled back to from that release would skip the field, so it would
 forget the extra groups. Before 1.0 that's accepted: the backup taken before
 the upgrade is the way back.
 
-## Before then: refuse a repeated tag
+## A repeated tag
 
-`parse_tag` (`src/protocol.rs`) keeps the last of a repeated `idp:`, `grp:`,
-`aft:` or `con:` tag and drops the rest without a word. Refuse any repeat
-with `BAD_FORMAT` now. Nothing tuber or the gem sends repeats one, so nothing
-breaks, and a client that tries two learns at once that they aren't
-supported. When this lands, only `grp:` is relaxed.
+0.23.0 refuses a put with two of one tag (`protocol::once`), which earlier
+versions took, keeping the last. This would relax it for `grp:` only.

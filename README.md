@@ -267,13 +267,14 @@ stats-group import
 → OK <bytes>
 ---
 name: "import"
-pending: 2
+ready: 1
+reserved: 0
+delayed: 0
 buried: 1
-complete: false
 waiting-jobs: 1
 ```
 
-A buried job blocks group completion (`complete: false`). Kick it to let the group finish.
+A buried job blocks group completion. Kick it to let the group finish. If you don't know which group to look at, `list-groups` lists the unfinished ones.
 
 - **Group names are global** — jobs in the same group can span multiple tubes.
 - **Cycles are refused** — a job with `grp:x aft:y` keeps x from completing until y does, so if y already waits on x, directly or through other groups, neither ever could. The put that would close such a cycle gets `BAD_FORMAT CYCLE`, and nothing is stored. A job naming the same group in both tags gets it too. An `aft:` job counts from its put until it's released, kicked, reserved or deleted; one with a delay counts from the start, since it's held if its group is incomplete when it comes due.
@@ -837,7 +838,7 @@ All commands are `\r\n`-terminated. `<id>` is a 64-bit job ID, `<pri>` is a 32-b
 | **+** `put-batch <count> <bytes>\r\n<frame>` | Submit up to 1000 jobs to the `use` tube in one command. Returns `INSERTED_BATCH <n>` and one `put` reply per job tried. See [Batch Operations](#batch-operations). |
 | `use <tube>\r\n` | Set the tube for subsequent `put` commands. Returns `USING <tube>`. |
 
-**+ Put extension tags** — append space-separated tags after `<bytes>`:
+**+ Put extension tags** — append space-separated tags after `<bytes>`, at most one of each:
 
 | Tag | Effect |
 |---|---|
@@ -900,6 +901,8 @@ See [Recurring Schedules](#recurring-schedules) and [docs/protocol.md](docs/prot
 | `stats-job <id>\r\n` | Statistics for a single job in YAML. See [Statistics Reference](docs/statistics.md#job-stats-stats-job-id). |
 | `stats-tube <tube>\r\n` | Statistics for a tube in YAML. See [Statistics Reference](docs/statistics.md#tube-stats-stats-tube-tube). |
 | **+** `stats-group <name>\r\n` | Statistics for a job group in YAML. See [Statistics Reference](docs/statistics.md#group-stats-stats-group-name). |
+| **+** `list-groups\r\n` | List the unfinished job groups in YAML. |
+| **+** `stats-idp <tube> <key>\r\n` | The job an `idp:` key names in a tube, live or in cooldown, in YAML, or `NOT_FOUND`. See [Statistics Reference](docs/statistics.md#idempotency-key-stats-stats-idp-tube-key). |
 | `list-tubes\r\n` | List all existing tubes in YAML. |
 | `list-tube-used\r\n` | Show the currently used tube. Returns `USING <tube>`. |
 | `list-tubes-watched\r\n` | List watched tubes in YAML. |
