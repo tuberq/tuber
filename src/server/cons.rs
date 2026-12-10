@@ -5,8 +5,16 @@ use crate::con::{ConSet, SetOutcome};
 
 impl ServerState {
     pub(super) fn cmd_con_set(&mut self, cs: &ConSet) -> Response {
+        // Noted first: clearing a key's last setting can drop its entry.
+        let (old_limit, old_record) = match self.cons.get(&cs.key) {
+            Some(k) => (k.limit, k.limit_record),
+            None => (None, None),
+        };
         match self.cons.set(cs) {
             SetOutcome::Set { limit, interval } => {
+                if self.cons.get(&cs.key).and_then(|k| k.limit) != old_limit {
+                    self.record_con_limit("con-set write", &cs.key, old_record);
+                }
                 // A raised limit, or a shorter or cleared interval, can let a
                 // parked reserve start now.
                 self.process_queue();
@@ -23,6 +31,18 @@ impl ServerState {
             },
             SetOutcome::Full => Response::OutOfMemory,
         }
+    }
+
+    /// Persist `key`'s limit setting as it now stands, releasing `old`, the
+    /// record it supersedes. `op` names the write if it fails.
+    pub(super) fn record_con_limit(&mut self, op: &str, key: &str, old: Option<RecordRef>) {
+        let setting = StoredSetting::ConLimit {
+            key: key.to_owned(),
+            limit: self.cons.get(key).and_then(|k| k.limit),
+        };
+        let record = self.record_setting(op, &setting);
+        self.cons.set_limit_record(key, record);
+        self.release_wal_record(old);
     }
 
     pub(super) fn cmd_stats_con(&self, key: &str) -> Response {

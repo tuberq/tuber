@@ -72,9 +72,9 @@ it can't hold capability flags.
 
 ## Record Types
 
-Seven record types follow the header: FullJob and StateChange, plus
-Tombstone and IdMark from v8, and ToastMark, ScheduleSet and ScheduleFired
-from v9. All share a common envelope:
+Eight record types follow the header: FullJob and StateChange, plus
+Tombstone and IdMark from v8, ToastMark, ScheduleSet and ScheduleFired from
+v9, and Setting from v10. All share a common envelope:
 
 ```
 +-----------+------------------+------------------+---------+----------+
@@ -312,6 +312,32 @@ Before v9, schedules were two files beside the WAL, `schedules` and
 `schedules.fired`. A start on a WAL with no schedule records moves their
 entries into it as ScheduleSet records, syncs, and removes the files.
 
+### 0x08 — Setting (v10+)
+
+A setting made on a running server, so that it outlasts a restart. `job_id`
+is 0.
+
+| Field | Type | Notes                                             |
+|-------|------|---------------------------------------------------|
+| kind  | u8   | which setting, below                              |
+| name  | u16 + bytes | the key or tube it's on, UTF-8             |
+| set   | u8   | `1` if it's set, and its value follows; `0` clears it |
+| value |      | by kind, below                                    |
+
+| Kind | Setting                        | Name | Value                         |
+|------|--------------------------------|------|-------------------------------|
+| `1`  | `con-set`'s limit              | key  | limit (u32)                   |
+| `2`  | `pause-tube`                   | tube | length in seconds (u32), then when it ends (`time`, as in ScheduleSet) |
+
+A record supersedes every earlier one of the same kind and name. While its
+setting holds, until it's changed or cleared or the pause is over, it holds a
+reference on its segment, and compaction rewrites it into the current one. A
+clearing record holds none, for the same reason as a clearing Tombstone.
+
+A reader skips a kind it doesn't know, so a new kind needs no version bump.
+A kind's value never changes: a setting that needs a different one gets a new
+kind.
+
 ## Encoding Details
 
 ### State Encoding
@@ -374,8 +400,8 @@ record types number their fields separately.
   what it uses.
 - **A field that runs past the payload is damage,** as a bad CRC is.
 
-The fixed layouts don't change within a version, and a new record type
-still needs a bump.
+The fixed layouts don't change within a version. A new record type still
+needs a bump, but a new kind of Setting (0x08) doesn't.
 
 ### Idempotency Tombstones
 
@@ -419,6 +445,9 @@ On startup, files are read in sequence order. For each record:
   gains a reference; empty, the owner is gone.
 - **ScheduleFired (v9)**: Replaces the entry's last fire, if its owner has
   a set; the record's segment gains a reference.
+- **Setting (v10)**: Replaces the setting of the same kind and name. If it's
+  set, and for a pause hasn't ended, the record's segment gains a reference;
+  otherwise the setting is gone.
 - **StateChange (other)**: Update the job's state, priority, and delay.
   Increment the counter named by `reason` (v4+).
 
@@ -574,9 +603,9 @@ avoids per-file balancing complexity while keeping segments roughly bounded.
 
 Each WAL file tracks a reference count (`refs`): the live jobs whose most
 recent FullJob record is in that file, plus the live cooldowns whose
-Tombstone record is, and the schedule records still current (each
-owner's latest ScheduleSet, and each ScheduleFired written since it). On
-each server tick, head files with `refs == 0`
+Tombstone record is, the schedule records still current (each owner's
+latest ScheduleSet, and each ScheduleFired written since it), and the
+Setting records that hold. On each server tick, head files with `refs == 0`
 are deleted, oldest first. The current writable file is never removed;
 each opens with an IdMark, which keeps the job-id high-water mark, and
 then the latest ToastMark.
@@ -586,9 +615,10 @@ then the latest ToastMark.
 When the dead-to-live ratio across all WAL files reaches 2:1, the engine
 migrates jobs out of the oldest file into the current one (re-writing
 their FullJob records) at a rate of `ratio` jobs per tick, and the same
-number of live cooldowns (re-writing their Tombstone records) and of
-schedule owners with a record there (re-writing each owner's ScheduleSet,
-which carries its entries' last fires). This frees the oldest file for GC. Self-regulating: more waste = more migration.
+number of live cooldowns (re-writing their Tombstone records), of `con:`
+limits and of pauses (re-writing their Setting records), and of schedule
+owners with a record there (re-writing each owner's ScheduleSet, which
+carries its entries' last fires). This frees the oldest file for GC. Self-regulating: more waste = more migration.
 
 ### Storage budget
 
@@ -620,7 +650,7 @@ This prevents multiple tuber instances from writing to the same WAL.
 | 7       | 12 bytes    | StateChange payload gains `change_epoch_secs` (u64), so a delayed job replays with its remaining delay. |
 | 8       | 12 bytes    | Tombstone (0x03) and IdMark (0x04) records. A cooldown no longer depends on its job's FullJob record surviving GC, and job ids never go backwards. Deletes write `expiry_epoch_secs = 0`. Startup on an older WAL needs `--migrate-wal`; an older tuber can't read v8 segments. |
 | 9       | 12 bytes    | ToastMark (0x05) records the TOAST recovery point, so startup tells a torn TOAST tail from corruption. FullJob body kind 0x02 carries the TOAST body's CRC32. ScheduleSet (0x06) and ScheduleFired (0x07) hold the recurring schedules, which were two files beside the WAL. Startup on an older WAL needs `--migrate-wal`. An older tuber sets a v9 newest segment aside as `.corrupt` and starts without it, and refuses an older one. The header's third word, `flags`, was still written as 0 and ignored on read. It later became the replication generation with no version change (see File Header). |
-| 10      | 12 bytes    | FullJob and StateChange can end in extension fields, which a reader that doesn't know them skips. Startup on an older WAL needs `--migrate-wal`. 0.21.0 to 0.23.0 refuse a v10 segment; older tubers take it for damage (below). |
+| 10      | 12 bytes    | FullJob and StateChange can end in extension fields, which a reader that doesn't know them skips. Setting (0x08) records keep a `con:` key's limit and a tube's pause over a restart. Startup on an older WAL needs `--migrate-wal`. 0.21.0 to 0.23.0 refuse a v10 segment; older tubers take it for damage (below). |
 
 ## Compatibility
 

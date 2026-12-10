@@ -83,7 +83,7 @@ The beanstalkd primitives, intact:
 - **Named tubes** — separate queues, default is `default`.
 - **Bury & kick** — set aside problem jobs, kick them back to ready when fixed.
 - **Peek** — inspect jobs without reserving them.
-- **Pause** — temporarily stop a tube from serving jobs.
+- **Pause** — temporarily stop a tube from serving jobs. With `-b`, a restart doesn't unpause it.
 
 Plus tuber's extensions — see [Unique Jobs](#unique-jobs-idempotency), [Job Dependencies](#job-dependencies-fan-out--fan-in), [Concurrency Keys](#concurrency-keys), [Recurring Schedules](#recurring-schedules), [Weighted Reserve](#weighted-reserve), and [Batch Operations](#batch-operations).
 
@@ -314,7 +314,7 @@ con-set shopify limit=4 interval=500
 CON_SET limit=4 interval=500
 ```
 
-The jobs then name only the key (`con:shopify`). While the key waits out its interval, `reserve` hands out other jobs, and a parked reserve starts the moment the interval ends. `limit=0` pauses the key. `if-interval=<ms>` makes it a compare-and-set, so a worker that sees a 429 can back off without ten workers each doubling the interval. `stats-con <key>` and `list-cons` show the settings, and `reserve-meta` reports them on each job. **In this release they're held in memory only**, so a restart clears them: have apps send theirs on connect with `if-limit=-` / `if-interval=-`, which leaves values tuned by hand alone. See [`docs/protocol.md`](docs/protocol.md#concurrency-key-commands).
+The jobs then name only the key (`con:shopify`). While the key waits out its interval, `reserve` hands out other jobs, and a parked reserve starts the moment the interval ends. `limit=0` pauses the key. `if-interval=<ms>` makes it a compare-and-set, so a worker that sees a 429 can back off without ten workers each doubling the interval. `stats-con <key>` and `list-cons` show the settings, and `reserve-meta` reports them on each job. With `-b` a limit is kept over a restart; **an interval isn't yet**, so have apps send theirs on connect with `if-interval=-`, which leaves a value tuned by hand alone. See [`docs/protocol.md`](docs/protocol.md#concurrency-key-commands).
 
 **A key is shared across tubes, so give it one limit everywhere.** A single plain `con:k` job, put from any tube or app, holds every `con:k` job to one at a time for as long as it's ready or reserved, including while its tube is paused.
 

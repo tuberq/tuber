@@ -397,6 +397,9 @@ pub struct Tube {
     pub watching_ct: u32,
     pub pause: Duration,
     pub unpause_at: Option<Instant>,
+    /// The pause's WAL record, which holds a reference on its segment until
+    /// the pause ends. `None` without persistence.
+    pub pause_record: Option<crate::wal::RecordRef>,
     /// The parked reserves watching this tube, by arrival (`seq`), so the
     /// first is the one a job here should go to.
     pub waiters: BTreeSet<u64>,
@@ -416,6 +419,7 @@ impl Tube {
             watching_ct: 0,
             pause: Duration::ZERO,
             unpause_at: None,
+            pause_record: None,
             waiters: BTreeSet::new(),
         }
     }
@@ -468,8 +472,8 @@ impl Tube {
     /// `aft:` jobs are the same: they live on their group's waiting list,
     /// and `held_ct` keeps the tube for group completion to promote into.
     ///
-    /// An unexpired pause also holds the tube open. The pause lives
-    /// nowhere but this struct, so reaping a drained-but-paused tube
+    /// An unexpired pause also holds the tube open. Memory holds the pause
+    /// nowhere but in this struct, so reaping a drained-but-paused tube
     /// silently discards it: the operator's "stop this tube while we
     /// investigate" survives only as long as the last job does, and work
     /// arriving afterwards is reservable immediately. Keeping it costs

@@ -1,5 +1,13 @@
 # Changes
 
+## Unreleased
+
+**Upgrading with `-b`: start once with `--migrate-wal`.** The WAL is now format v10 (below). Nothing is rewritten, but 0.23.0 and older can't read what this version writes. **Back the directory up first, and to roll back, restore the backup.** 0.21.0 to 0.23.0 refuse to start on a directory this version has run on; don't start an older one on it, as it would take the new segments for damage and come up without their jobs.
+
+**A `con:` key's limit and a tube's pause outlast a restart** ([#13](https://github.com/tuberq/tuber/issues/13)). Both were held in memory only, so a restart un-paused every tube and every `limit=0` key, and put limits back to the jobs' `:N`. With `-b` they're now in the WAL. A pause ends when it would have: the time the server is down counts. An app that sends its limit on connect with `if-limit=-` can go on doing so, but now a restart doesn't clear the old one, so to change the app's limit, send the new one without the check. A `con-set` interval is still lost in a restart.
+
+**WAL v10.** Job and state-change records can end in extra fields, which a tuber that doesn't know them skips, so a later version can store something new about a job without another `--migrate-wal`. `docs/wal-format.md` has the layout, and a table of what each release reads and writes.
+
 ## v0.23.0
 
 **Upgrading from 0.22.0 needs nothing.** The WAL (v9) and TOAST (v2) formats are unchanged, so rolling back is starting the older image. One thing a client could trip on: a put with two tags of the same kind is now refused (below). From 0.16.0 or older, follow 0.17.0's upgrade note below: start once with `--migrate-wal`.

@@ -3595,13 +3595,6 @@ async fn ck_wal_v9_fixture(c: &mut TestConn) {
     c.ckresp("USING gone\r\n").await;
     c.mustsend("put 0 0 60 4 idp:paid-9:4000000000\r\npaid\r\n").await;
     c.ckresp("INSERTED 9 DELETED\r\n").await;
-    // The order they were buried in.
-    c.mustsend("use buried\r\n").await;
-    c.ckresp("USING buried\r\n").await;
-    c.mustsend("peek-buried\r\n").await;
-    c.ckresp("FOUND 7 10\r\n").await;
-    c.ckresp("buried-1st\r\n").await;
-
     ck_stats(
         c,
         "stats-schedule app fired",
@@ -3635,6 +3628,13 @@ async fn test_a_v9_wal_survives_the_upgrade() {
         .unwrap();
     let mut c = srv.connect().await;
     ck_wal_v9_fixture(&mut c).await;
+    // The order they were buried in. Not checked again below: a restart
+    // after compaction loses it, as compaction rewrites jobs in any order.
+    c.mustsend("use buried\r\n").await;
+    c.ckresp("USING buried\r\n").await;
+    c.mustsend("peek-buried\r\n").await;
+    c.ckresp("FOUND 7 10\r\n").await;
+    c.ckresp("buried-1st\r\n").await;
     // Compaction rewrites it all into a segment of this version.
     assert!(
         wal_segment_collected(dir.path(), 1).await,
@@ -3661,4 +3661,141 @@ async fn test_a_v9_wal_survives_the_upgrade() {
     ck_stats(&mut c, "stats-job 3", &["state: ready"]).await;
     c.mustsend("put 0 0 60 1\r\na\r\n").await;
     c.ckresp("INSERTED 15\r\n").await;
+}
+
+// ---------------------------------------------------------------------------
+// Settings in the WAL (v10): con: limits and tube pauses
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_a_con_limit_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    with_wal_server(dir.path(), |mut c| async move {
+        c.mustsend("con-set k limit=0\r\n").await;
+        c.ckresp("CON_SET limit=0 interval=0\r\n").await;
+        c.mustsend("con-set cleared limit=0\r\n").await;
+        c.ckresp("CON_SET limit=0 interval=0\r\n").await;
+        c.mustsend("con-set cleared limit=-\r\n").await;
+        c.ckresp("CON_SET limit=1 interval=0\r\n").await;
+        c.mustsend("put 0 0 60 1 con:k\r\na\r\n").await;
+        c.ckresp("INSERTED 1\r\n").await;
+    })
+    .await;
+
+    with_wal_server(dir.path(), |mut c| async move {
+        c.mustsend("list-cons\r\n").await;
+        assert_eq!(c.read_ok_body().await, "---\n- k\n");
+        ck_stats(&mut c, "stats-con k", &["limit: 0", "limit-set: true"]).await;
+        c.mustsend("reserve-with-timeout 0\r\n").await;
+        c.ckresp("TIMED_OUT\r\n").await;
+
+        c.mustsend("con-set k limit=-\r\n").await;
+        c.ckresp("CON_SET limit=1 interval=0\r\n").await;
+    })
+    .await;
+
+    with_wal_server(dir.path(), |mut c| async move {
+        c.mustsend("list-cons\r\n").await;
+        assert_eq!(c.read_ok_body().await, "---\n");
+        c.mustsend("reserve-with-timeout 0\r\n").await;
+        c.ckresp("RESERVED 1 1\r\n").await;
+        c.ckresp("a\r\n").await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_a_pause_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    with_wal_server(dir.path(), |mut c| async move {
+        // The tube has no jobs: only the pause keeps it.
+        c.mustsend("use p\r\n").await;
+        c.ckresp("USING p\r\n").await;
+        c.mustsend("pause-tube p 3600\r\n").await;
+        c.ckresp("PAUSED\r\n").await;
+    })
+    .await;
+
+    with_wal_server(dir.path(), |mut c| async move {
+        ck_stats(&mut c, "stats-tube p", &["pause: 3600"]).await;
+        c.mustsend("stats-tube p\r\n").await;
+        let stats = c.read_ok_body().await;
+        let left = stats
+            .lines()
+            .find_map(|l| l.strip_prefix("pause-time-left: "));
+        let left: u64 = left.unwrap().parse().unwrap();
+        assert!((3500..=3600).contains(&left), "{stats}");
+
+        c.mustsend("use p\r\n").await;
+        c.ckresp("USING p\r\n").await;
+        c.mustsend("put 0 0 60 1\r\na\r\n").await;
+        c.ckresp("INSERTED 1\r\n").await;
+        c.mustsend("watch p\r\n").await;
+        c.ckresp("WATCHING 2\r\n").await;
+        c.mustsend("reserve-with-timeout 0\r\n").await;
+        c.ckresp("TIMED_OUT\r\n").await;
+
+        c.mustsend("pause-tube p 0\r\n").await;
+        c.ckresp("PAUSED\r\n").await;
+    })
+    .await;
+
+    with_wal_server(dir.path(), |mut c| async move {
+        c.mustsend("watch p\r\n").await;
+        c.ckresp("WATCHING 2\r\n").await;
+        c.mustsend("reserve-with-timeout 0\r\n").await;
+        c.ckresp("RESERVED 1 1\r\n").await;
+        c.ckresp("a\r\n").await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_a_pause_that_ends_while_the_server_is_down_stays_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    with_wal_server(dir.path(), |mut c| async move {
+        c.mustsend("put 0 0 60 1\r\na\r\n").await;
+        c.ckresp("INSERTED 1\r\n").await;
+        c.mustsend("pause-tube default 1\r\n").await;
+        c.ckresp("PAUSED\r\n").await;
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+
+    with_wal_server(dir.path(), |mut c| async move {
+        c.mustsend("reserve-with-timeout 0\r\n").await;
+        c.ckresp("RESERVED 1 1\r\n").await;
+        c.ckresp("a\r\n").await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_settings_outlive_the_segment_they_were_written_to() {
+    let dir = tempfile::tempdir().unwrap();
+    with_wal_server(dir.path(), |mut c| async move {
+        c.mustsend("con-set k limit=3\r\n").await;
+        c.ckresp("CON_SET limit=3 interval=0\r\n").await;
+        c.mustsend("use p\r\n").await;
+        c.ckresp("USING p\r\n").await;
+        c.mustsend("pause-tube p 3600\r\n").await;
+        c.ckresp("PAUSED\r\n").await;
+    })
+    .await;
+
+    let d = dir.path().to_path_buf();
+    with_wal_server(dir.path(), |mut c| async move {
+        ck_stats(&mut c, "stats-con k", &["limit: 3"]).await;
+        assert!(
+            wal_segment_collected(&d, 1).await,
+            "the first segment was never collected"
+        );
+    })
+    .await;
+
+    with_wal_server(dir.path(), |mut c| async move {
+        ck_stats(&mut c, "stats-con k", &["limit: 3", "limit-set: true"]).await;
+        ck_stats(&mut c, "stats-tube p", &["pause: 3600"]).await;
+    })
+    .await;
 }

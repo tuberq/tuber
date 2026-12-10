@@ -194,8 +194,8 @@ it can run.
 command for it yet: a `limit` that overrides every job's `:n`, up or down
 (`limit=0` pauses the key), and an `interval` in ms, the least time between
 starts of its jobs across every tube and worker, so `interval=500` is 2 a
-second. Jobs then name only the key (`con:shopify`). They're held in memory
-only: a restart clears them.
+second. Jobs then name only the key (`con:shopify`). With `-b` a limit is
+kept over a restart (tuber after 0.23.0); an interval isn't.
 
 **An `aft:` job checks its group once**, when it is put (or when its delay is
 up). If the group has no pending jobs then, the job is released, and it stays

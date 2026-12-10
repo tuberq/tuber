@@ -52,6 +52,8 @@ const WAL_MAGIC: &[u8; 4] = b"TWAL";
 /// - v10: `FullJob` and state-change records can end in extension fields,
 ///   each an id, a length and its bytes ([`PayloadReader::ext_field`]). A
 ///   reader skips the ids it doesn't know, so a later field needs no bump.
+///   A setting record holds a `con:` key's limit or a tube's pause, so they
+///   outlast a restart ([`StoredSetting`]).
 pub const WAL_VERSION: u32 = 10;
 /// The oldest WAL version this binary reads.
 pub const WAL_VERSION_MIN: u32 = 3;
@@ -68,6 +70,7 @@ const RECORD_TYPE_ID_MARK: u8 = 0x04; // v8
 const RECORD_TYPE_TOAST_MARK: u8 = 0x05; // v9
 const RECORD_TYPE_SCHEDULE_SET: u8 = 0x06; // v9
 const RECORD_TYPE_SCHEDULE_FIRED: u8 = 0x07; // v9
+const RECORD_TYPE_SETTING: u8 = 0x08; // v10
 /// First version with tombstone and id-mark records.
 const WAL_VERSION_TOMBSTONES: u32 = 8;
 /// First version with TOAST marks and body CRCs.
@@ -76,6 +79,13 @@ const WAL_VERSION_TOAST_MARKS: u32 = 9;
 const WAL_VERSION_SCHEDULES: u32 = 9;
 /// First version with extension fields.
 const WAL_VERSION_EXT_FIELDS: u32 = 10;
+/// First version with setting records.
+const WAL_VERSION_SETTINGS: u32 = 10;
+
+// Setting kinds
+const SETTING_UNKNOWN: u8 = 0;
+const SETTING_CON_LIMIT: u8 = 1;
+const SETTING_TUBE_PAUSE: u8 = 2;
 /// Size of an id-mark record: type(1) + high_water(8) + payload_len(4) + crc(4).
 #[cfg(test)]
 const ID_MARK_RECORD_SIZE: usize = 1 + 8 + 4 + 4;
@@ -415,6 +425,50 @@ pub struct ReplayedSchedules {
     pub seen: bool,
 }
 
+/// A setting made on a running server, as the WAL holds it (v10). A record
+/// holds one, superseding any earlier record of the same one; `None` clears
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoredSetting {
+    /// `con-set`'s limit on a `con:` key.
+    ConLimit { key: String, limit: Option<u32> },
+    /// A tube's pause.
+    TubePause {
+        tube: String,
+        pause: Option<StoredPause>,
+    },
+    /// A kind this tuber doesn't know, which a later one wrote: skipped.
+    Unknown,
+}
+
+/// A tube's pause: `length` from when it was paused, to `ends_at`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoredPause {
+    pub length: Duration,
+    pub ends_at: Timestamp,
+}
+
+impl StoredSetting {
+    /// Which setting this is: its kind and the key or tube it's on.
+    fn slot(&self) -> Option<(u8, String)> {
+        match self {
+            StoredSetting::ConLimit { key, .. } => Some((SETTING_CON_LIMIT, key.clone())),
+            StoredSetting::TubePause { tube, .. } => Some((SETTING_TUBE_PAUSE, tube.clone())),
+            StoredSetting::Unknown => None,
+        }
+    }
+
+    /// Whether the record sets something that still holds at `now`, rather
+    /// than clearing it: one that does holds a reference on its segment.
+    fn holds_at(&self, now: Timestamp) -> bool {
+        match self {
+            StoredSetting::ConLimit { limit, .. } => limit.is_some(),
+            StoredSetting::TubePause { pause, .. } => pause.is_some_and(|p| p.ends_at > now),
+            StoredSetting::Unknown => false,
+        }
+    }
+}
+
 /// What [`Wal::replay`] returns: `(jobs, next_job_id, idempotency
 /// tombstones, orphaned body ids, buried order)`.
 pub type ReplayOutcome = (
@@ -471,6 +525,8 @@ pub enum WalRecord {
         name: String,
         last_fire: Option<Timestamp>,
     },
+    /// A `con:` key's limit or a tube's pause (v10+).
+    Setting(StoredSetting),
 }
 
 impl WalRecord {
@@ -527,6 +583,7 @@ impl WalRecord {
                 name,
                 last_fire: *last_fire,
             },
+            WalRecord::Setting(setting) => WalEvent::Setting(setting),
         }
     }
 }
@@ -662,6 +719,9 @@ pub enum WalEvent<'a> {
         name: &'a str,
         last_fire: Option<Timestamp>,
     },
+    /// A Setting record was appended: a `con:` key's limit or a tube's
+    /// pause, set or cleared.
+    Setting(&'a StoredSetting),
 }
 
 /// The entries of a [`WalEvent::ScheduleSet`], in record order. Borrowed
@@ -956,6 +1016,34 @@ pub fn serialize_schedule_fired(owner: &str, name: &str, last_fire: Option<Times
     p.frame(RECORD_TYPE_SCHEDULE_FIRED, 0)
 }
 
+/// A v10 setting record: its kind, the key or tube it's on, a flag byte that
+/// is 1 if it's set, and then its value.
+pub fn serialize_setting(setting: &StoredSetting) -> Vec<u8> {
+    let mut p = Payload::with_capacity(0);
+    match setting {
+        StoredSetting::ConLimit { key, limit } => {
+            p.0.push(SETTING_CON_LIMIT);
+            p.str16(key);
+            p.0.push(limit.is_some().into());
+            if let Some(limit) = limit {
+                p.0.extend_from_slice(&limit.to_le_bytes());
+            }
+        }
+        StoredSetting::TubePause { tube, pause } => {
+            p.0.push(SETTING_TUBE_PAUSE);
+            p.str16(tube);
+            p.0.push(pause.is_some().into());
+            if let Some(StoredPause { length, ends_at }) = pause {
+                // A pause is set in whole seconds, as a u32.
+                p.0.extend_from_slice(&(length.as_secs() as u32).to_le_bytes());
+                p.time(*ends_at);
+            }
+        }
+        StoredSetting::Unknown => p.0.push(SETTING_UNKNOWN),
+    }
+    p.frame(RECORD_TYPE_SETTING, 0)
+}
+
 /// Builds a record: type(1) + job_id(8) + payload_len(4) + payload +
 /// crc(4), the CRC covering everything before it. The payload is written
 /// after room for the header [`Payload::frame`] fills in, so it is copied
@@ -1062,9 +1150,17 @@ impl<'a> PayloadReader<'a> {
     }
 
     fn opt_time(&mut self) -> Result<Option<Timestamp>, WalError> {
-        match self.take(1)?[0] {
+        self.opt(Self::time)
+    }
+
+    /// A flag byte, then the value `read` takes if the flag is 1.
+    fn opt<T>(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Result<T, WalError>,
+    ) -> Result<Option<T>, WalError> {
+        match self.u8()? {
             0 => Ok(None),
-            1 => self.time().map(Some),
+            1 => read(self).map(Some),
             _ => Err(WalError::InvalidData),
         }
     }
@@ -1165,6 +1261,7 @@ pub fn deserialize_record(data: &[u8], version: u32) -> Result<(WalRecord, usize
         RECORD_TYPE_SCHEDULE_FIRED if version >= WAL_VERSION_SCHEDULES => {
             deserialize_schedule_fired(data)
         }
+        RECORD_TYPE_SETTING if version >= WAL_VERSION_SETTINGS => deserialize_setting(data),
         _ => Err(WalError::UnknownRecordType(record_type)),
     }
 }
@@ -1257,6 +1354,29 @@ fn deserialize_schedule_fired(data: &[u8]) -> Result<(WalRecord, usize), WalErro
         },
         total_len,
     ))
+}
+
+fn deserialize_setting(data: &[u8]) -> Result<(WalRecord, usize), WalError> {
+    let (_, payload, total_len) = unframe_record(data)?;
+    let mut r = PayloadReader(payload);
+    let setting = match r.u8()? {
+        SETTING_CON_LIMIT => StoredSetting::ConLimit {
+            key: r.str16()?,
+            limit: r.opt(PayloadReader::u32)?,
+        },
+        SETTING_TUBE_PAUSE => StoredSetting::TubePause {
+            tube: r.str16()?,
+            pause: r.opt(|r| {
+                Ok(StoredPause {
+                    length: Duration::from_secs(r.u32()?.into()),
+                    ends_at: r.time()?,
+                })
+            })?,
+        },
+        _ => return Ok((WalRecord::Setting(StoredSetting::Unknown), total_len)),
+    };
+    r.finish()?;
+    Ok((WalRecord::Setting(setting), total_len))
 }
 
 fn deserialize_full_job(data: &[u8], version: u32) -> Result<(WalRecord, usize), WalError> {
@@ -1744,6 +1864,7 @@ pub struct Wal {
     toast_mark: Option<DurablePoint>,
     /// The schedules the last replay found, until taken.
     replayed_schedules: ReplayedSchedules,
+    replayed_settings: Vec<(StoredSetting, RecordRef)>,
     /// What the last replay did to segments beyond reading them.
     startup_changes: Vec<StartupChange>,
     /// Optional tap on the write path; see [`WalObserver`]. Absent in
@@ -1876,6 +1997,7 @@ impl Wal {
             body_store: None,
             toast_mark: None,
             replayed_schedules: ReplayedSchedules::default(),
+            replayed_settings: Vec::new(),
             startup_changes: Vec::new(),
             observer: None,
             generation: 0,
@@ -2490,6 +2612,17 @@ impl Wal {
         Ok(self.hold(record))
     }
 
+    /// Journal a setting. One that holds keeps a reference on its segment,
+    /// returned so the caller can release it once it's changed, cleared or
+    /// over ([`Wal::release_record`]) and compaction can carry it forward.
+    /// One that clears holds none, as for a tombstone.
+    pub fn write_setting(&mut self, setting: &StoredSetting) -> io::Result<Option<RecordRef>> {
+        let record = self.append(&serialize_setting(setting), WalEvent::Setting(setting))?;
+        Ok(setting
+            .holds_at(Timestamp::now())
+            .then(|| self.hold(record)))
+    }
+
     /// Append `record` to the current segment, taking no reference, and tee
     /// it to the observer as `event`. Every record goes through here, so a
     /// new kind can't miss the tee; only the marks a segment opens with and
@@ -2530,6 +2663,18 @@ impl Wal {
     /// The schedules the last [`Wal::replay`] found. Empty if taken already.
     pub fn take_replayed_schedules(&mut self) -> ReplayedSchedules {
         std::mem::take(&mut self.replayed_schedules)
+    }
+
+    /// The settings the last [`Wal::replay`] found that still hold, with the
+    /// records holding them. Empty if taken already.
+    pub fn take_replayed_settings(&mut self) -> Vec<(StoredSetting, RecordRef)> {
+        std::mem::take(&mut self.replayed_settings)
+    }
+
+    /// Bytes of the records that hold a reference on their segment.
+    #[cfg(test)]
+    pub fn alive_bytes(&self) -> u64 {
+        self.alive_bytes
     }
 
     /// What the last [`Wal::replay`] did to segments beyond reading them:
@@ -2632,11 +2777,13 @@ impl Wal {
         // caller can drop them after rebuilding state.
         let mut orphan_bodies: Vec<BodyId> = Vec::new();
         let mut schedules = ReplayedSchedules::default();
+        let mut settings: HashMap<(u8, String), (StoredSetting, RecordRef)> = HashMap::new();
         let replay_time = SystemTime::now();
         let replay_epoch = replay_time
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        let replay_now = Timestamp::now();
 
         // Read and process each file
         let file_infos: Vec<(u64, PathBuf)> =
@@ -2996,6 +3143,20 @@ impl Wal {
                                     }
                                 }
                             }
+                            WalRecord::Setting(setting) => {
+                                if let Some(slot) = setting.slot() {
+                                    if let Some((_, old)) = settings.remove(&slot) {
+                                        self.release_record(old);
+                                    }
+                                    if setting.holds_at(replay_now) {
+                                        let record = self.hold(RecordRef {
+                                            seq: *seq,
+                                            len: consumed as u32,
+                                        });
+                                        settings.insert(slot, (setting, record));
+                                    }
+                                }
+                            }
                         }
                         offset += consumed;
                     }
@@ -3122,6 +3283,7 @@ impl Wal {
         }
         buried_order.reverse();
         self.replayed_schedules = schedules;
+        self.replayed_settings = settings.into_values().collect();
 
         Ok((jobs, max_id + 1, tombstones, orphan_bodies, buried_order))
     }
@@ -4486,6 +4648,106 @@ mod tests {
     }
 
     /// A WAL with a body store attached, as the server runs it.
+    fn con_limit(key: &str, limit: Option<u32>) -> StoredSetting {
+        StoredSetting::ConLimit {
+            key: key.into(),
+            limit,
+        }
+    }
+
+    /// A pause of `tube` for an hour, ending `ends_in` from now.
+    fn pause(tube: &str, ends_in: jiff::SignedDuration) -> StoredSetting {
+        StoredSetting::TubePause {
+            tube: tube.into(),
+            pause: Some(StoredPause {
+                length: Duration::from_secs(3600),
+                ends_at: Timestamp::now() + ends_in,
+            }),
+        }
+    }
+
+    #[test]
+    fn setting_records_round_trip_and_v9_segments_refuse_them() {
+        for setting in [
+            con_limit("shopify", Some(4)),
+            con_limit("shopify", Some(0)),
+            con_limit("shopify", None),
+            pause("emails", jiff::SignedDuration::from_secs(60)),
+            StoredSetting::TubePause {
+                tube: "emails".into(),
+                pause: None,
+            },
+            StoredSetting::Unknown,
+        ] {
+            let record = serialize_setting(&setting);
+            match deserialize_record(&record, WAL_VERSION).unwrap() {
+                (WalRecord::Setting(got), consumed) => {
+                    assert_eq!(got, setting);
+                    assert_eq!(consumed, record.len());
+                }
+                other => panic!("expected a Setting, got {other:?}"),
+            }
+            assert!(matches!(
+                deserialize_record(&record, 9),
+                Err(WalError::UnknownRecordType(RECORD_TYPE_SETTING))
+            ));
+        }
+    }
+
+    #[test]
+    fn replay_keeps_the_settings_that_still_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let hour = jiff::SignedDuration::from_hours(1);
+        let paused = pause("emails", hour);
+        {
+            let mut wal = Wal::open(dir.path(), WalConfig::default()).unwrap();
+            for setting in [
+                con_limit("shopify", Some(4)),
+                con_limit("shopify", Some(2)),
+                con_limit("cleared", Some(2)),
+                con_limit("cleared", None),
+                // A tube of the same name is another setting.
+                pause("shopify", -hour),
+                paused.clone(),
+            ] {
+                wal.write_setting(&setting).unwrap();
+            }
+            // A kind a later tuber might write.
+            let mut p = Payload::with_capacity(0);
+            p.0.extend_from_slice(&[200, 1, 2, 3]);
+            let record = p.frame(RECORD_TYPE_SETTING, 0);
+            wal.append(&record, WalEvent::Setting(&StoredSetting::Unknown))
+                .unwrap();
+            wal.write_put(&mut make_test_job(1, b"x")).unwrap();
+            wal.sync().unwrap();
+        }
+        let mut wal = Wal::open(dir.path(), WalConfig::default()).unwrap();
+        let (jobs, ..) = wal.replay().unwrap();
+        assert_eq!(jobs.len(), 1, "the record after the unknown kind");
+        let mut found: Vec<StoredSetting> =
+            wal.take_replayed_settings().into_iter().map(|(s, _)| s).collect();
+        found.sort_by_key(StoredSetting::slot);
+        assert_eq!(found, [con_limit("shopify", Some(2)), paused]);
+    }
+
+    #[test]
+    fn a_setting_that_holds_pins_its_segment_until_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wal = Wal::open(dir.path(), WalConfig::with_max_file_size(1)).unwrap();
+        let limit = wal.write_setting(&con_limit("k", Some(2))).unwrap().unwrap();
+        let cleared = wal.write_setting(&con_limit("other", None)).unwrap();
+        assert_eq!(cleared, None);
+        let over = pause("t", jiff::SignedDuration::from_secs(-1));
+        assert_eq!(wal.write_setting(&over).unwrap(), None);
+        wal.sync().unwrap();
+        wal.gc();
+        assert!(segment(dir.path(), limit.seq).exists(), "pinned");
+
+        wal.release_record(limit);
+        wal.gc();
+        assert!(!segment(dir.path(), limit.seq).exists(), "released");
+    }
+
     fn wal_with_body_store(dir: &Path) -> (Wal, Arc<BodyStore>) {
         let bs = Arc::new(BodyStore::open(&dir.join("toast"), 4096).unwrap());
         let mut wal = Wal::open(dir, WalConfig::default()).unwrap();
@@ -6342,6 +6604,7 @@ mod tests {
             name: String,
             last_fire: Option<jiff::Timestamp>,
         },
+        Setting(StoredSetting),
     }
 
     /// Observer that records everything it sees behind shared handles the
@@ -6402,6 +6665,7 @@ mod tests {
                     name: name.to_string(),
                     last_fire,
                 },
+                WalEvent::Setting(setting) => SeenRecord::Setting(setting.clone()),
             }
         }
     }
@@ -6602,6 +6866,7 @@ mod tests {
             wal.write_schedule_set("app", &set).unwrap();
             wal.write_schedule_fired("app", &format!("s{id}"), Some(ts("2026-10-11T04:00:00Z")))
                 .unwrap();
+            wal.write_setting(&con_limit("shopify", Some(id as u32))).unwrap();
             wal.sync().unwrap();
         }
         // The owner's removal: a set with no entries.
@@ -6628,6 +6893,7 @@ mod tests {
             "ToastMark",
             "ScheduleSet",
             "ScheduleFired",
+            "Setting",
         ] {
             assert!(
                 in_files

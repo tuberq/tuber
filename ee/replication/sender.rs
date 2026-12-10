@@ -187,6 +187,7 @@ impl WalObserver for StreamSender {
                 name: name.to_owned(),
                 last_fire,
             },
+            WalEvent::Setting(setting) => WalRecord::Setting(setting.clone()),
         };
         self.forward(TeeFrame::Record { pos, record });
     }

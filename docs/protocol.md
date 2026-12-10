@@ -429,12 +429,13 @@ a **limit** on how many of its jobs are reserved at once, and an
 and worker. Scraping a site at one request every 5 s is `interval=5000`; at
 2 a second, with up to 4 at once, `limit=4 interval=500`.
 
-**Settings are held in memory only, in this release.** A restart clears
-them, and so does a replica's promotion: limits go back to the jobs' `:N`,
-and there's no interval until something sets one again. Have apps send
-their settings on every connect with `if-limit=-` / `if-interval=-` (below),
-which puts them back after a restart without undoing anything tuned by hand.
-They're kept in the WAL from its next format version.
+**With `-b`, a limit is kept over a restart. An interval isn't yet**, and
+without `-b` neither is: the limit goes back to the jobs' `:N`, and there's
+no interval until something sets one again. Have apps send theirs on every
+connect with `if-limit=-` / `if-interval=-` (below), which puts back what a
+restart cleared without undoing anything tuned by hand. A limit sent that way
+does nothing once the key has one, so an app whose limit changes has to send
+the new one without the check.
 
 What applies to a key:
 
@@ -571,6 +572,9 @@ Response: `OK <bytes>\r\n<yaml>\r\n` or `USING <tube>\r\n`
 Pause a tube for `<delay>` seconds. A `<delay>` of `0` unpauses the tube
 immediately: `stats-tube` reports `pause: 0` / `pause-time-left: 0` and any
 client blocked in `reserve` is served at once.
+
+With `-b` a pause is kept over a restart, and ends when it would have: the
+time the server is down counts.
 
 Response: `PAUSED\r\n` or `NOT_FOUND\r\n`
 

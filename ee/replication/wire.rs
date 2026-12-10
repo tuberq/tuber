@@ -23,8 +23,8 @@ use tuber::body_store::{BodyStore, BodyStoreError};
 use tuber::job::{BodyId, BodyRef};
 use tuber::wal::{
     Position, WAL_VERSION, WalRecord, deserialize_record, serialize_full_job, serialize_id_mark,
-    serialize_schedule_fired, serialize_schedule_set, serialize_state_change, serialize_toast_mark,
-    serialize_tombstone,
+    serialize_schedule_fired, serialize_schedule_set, serialize_setting, serialize_state_change,
+    serialize_toast_mark, serialize_tombstone,
 };
 
 /// A WAL record at a position.
@@ -187,6 +187,7 @@ pub fn serialize_for_wire(
             name,
             last_fire,
         } => (serialize_schedule_fired(owner, name, *last_fire), 0),
+        WalRecord::Setting(setting) => (serialize_setting(setting), 0),
     })
 }
 

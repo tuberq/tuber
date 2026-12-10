@@ -10,7 +10,9 @@ use tuber::body_store::{BodyStore, BodyStoreError, DEFAULT_SEGMENT_SIZE};
 use tuber::ee::replication::wire::{self, FLAG_BODY_MISSING, Frame};
 use tuber::ee::replication::{StreamLost, StreamReceiver, TeeFrame, stream_channel};
 use tuber::job::{BodyId, BodyRef, Job, JobState};
-use tuber::wal::{Position, ScheduleRecord, StateChangeReason, Wal, WalConfig, WalRecord};
+use tuber::wal::{
+    Position, ScheduleRecord, StateChangeReason, StoredSetting, Wal, WalConfig, WalRecord,
+};
 
 fn make_job(id: u64, body_id: BodyId) -> Job {
     let mut job = Job::new(
@@ -195,7 +197,7 @@ fn through_the_wire(frame: TeeFrame) -> WalRecord {
 }
 
 #[test]
-fn schedule_records_and_tombstones_cross_the_wire() {
+fn schedule_records_tombstones_and_settings_cross_the_wire() {
     let dir = tempfile::tempdir().unwrap();
     let mut wal = Wal::open(dir.path(), WalConfig::default()).unwrap();
     let (sender, receiver) = stream_channel(64);
@@ -220,6 +222,11 @@ fn schedule_records_and_tombstones_cross_the_wire() {
     wal.write_schedule_set::<Vec<u8>>("app", &[]).unwrap();
     wal.write_tombstone("tube", "key-1", 9, 1_760_000_100)
         .unwrap();
+    let limit = StoredSetting::ConLimit {
+        key: "shopify".to_owned(),
+        limit: Some(4),
+    };
+    wal.write_setting(&limit).unwrap();
 
     match through_the_wire(next_past_marks(&receiver)) {
         WalRecord::ScheduleSet { owner, entries } => {
@@ -258,6 +265,10 @@ fn schedule_records_and_tombstones_cross_the_wire() {
             (9, "tube", "key-1", 1_760_000_100)
         ),
         other => panic!("expected the tombstone, got {other:?}"),
+    }
+    match through_the_wire(next_past_marks(&receiver)) {
+        WalRecord::Setting(setting) => assert_eq!(setting, limit),
+        other => panic!("expected the setting, got {other:?}"),
     }
 }
 

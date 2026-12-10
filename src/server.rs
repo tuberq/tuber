@@ -15,7 +15,9 @@ use crate::conn::{ConnState, ReserveMode, WatchedTube};
 use crate::job::{BodyId, BodyRef, Job, JobExt, JobState, URGENT_THRESHOLD};
 use crate::protocol::{self, BatchJob, Command, MAX_DELETE_BATCH, ReservedJob, Response};
 use crate::tube::{Cooldown, Tube, TubeStats};
-use crate::wal::{IdpTombstone, StateChangeReason, Wal, WalObserver};
+use crate::wal::{
+    IdpTombstone, RecordRef, StateChangeReason, StoredPause, StoredSetting, Wal, WalObserver,
+};
 
 /// EWMA smoothing factor for all timing stats (processing time, queue time).
 const EWMA_ALPHA: f64 = 0.1;
@@ -1003,8 +1005,22 @@ impl ServerState {
         );
     }
 
-    /// Release the reference a cooldown's WAL record holds on its segment.
-    fn release_wal_record(&mut self, record: Option<crate::wal::RecordRef>) {
+    /// Persist `setting`, if there's a WAL: its record, if it holds one.
+    /// `op` names the write if it fails. The setting then stands in memory
+    /// only, as a state change to a job does once the WAL has failed.
+    fn record_setting(&mut self, op: &str, setting: &StoredSetting) -> Option<RecordRef> {
+        match self.wal.as_mut()?.write_setting(setting) {
+            Ok(record) => record,
+            Err(e) => {
+                self.fail_wal(op, e);
+                None
+            }
+        }
+    }
+
+    /// Release the reference a cooldown's or a setting's WAL record holds on
+    /// its segment.
+    fn release_wal_record(&mut self, record: Option<RecordRef>) {
         if let (Some(record), Some(wal)) = (record, self.wal.as_mut()) {
             wal.release_record(record);
         }
@@ -3338,8 +3354,8 @@ impl ServerState {
         Response::KickedOne
     }
 
-    fn cmd_pause_tube(&mut self, tube: &str, delay: u32) -> Response {
-        let tube = match self.tubes.get_mut(tube) {
+    fn cmd_pause_tube(&mut self, tube_name: &str, delay: u32) -> Response {
+        let tube = match self.tubes.get_mut(tube_name) {
             Some(t) => t,
             None => return Response::NotFound,
         };
@@ -3357,6 +3373,7 @@ impl ServerState {
             tube.pause = Duration::ZERO;
             tube.unpause_at = None;
             tube.stat.pause_ct += 1;
+            self.record_tube_pause("pause-tube write", tube_name);
             // Waiters parked while the tube was paused are servable now; the
             // tick would get to them, but only up to 100 ms late.
             self.process_queue();
@@ -3367,8 +3384,33 @@ impl ServerState {
         tube.pause = delay_dur;
         tube.unpause_at = Some(Instant::now() + delay_dur);
         tube.stat.pause_ct += 1;
+        self.record_tube_pause("pause-tube write", tube_name);
 
         Response::Paused
+    }
+
+    /// Persist a tube's pause as it now stands, releasing the record it
+    /// supersedes. `op` names the write if it fails.
+    fn record_tube_pause(&mut self, op: &str, tube_name: &str) {
+        let Some(tube) = self.tubes.get(tube_name) else {
+            return;
+        };
+        let old = tube.pause_record;
+        // The wall clock, as it has to hold over a restart.
+        let pause = tube.unpause_at.map(|at| StoredPause {
+            length: tube.pause,
+            ends_at: jiff::Timestamp::now() + at.saturating_duration_since(Instant::now()),
+        });
+        // Unpausing a tube that isn't paused: nothing to clear.
+        if pause.is_none() && old.is_none() {
+            return;
+        }
+        let tube = tube_name.to_owned();
+        let record = self.record_setting(op, &StoredSetting::TubePause { tube, pause });
+        if let Some(tube) = self.tubes.get_mut(tube_name) {
+            tube.pause_record = record;
+        }
+        self.release_wal_record(old);
     }
 
     fn cmd_stats_job(&self, id: u64) -> Response {
@@ -4980,6 +5022,7 @@ fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
         );
         let (mut jobs, next_id, tombstones, orphan_bodies, buried_order) = wal.replay()?;
         let replayed_schedules = wal.take_replayed_schedules();
+        let replayed_settings = wal.take_replayed_settings();
         let job_count = jobs.len();
         let tombstone_count = tombstones.len();
 
@@ -5131,6 +5174,7 @@ fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
         }
 
         state.restore_jobs(jobs, next_id, tombstones, buried_order);
+        state.restore_settings(replayed_settings);
 
         // Hand the body store to the WAL so every WAL fsync is preceded
         // by a TOAST fsync — the durability invariant for v5 records.

@@ -3978,6 +3978,101 @@ fn a_put_in_a_strict_batch_whose_fsync_fails_is_not_run() {
     assert_eq!(s.stats.reserved_ct, 0);
 }
 
+fn con_set(
+    s: &mut ServerState,
+    c: u64,
+    limit: Setting<u32>,
+    interval: Setting<Duration>,
+) -> Response {
+    let cs = ConSet {
+        key: "k".into(),
+        limit,
+        interval,
+        if_limit: None,
+        if_interval: None,
+    };
+    s.handle_command(c, Command::ConSet(cs), None)
+}
+
+/// Clients send their settings each time they connect, so one that changes
+/// nothing mustn't cost a write.
+#[test]
+fn con_set_writes_only_a_limit_that_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = make_wal_state(dir.path(), Duration::from_millis(100));
+    let c = register(&mut s);
+    let written = |s: &ServerState| s.wal.as_ref().unwrap().total_disk_bytes();
+
+    con_set(&mut s, c, Setting::Set(4), Setting::Keep);
+    let one = written(&s);
+    con_set(&mut s, c, Setting::Set(4), Setting::Keep);
+    let interval = Setting::Set(Duration::from_secs(1));
+    con_set(&mut s, c, Setting::Keep, interval);
+    assert_eq!(written(&s), one, "no change of limit");
+    con_set(&mut s, c, Setting::Set(5), Setting::Keep);
+    assert!(written(&s) > one);
+
+    // Clearing both drops the key's entry, its record with it.
+    con_set(&mut s, c, Setting::Clear, Setting::Clear);
+    assert!(s.cons.get("k").is_none());
+    let cleared = written(&s);
+    con_set(&mut s, c, Setting::Clear, Setting::Keep);
+    assert_eq!(written(&s), cleared, "nothing to clear");
+
+    drop(s);
+    assert!(reopen(dir.path()).cons.get("k").is_none());
+}
+
+/// As a delete does, they take effect in memory: a pause is most wanted when
+/// things are going wrong.
+#[test]
+fn settings_still_apply_once_the_wal_has_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = make_wal_state(dir.path(), Duration::from_millis(100));
+    let c = register(&mut s);
+    s.wal.as_mut().unwrap().inject_io_failure();
+
+    let resp = con_set(&mut s, c, Setting::Set(0), Setting::Keep);
+    assert!(matches!(resp, Response::ConSet { limit: 0, .. }), "{resp:?}");
+    assert!(s.wal_failed);
+    let pause = Command::PauseTube {
+        tube: "default".into(),
+        delay: 60,
+    };
+    assert_eq!(s.handle_command(c, pause, None), Response::Paused);
+
+    assert!(s.cons.blocked("k", 1, Instant::now()));
+    assert!(s.tubes["default"].is_paused());
+}
+
+/// A pause's record pins its segment, so it's let go once the pause is over,
+/// on a tube that's kept as on one that isn't.
+#[test]
+fn a_pause_s_record_is_released_when_it_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = make_wal_state(dir.path(), Duration::from_millis(100));
+    let c = register(&mut s);
+    s.ensure_tube("idle");
+    let alive = |s: &ServerState| s.wal.as_ref().unwrap().alive_bytes();
+    let before = alive(&s);
+    for tube in ["default", "idle"] {
+        let pause = Command::PauseTube {
+            tube: tube.into(),
+            delay: 60,
+        };
+        assert_eq!(s.handle_command(c, pause, None), Response::Paused);
+    }
+    s.tick();
+    assert!(alive(&s) > before, "held while paused");
+
+    for tube in ["default", "idle"] {
+        s.tubes.get_mut(tube).unwrap().unpause_at = Some(Instant::now());
+    }
+    s.tick();
+    assert_eq!(alive(&s), before);
+    assert!(!s.tubes.contains_key("idle"));
+}
+
 /// A put taken back leaves nothing behind: its idp: key is free, its group
 /// no longer waits on it, its con: limit is gone, and the memory accounting
 /// matches the jobs left.
@@ -4819,7 +4914,8 @@ impl crate::wal::WalObserver for JobIdObserver {
             crate::wal::WalEvent::IdMark { .. }
             | crate::wal::WalEvent::ToastMark(_)
             | crate::wal::WalEvent::ScheduleSet { .. }
-            | crate::wal::WalEvent::ScheduleFired { .. } => return,
+            | crate::wal::WalEvent::ScheduleFired { .. }
+            | crate::wal::WalEvent::Setting(_) => return,
         };
         self.seen.lock().unwrap().push(id);
     }
