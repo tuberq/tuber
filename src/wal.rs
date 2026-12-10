@@ -1631,6 +1631,13 @@ fn deserialize_full_job(data: &[u8], version: u32) -> Result<(WalRecord, usize),
         rate_key,
     });
     job.reserver_id = None;
+    // The record doesn't say when the job became ready. One never delayed,
+    // held or reserved has been since its put. Any other counts from now.
+    let ready_since_put = state == JobState::Ready
+        && delay.is_zero()
+        && job.after_group().is_none()
+        && (reserve_ct, kick_ct) == (0, 0);
+    job.state_since = if ready_since_put { job.created_at } else { now };
 
     Ok((WalRecord::FullJob(Box::new(job)), total_len))
 }
@@ -2899,6 +2906,7 @@ impl Wal {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let replay_now = Timestamp::now();
+        let replay_started = Instant::now();
 
         // Read and process each file
         let file_infos: Vec<(u64, PathBuf)> =
@@ -3121,6 +3129,28 @@ impl Wal {
                                             let replay_state = match state {
                                                 JobState::Reserved => JobState::Ready,
                                                 other => other,
+                                            };
+                                            job.state_since = match state {
+                                                // Put back by the restart.
+                                                JobState::Reserved => replay_started,
+                                                // An `idp:` put only raised its
+                                                // priority.
+                                                JobState::Ready
+                                                    if job.state == JobState::Ready
+                                                        && reason == StateChangeReason::None =>
+                                                {
+                                                    job.state_since
+                                                }
+                                                _ if change_epoch_secs == 0 => replay_started,
+                                                _ => {
+                                                    let ago = Duration::from_secs(
+                                                        replay_epoch
+                                                            .saturating_sub(change_epoch_secs),
+                                                    );
+                                                    replay_started
+                                                        .checked_sub(ago)
+                                                        .unwrap_or(replay_started)
+                                                }
                                             };
                                             job.state = replay_state;
                                             if replay_state == JobState::Buried {
@@ -5505,6 +5535,76 @@ mod tests {
         assert_eq!(read(&job), 0);
         job.state = JobState::Buried;
         assert_eq!(read(&job), 1_700_000_000_123_456_789);
+    }
+
+    /// After a restart, a job counts as ready from when the WAL says it became
+    /// so, or from the restart when it doesn't say.
+    #[test]
+    fn replay_restores_when_a_job_became_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = || WalConfig::with_max_file_size(1024 * 1024);
+        let now_epoch = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut wal = Wal::open(dir.path(), config()).unwrap();
+        for id in 1..=8 {
+            let ttr = Duration::from_secs(60);
+            let mut job = Job::new(id, 10, Duration::ZERO, ttr, Vec::new(), "t".to_string());
+            external_body(&mut job);
+            job.created_at_epoch = now_epoch - 1000;
+            match id {
+                // Rewritten by compaction after a reserve.
+                6 => job.reserve_ct = 1,
+                // Its delay ended while the server was down.
+                7 => (job.state, job.delay) = (JobState::Delayed, Duration::from_secs(60)),
+                _ => {}
+            }
+            wal.write_put(&mut job).unwrap();
+        }
+        drop(wal);
+
+        let change = |job_id, state, reason, ago| {
+            serialize_state_change(&StateChange {
+                job_id,
+                new_state: Some(state),
+                reason,
+                change_epoch_secs: if ago == 0 { 0 } else { now_epoch - ago },
+                ..StateChange::default()
+            })
+        };
+        use JobState::{Buried, Ready, Reserved};
+        use StateChangeReason as Why;
+        let records = [
+            // 1 has been ready since its put.
+            change(2, Reserved, Why::Reserve, 600),
+            change(2, Ready, Why::Release, 500),
+            // 3 was reserved when the server stopped.
+            change(3, Reserved, Why::Reserve, 400),
+            change(4, Reserved, Why::Reserve, 600),
+            change(4, Buried, Why::Bury, 500),
+            change(4, Ready, Why::Kick, 300),
+            // A duplicate `idp:` put raised 4's priority, and 8's.
+            change(4, Ready, Why::None, 10),
+            change(8, Ready, Why::None, 10),
+            // A pre-v7 record, with no time.
+            change(5, Ready, Why::Release, 0),
+        ];
+        let segment = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .find(|e| e.file_name().to_string_lossy().starts_with(FILE_PREFIX))
+            .unwrap();
+        let mut f = OpenOptions::new().append(true).open(segment.path()).unwrap();
+        f.write_all(&records.concat()).unwrap();
+
+        let mut wal = Wal::open(dir.path(), config()).unwrap();
+        let (jobs, ..) = wal.replay().unwrap();
+        let now = Instant::now();
+        for (id, ready_for) in [(1, 1000), (2, 500), (3, 0), (4, 300), (5, 0), (6, 0), (7, 0), (8, 1000)] {
+            let secs = now.duration_since(jobs[&id].state_since).as_secs();
+            assert!((ready_for..=ready_for + 2).contains(&secs), "job {id}: {secs} s");
+        }
     }
 
     #[test]

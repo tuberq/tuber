@@ -19,6 +19,7 @@ use crate::job::{BodyId, BodyRef, Job, JobExt, JobState, URGENT_THRESHOLD};
 use crate::net::{self, Conn, Listener};
 use crate::protocol::{self, BatchJob, Command, MAX_DELETE_BATCH, ReservedJob, Response};
 use crate::rate::RateKeys;
+use crate::state_times::StateTimes;
 use crate::tube::{Cooldown, Tube, TubeStats};
 use crate::wal::{
     IdpTombstone, RecordRef, StateChangeReason, StoredPause, StoredSetting, Wal, WalObserver,
@@ -30,9 +31,9 @@ const EWMA_ALPHA: f64 = 0.1;
 /// Threshold separating "fast" from "slow" jobs for dual EWMA tracking (seconds).
 const FAST_THRESHOLD: f64 = 0.1;
 
-/// Minimum processing time EWMA (seconds) used in weighted-fair mode to prevent
-/// tubes with very fast jobs from dominating selection.
-const FAIR_EWMA_FLOOR: f64 = 0.01;
+/// Minimum mean time (seconds) used in weighted-fair mode to prevent tubes with
+/// very fast jobs from dominating selection.
+const FAIR_TIME_FLOOR: f64 = 0.01;
 
 /// Fixed memory overhead per live job, covering the Job struct baseline
 /// (~250 bytes of fields), HashMap bucket overhead (~48 bytes), the ready/delay
@@ -48,7 +49,8 @@ const JOB_OVERHEAD_BYTES: u64 = 512;
 /// keys, about 105 of it the expiry index.
 const TOMBSTONE_OVERHEAD_BYTES: u64 = 256;
 
-/// Minimum number of processing time samples before weighted-fair uses EWMA.
+/// Minimum number of times a tube's jobs have been held before weighted-fair
+/// goes by how long.
 /// Below this threshold, raw weights are used.
 const FAIR_MIN_SAMPLES: u64 = 10;
 
@@ -406,7 +408,8 @@ struct GlobalStats {
 struct Detached {
     state: JobState,
     tube_name: Arc<str>,
-    reserved_at: Option<Instant>,
+    state_since: Instant,
+    created_at: Instant,
     idempotency_key: Option<(String, u32)>,
     group: Option<String>,
     has_concurrency_key: bool,
@@ -598,6 +601,9 @@ struct ServerState {
     /// Each `rate:` key's ready jobs, counted as `cons`'s limits are, and its
     /// interval.
     rates: RateKeys,
+    /// When each tube's ready and reserved jobs became so, counted as `cons`'s
+    /// limits are.
+    state_times: StateTimes,
     loss_policy: LossPolicy,
     /// The last job buried's `buried_at`.
     last_buried_at: u64,
@@ -733,6 +739,7 @@ impl ServerState {
             group_waiters: HashMap::new(),
             cons: ConKeys::default(),
             rates: RateKeys::default(),
+            state_times: StateTimes::default(),
             loss_policy: LossPolicy::default(),
             last_buried_at: 0,
             deferred_replies: Vec::new(),
@@ -814,6 +821,7 @@ impl ServerState {
         shrink_if_sparse(&mut self.group_waiters);
         self.cons.shrink_if_sparse();
         self.rates.shrink_if_sparse();
+        self.state_times.shrink_if_sparse();
         shrink_if_sparse(&mut self.waited_tubes);
         for tube in self.tubes.values_mut() {
             tube.shrink_if_sparse();
@@ -892,7 +900,7 @@ impl ServerState {
         self.total_job_bytes = self
             .total_job_bytes
             .saturating_add(Self::job_memory_cost(&job));
-        Self::count_keys(&mut self.cons, &mut self.rates, &job, true);
+        self.count_job(&job, true);
         self.jobs.insert(id, job);
     }
 
@@ -904,7 +912,7 @@ impl ServerState {
         self.total_job_bytes = self
             .total_job_bytes
             .saturating_sub(Self::job_memory_cost(&job));
-        Self::count_keys(&mut self.cons, &mut self.rates, &job, false);
+        self.count_job(&job, false);
         Some(job)
     }
 
@@ -915,31 +923,44 @@ impl ServerState {
         matches!(state, JobState::Ready | JobState::Reserved)
     }
 
-    /// Count what a job in its state counts toward its keys (`add`), or stop
-    /// counting it: its `con:` limit while it's ready or reserved, and toward
-    /// its `rate:` key's ready jobs.
-    fn count_keys(cons: &mut ConKeys, rates: &mut RateKeys, job: &Job, add: bool) {
+    /// Count what a job in its state counts toward (`add`), or stop counting
+    /// it: its `con:` key's limit and its tube's times while it's ready or
+    /// reserved, and its `rate:` key's ready jobs while it's ready.
+    fn count_job(&mut self, job: &Job, add: bool) {
         if Self::counts_con_limit(job.state) {
-            cons.count_declared(job, add);
+            self.cons.count_declared(job, add);
         }
         if job.state == JobState::Ready {
-            rates.count_ready(job, add);
+            self.rates.count_ready(job, add);
         }
+        self.state_times.count(job, add);
     }
 
-    /// Move a job in the map to `state`, keeping its keys' counts. Every
-    /// state change of a job in the map goes through here. A field-level
-    /// helper, so callers holding a job borrow can use it.
-    fn set_job_state(cons: &mut ConKeys, rates: &mut RateKeys, job: &mut Job, state: JobState) {
+    /// Move a job in the map to `state`, keeping `state_since` and what it
+    /// counts toward. Every state change of a job in the map goes through
+    /// here. A field-level helper, so callers holding a job borrow can use it.
+    fn set_job_state(
+        cons: &mut ConKeys,
+        rates: &mut RateKeys,
+        state_times: &mut StateTimes,
+        job: &mut Job,
+        state: JobState,
+    ) {
+        if job.state == state {
+            return;
+        }
         let (counted, was_ready) = (
             Self::counts_con_limit(job.state),
             job.state == JobState::Ready,
         );
+        state_times.count(job, false);
         job.state = state;
+        job.state_since = Instant::now();
+        state_times.count(job, true);
         if Self::counts_con_limit(state) != counted {
             cons.count_declared(job, !counted);
         }
-        if (state == JobState::Ready) != was_ready {
+        if was_ready || state == JobState::Ready {
             rates.count_ready(job, !was_ready);
         }
     }
@@ -962,7 +983,7 @@ impl ServerState {
             self.total_job_bytes = self
                 .total_job_bytes
                 .saturating_add(Self::job_memory_cost(job));
-            Self::count_keys(&mut self.cons, &mut self.rates, job, true);
+            self.count_job(job, true);
         }
         self.jobs = jobs;
         ids
@@ -2255,13 +2276,15 @@ impl ServerState {
     /// reservable.
     fn do_reserve_inner(&mut self, conn_id: u64, job_id: u64, body: Vec<u8>) -> Response {
         let now = Instant::now();
-        let (tube_name, created_at, ttr) = match self.jobs.get_mut(&job_id) {
+        let (tube_name, created_at, waited, ttr) = match self.jobs.get_mut(&job_id) {
             Some(job) => {
                 let tube_name = job.tube_name.clone();
-                let created_at = job.created_at;
-                Self::set_job_state(&mut self.cons, &mut self.rates, job, JobState::Reserved);
+                // `reserve-job` can take a delayed or buried job, which wasn't
+                // waiting for a worker.
+                let waited = (job.state == JobState::Ready)
+                    .then(|| now.saturating_duration_since(job.state_since));
+                Self::set_job_state(&mut self.cons, &mut self.rates, &mut self.state_times, job, JobState::Reserved);
                 job.reserver_id = Some(conn_id);
-                job.reserved_at = Some(now);
                 job.deadline_at = Some(now + job.ttr);
                 if let Some((key, _)) = job.concurrency_key() {
                     self.cons.acquire(key, now);
@@ -2269,7 +2292,7 @@ impl ServerState {
                 if let Some(key) = job.rate_key() {
                     self.rates.start(key, now);
                 }
-                (tube_name, created_at, job.ttr)
+                (tube_name, job.created_at, waited, job.ttr)
             }
             None => return Response::NotFound,
         };
@@ -2277,13 +2300,15 @@ impl ServerState {
             tube.stat.reserved_ct += 1;
             tube.stat.total_reserve_ct += 1;
 
-            let queue_secs = now.duration_since(created_at).as_secs_f64();
+            if let Some(waited) = waited {
+                tube.stat.time_ready.record(waited, now);
+            }
             TubeStats::record_timing(
                 &mut tube.stat.queue_time_ewma,
                 &mut tube.stat.queue_time_samples,
                 &mut tube.stat.queue_time_min,
                 &mut tube.stat.queue_time_max,
-                queue_secs,
+                now.duration_since(created_at).as_secs_f64(),
                 EWMA_ALPHA,
             );
         }
@@ -2312,7 +2337,10 @@ impl ServerState {
         let meta = if wants_meta {
             self.jobs
                 .get(&job_id)
-                .map(|job| job.reserve_meta(now, self.con_in_force(job), self.rate_in_force(job)))
+                .map(|job| {
+                    let waited = waited.unwrap_or_default();
+                    job.reserve_meta(now, waited, self.con_in_force(job), self.rate_in_force(job))
+                })
         } else {
             None
         };
@@ -2370,10 +2398,13 @@ impl ServerState {
         if let Some(tube) = self.tubes.get_mut(&*d.tube_name) {
             tube.stat.total_delete_ct += 1;
 
-            if d.state == JobState::Reserved
-                && let Some(ra) = d.reserved_at
-            {
-                let secs = Instant::now().duration_since(ra).as_secs_f64();
+            if d.state == JobState::Reserved {
+                let now = Instant::now();
+                let held = now.duration_since(d.state_since);
+                tube.stat.time_reserved.record(held, now);
+                tube.stat.time_total.record(now.duration_since(d.created_at), now);
+                let secs = held.as_secs_f64();
+                tube.stat.record_sample(secs);
 
                 TubeStats::record_timing(
                     &mut tube.stat.processing_time_ewma,
@@ -2391,7 +2422,6 @@ impl ServerState {
                         secs,
                         EWMA_ALPHA,
                     );
-                    tube.stat.record_fast_sample(secs);
                 } else {
                     TubeStats::update_ewma(
                         &mut tube.stat.processing_time_ewma_slow,
@@ -2399,7 +2429,6 @@ impl ServerState {
                         secs,
                         EWMA_ALPHA,
                     );
-                    tube.stat.record_slow_sample(secs);
                 }
             }
         }
@@ -2441,7 +2470,8 @@ impl ServerState {
         let d = Detached {
             state: job.state,
             tube_name: job.tube_name.clone(),
-            reserved_at: job.reserved_at,
+            state_since: job.state_since,
+            created_at: job.created_at,
             idempotency_key: job.idempotency_key().cloned(),
             group: job.group().cloned(),
             has_concurrency_key: job.concurrency_key().is_some(),
@@ -2877,9 +2907,12 @@ impl ServerState {
         } else {
             JobState::Delayed
         };
-        Self::set_job_state(&mut self.cons, &mut self.rates, job, state);
+        if job.state == JobState::Reserved {
+            let now = Instant::now();
+            tube.stat.time_reserved.record(now.duration_since(job.state_since), now);
+        }
+        Self::set_job_state(&mut self.cons, &mut self.rates, &mut self.state_times, job, state);
         job.reserver_id = None;
-        job.reserved_at = None;
         job.deadline_at = None;
         let pri = job.priority;
         if delay.is_zero() {
@@ -2905,10 +2938,11 @@ impl ServerState {
         let Some(job) = self.jobs.get_mut(&job_id) else {
             return;
         };
-        Self::set_job_state(&mut self.cons, &mut self.rates, job, JobState::Buried);
+        let now = Instant::now();
+        let held = (job.state == JobState::Reserved).then(|| now.duration_since(job.state_since));
+        Self::set_job_state(&mut self.cons, &mut self.rates, &mut self.state_times, job, JobState::Buried);
         job.buried_at = buried_at;
         job.reserver_id = None;
-        job.reserved_at = None;
         job.deadline_at = None;
         let pri = job.priority;
 
@@ -2923,6 +2957,9 @@ impl ServerState {
             tube.buried.push_back(job_id);
             tube.stat.buried_ct += 1;
             tube.stat.total_bury_ct += 1;
+            if let Some(held) = held {
+                tube.stat.time_reserved.record(held, now);
+            }
         }
         self.stats.buried_ct += 1;
 
@@ -3301,13 +3338,9 @@ impl ServerState {
             _ => 0,
         };
 
-        let time_reserved = if job.state == JobState::Reserved {
-            job.reserved_at
-                .map(|ra| now.duration_since(ra).as_secs() as i64)
-                .unwrap_or(0)
-        } else {
-            0
-        };
+        let in_state = now.saturating_duration_since(job.state_since).as_secs();
+        let time_ready = if job.state == JobState::Ready { in_state } else { 0 };
+        let time_reserved = if job.state == JobState::Reserved { in_state } else { 0 };
 
         let yaml = format!(
             "---\n\
@@ -3319,6 +3352,7 @@ impl ServerState {
              delay: {}\n\
              ttr: {}\n\
              time-left: {}\n\
+             time-ready: {}\n\
              time-reserved: {}\n\
              file: {}\n\
              reserves: {}\n\
@@ -3345,6 +3379,7 @@ impl ServerState {
             job.delay.as_secs(),
             job.ttr.as_secs(),
             time_left,
+            time_ready,
             time_reserved,
             job.wal_seq().unwrap_or(0),
             job.reserve_ct,
@@ -3430,6 +3465,8 @@ impl ServerState {
              current-waiting: {}\n\
              oldest-ready-id: {}\n\
              oldest-ready-age: {}\n\
+             longest-time-ready: {}\n\
+             longest-time-reserved: {}\n\
              oldest-delayed-age: {}\n\
              oldest-buried-age: {}\n\
              cmd-delete: {}\n\
@@ -3476,6 +3513,8 @@ impl ServerState {
             tube.waiters.len() as u64,
             oldest_ready_id,
             oldest_ready_age,
+            self.state_times.longest_ready(tube_name, now).as_secs(),
+            self.state_times.longest_reserved(tube_name, now).as_secs(),
             oldest_delayed_age,
             oldest_buried_age,
             tube.stat.total_delete_ct,
@@ -3510,7 +3549,14 @@ impl ServerState {
             tube.stat.idp_dedups.buried,
             tube.stat.idp_dedups.deleted,
         );
-        Response::Ok(yaml.into_bytes())
+        let yaml = [
+            yaml,
+            tube.stat.time_ready.yaml("time-ready"),
+            tube.stat.time_reserved.yaml("time-reserved"),
+            tube.stat.time_reserved.groups_yaml("time-reserved"),
+            tube.stat.time_total.yaml("time-total"),
+        ];
+        Response::Ok(yaml.concat().into_bytes())
     }
 
     fn cmd_stats_group(&self, group_name: &str) -> Response {
@@ -4008,7 +4054,8 @@ impl ServerState {
 
     /// Weighted job selection with a caller-supplied weight function.
     /// For standard weighted mode, weight = raw tube weight.
-    /// For weighted-fair mode, weight = raw weight / processing_time_ewma.
+    /// For weighted-fair mode, weight = raw weight / how long workers have
+    /// lately held the tube's jobs, failures too: what a reserve costs.
     fn select_weighted_job_with(
         &mut self,
         conn_id: u64,
@@ -4055,9 +4102,9 @@ impl ServerState {
 
     fn select_weighted_fair_job(&mut self, conn_id: u64) -> Option<u64> {
         self.select_weighted_job_with(conn_id, |w, tube| {
-            let ewma = tube.stat.processing_time_ewma;
-            if ewma > 0.0 && tube.stat.processing_time_samples >= FAIR_MIN_SAMPLES {
-                w.weight as f64 / ewma.max(FAIR_EWMA_FLOOR)
+            let held = &tube.stat.time_reserved;
+            if held.samples() >= FAIR_MIN_SAMPLES {
+                w.weight as f64 / held.recent_mean().max(FAIR_TIME_FLOOR)
             } else {
                 w.weight as f64
             }
@@ -4090,7 +4137,7 @@ impl ServerState {
                 && job.state == JobState::Delayed
                 && job.deadline_at.is_none()
             {
-                Self::set_job_state(&mut self.cons, &mut self.rates, job, JobState::Ready);
+                Self::set_job_state(&mut self.cons, &mut self.rates, &mut self.state_times, job, JobState::Ready);
                 promoted = Some((job.tube_name.clone(), job.ready_key()));
             }
             if let Some((tn, key)) = promoted {

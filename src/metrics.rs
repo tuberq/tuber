@@ -593,6 +593,14 @@ async fn gather_metrics(beanstalk_addr: &str) -> io::Result<String> {
         out.push_str("# TYPE tuber_tube_processing_time_p95 gauge\n");
         out.push_str("# HELP tuber_tube_processing_time_p99 Processing time p99 per tube\n");
         out.push_str("# TYPE tuber_tube_processing_time_p99 gauge\n");
+        out.push_str("# HELP tuber_tube_longest_time_ready_seconds How long the tube's longest-ready job has been ready\n");
+        out.push_str("# TYPE tuber_tube_longest_time_ready_seconds gauge\n");
+        out.push_str("# HELP tuber_tube_longest_time_reserved_seconds How long the tube's longest-reserved job has been reserved\n");
+        out.push_str("# TYPE tuber_tube_longest_time_reserved_seconds gauge\n");
+        for (name, what) in TUBE_TIMES {
+            let metric = histogram_name(name);
+            out.push_str(&format!("# HELP {metric} {what}\n# TYPE {metric} histogram\n"));
+        }
         out.push_str("# HELP tuber_tube_queue_time_ewma Queue time EWMA per tube\n");
         out.push_str("# TYPE tuber_tube_queue_time_ewma gauge\n");
         out.push_str("# HELP tuber_tube_idp_dedups_total idp: dedups per tube, by the state of the job matched. state=\"buried\": nothing was queued, and nothing runs until that job is kicked\n");
@@ -673,6 +681,11 @@ async fn gather_metrics(beanstalk_addr: &str) -> io::Result<String> {
                 tube_metric(&mut out, "tuber_tube_processing_time_p50", name, &ts, "processing-time-p50");
                 tube_metric(&mut out, "tuber_tube_processing_time_p95", name, &ts, "processing-time-p95");
                 tube_metric(&mut out, "tuber_tube_processing_time_p99", name, &ts, "processing-time-p99");
+                tube_metric(&mut out, "tuber_tube_longest_time_ready_seconds", name, &ts, "longest-time-ready");
+                tube_metric(&mut out, "tuber_tube_longest_time_reserved_seconds", name, &ts, "longest-time-reserved");
+                for (times, _) in TUBE_TIMES {
+                    tube_histogram(&mut out, name, &ts, times);
+                }
                 tube_metric(&mut out, "tuber_tube_queue_time_ewma", name, &ts, "queue-time-ewma");
                 for state in ["ready", "reserved", "delayed", "buried", "deleted"] {
                     let key = format!("total-idp-dedups-{state}");
@@ -858,6 +871,35 @@ fn prom_counter(out: &mut String, name: &str, help: &str, stats: &HashMap<&str, 
             "# HELP {name} {help}\n# TYPE {name} counter\n{name} {val}\n\n"
         ));
     }
+}
+
+/// The histograms in `stats-tube`, and what each is of.
+const TUBE_TIMES: [(&str, &str); 3] = [
+    ("time-ready", "How long jobs were ready before a worker reserved them"),
+    ("time-reserved", "How long workers held jobs, whether they deleted, released, buried or lost them"),
+    ("time-total", "How long the jobs workers finished took, from put to delete"),
+];
+
+fn histogram_name(times: &str) -> String {
+    format!("tuber_tube_{}_seconds", times.replace('-', "_"))
+}
+
+/// One of a tube's `TUBE_TIMES`, whose counts up to each bound `stats-tube`
+/// gives as `{0.001: 0, 0.005: 2, ...}`.
+fn tube_histogram(out: &mut String, tube: &str, stats: &HashMap<&str, &str>, times: &str) {
+    let stat = |field: &str| stats.get(format!("{times}-{field}").as_str()).copied();
+    let (Some(within), Some(sum), Some(samples)) = (stat("within"), stat("sum"), stat("samples"))
+    else {
+        return;
+    };
+    let (metric, tube) = (histogram_name(times), escape_label(tube));
+    let bounds = within.trim_matches(['{', '}']).split(", ");
+    let bounds = bounds.filter_map(|b| b.split_once(": "));
+    for (bound, count) in bounds.chain([("+Inf", samples)]) {
+        out.push_str(&format!("{metric}_bucket{{tube=\"{tube}\",le=\"{bound}\"}} {count}\n"));
+    }
+    out.push_str(&format!("{metric}_sum{{tube=\"{tube}\"}} {sum}\n"));
+    out.push_str(&format!("{metric}_count{{tube=\"{tube}\"}} {samples}\n"));
 }
 
 fn tube_metric(out: &mut String, name: &str, tube: &str, stats: &HashMap<&str, &str>, key: &str) {

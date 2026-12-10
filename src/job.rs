@@ -261,8 +261,10 @@ pub struct Job {
     /// Connection ID of the reserver, if reserved.
     pub reserver_id: Option<u64>,
 
-    /// When the job was last reserved (for processing time tracking).
-    pub reserved_at: Option<Instant>,
+    /// When the job entered the state it's in: how long a ready one has waited
+    /// for a worker, and a worker has held a reserved one.
+    /// `ServerState::set_job_state` keeps it.
+    pub state_since: Instant,
 
     // Counters
     pub reserve_ct: u32,
@@ -348,7 +350,7 @@ impl Job {
             created_at: now,
             deadline_at,
             reserver_id: None,
-            reserved_at: None,
+            state_since: now,
             reserve_ct: 0,
             timeout_ct: 0,
             disconnect_ct: 0,
@@ -383,19 +385,27 @@ impl Job {
     /// added here must keep to that. `con` is the job's `con:` limit and
     /// interval in force (`ServerState::con_in_force`), and `rate` its `rate:`
     /// interval (`rate_in_force`), which the keys' settings decide, not the
-    /// job.
-    pub fn reserve_meta(&self, now: Instant, con: (u32, Duration), rate: Duration) -> String {
+    /// job. `waited` is how long the job was ready before this reserve, which
+    /// `state_since` no longer says.
+    pub fn reserve_meta(
+        &self,
+        now: Instant,
+        waited: Duration,
+        con: (u32, Duration),
+        rate: Duration,
+    ) -> String {
         use std::fmt::Write;
         let mut meta = String::with_capacity(128);
         let _ = write!(
             meta,
-            "tube={} pri={} delay={} ttr={} age={} reserves={} timeouts={} disconnects={} \
+            "tube={} pri={} delay={} ttr={} age={} time-ready={} reserves={} timeouts={} disconnects={} \
              loss-streak={} releases={} buries={} kicks={}",
             self.tube_name,
             self.priority,
             self.delay.as_secs(),
             self.ttr.as_secs(),
             now.duration_since(self.created_at).as_secs(),
+            waited.as_secs(),
             self.reserve_ct,
             self.timeout_ct,
             self.disconnect_ct,
@@ -633,9 +643,9 @@ mod tests {
     }
 
     #[test]
-    fn test_job_reserved_at_none_on_creation() {
+    fn test_job_state_since_creation() {
         let j = make_test_job(1, 10);
-        assert!(j.reserved_at.is_none());
+        assert_eq!(j.state_since, j.created_at);
     }
 
     #[test]

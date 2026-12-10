@@ -295,14 +295,14 @@ Once it's on, every job handed over, by `reserve`, `reserve-with-timeout`,
 byte count:
 
 ```
-RESERVED 42 5 tube=fetch pri=100 delay=0 ttr=120 age=31 reserves=3 timeouts=0 disconnects=0 loss-streak=0 releases=2 buries=0 kicks=0 group=import
+RESERVED 42 5 tube=fetch pri=100 delay=0 ttr=120 age=31 time-ready=4 reserves=3 timeouts=0 disconnects=0 loss-streak=0 releases=2 buries=0 kicks=0 group=import
 hello
 ```
 
 - **The byte count is still the body's alone**, so the body is read as before.
 - **The keys and values are `stats-job`'s**, taken as the job is reserved, so
   `reserves` includes this reserve. Every line has `tube`, `pri`, `delay`,
-  `ttr`, `age`, `reserves`, `timeouts`, `disconnects`, `loss-streak`,
+  `ttr`, `age`, `time-ready`, `reserves`, `timeouts`, `disconnects`, `loss-streak`,
   `releases`, `buries` and `kicks`, and each tag the job was put with: `idempotency-key` and
   `idempotency-ttl`, `group`, `after-group`, `concurrency-key` with
   `concurrency-limit` and `concurrency-interval`, and `rate-key` with
@@ -318,8 +318,12 @@ hello
   more may be added. Ignore keys you don't know.
 - With `-b`, the counts and `age` survive a restart.
 - `delay` is the job's latest delay: the put's, the last `release`'s, or its
-  wait after being [lost](../README.md#lost-jobs) several times. So on a
-  job's first reserve, `age - delay` is how long it waited for a worker.
+  wait after being [lost](../README.md#lost-jobs) several times.
+- `time-ready` is how long the job waited for a worker: the seconds it was
+  ready before this reserve. It's the one field that isn't what `stats-job`
+  would say now, which is 0, as the job is no longer ready. A job that
+  `reserve-job` took while it was delayed or buried has 0. `age - delay` isn't
+  the same: it counts time spent reserved, buried or held by a group.
 
 #### DEADLINE_SOON
 

@@ -379,19 +379,13 @@ fn test_weighted_fair_favors_fast_tubes() {
         s.handle_command(c, put_cmd(0, 0, 60, 1), Some(b"s".to_vec()));
     }
 
-    // Set processing time EWMAs: fast=0.1s, slow=10.0s (100x slower)
-    s.tubes.get_mut("fast").unwrap().stat.processing_time_ewma = 0.1;
-    s.tubes
-        .get_mut("fast")
-        .unwrap()
-        .stat
-        .processing_time_samples = 100;
-    s.tubes.get_mut("slow").unwrap().stat.processing_time_ewma = 10.0;
-    s.tubes
-        .get_mut("slow")
-        .unwrap()
-        .stat
-        .processing_time_samples = 100;
+    // fast's jobs take 0.1 s, slow's 10 s (100x slower)
+    for (tube, secs) in [("fast", 0.1), ("slow", 10.0)] {
+        let times = &mut s.tubes.get_mut(tube).unwrap().stat.time_reserved;
+        for _ in 0..100 {
+            times.record(Duration::from_secs_f64(secs), Instant::now());
+        }
+    }
 
     // Reserve many jobs and count which tube they came from
     let mut fast_count = 0u32;
@@ -6242,7 +6236,7 @@ fn reserve_meta_puts_the_job_s_stats_on_the_reserved_line() {
     assert_eq!(
         meta_of(s.handle_command(c, Command::Reserve, None)).as_deref(),
         Some(
-            "tube=fetch pri=100 delay=0 ttr=120 age=0 reserves=1 timeouts=0 \
+            "tube=fetch pri=100 delay=0 ttr=120 age=0 time-ready=0 reserves=1 timeouts=0 \
              disconnects=0 loss-streak=0 releases=0 buries=0 kicks=0"
         )
     );
@@ -6268,7 +6262,7 @@ fn reserve_meta_counts_the_job_s_earlier_tries() {
     assert_eq!(
         meta_of(s.handle_command(c, Command::ReserveJob { id: 1 }, None)).as_deref(),
         Some(
-            "tube=default pri=7 delay=30 ttr=60 age=0 reserves=2 timeouts=0 \
+            "tube=default pri=7 delay=30 ttr=60 age=0 time-ready=0 reserves=2 timeouts=0 \
              disconnects=0 loss-streak=0 releases=1 buries=0 kicks=0"
         )
     );
@@ -6559,4 +6553,393 @@ fn a_put_nobody_can_take_skips_the_pass_over_parked_workers() {
 
     s.handle_command(producer, put_cmd(5, 0, 60, 1), Some(b"d".to_vec()));
     assert!(matches!(rx.try_recv(), Ok(Response::Reserved { id: 4, .. })));
+}
+
+/// As if job `id` had been in its state for `secs` already.
+fn backdate(s: &mut ServerState, id: u64, secs: u64) {
+    let mut job = s.take_job(id).unwrap();
+    job.state_since = job.state_since.checked_sub(Duration::from_secs(secs)).unwrap();
+    s.insert_job(id, job);
+}
+
+fn ok_yaml(resp: Response) -> String {
+    match resp {
+        Response::Ok(data) => String::from_utf8(data).unwrap(),
+        other => panic!("expected OK, got {other:?}"),
+    }
+}
+
+/// A number from `stats-job`, or `stats-tube default` if `id` is 0.
+fn stat(s: &mut ServerState, id: u64, field: &str) -> f64 {
+    let yaml = ok_yaml(match id {
+        0 => s.cmd_stats_tube("default"),
+        id => s.cmd_stats_job(id),
+    });
+    let line = yaml.lines().find_map(|l| l.strip_prefix(&format!("{field}: ")));
+    line.unwrap_or_else(|| panic!("no {field} in:\n{yaml}")).parse().unwrap()
+}
+
+/// Every way into the ready queue starts `time-ready` again, and `age` never
+/// does.
+#[test]
+fn time_ready_starts_again_each_time_a_job_becomes_ready() {
+    type Way = (&'static str, fn(&mut ServerState, u64));
+    let ways: [Way; 6] = [
+        ("release", |s, c| {
+            s.handle_command(c, Command::Reserve, None);
+            backdate(s, 1, 30);
+            s.handle_command(c, Command::Release { id: 1, pri: 0, delay: 0 }, None);
+        }),
+        ("delayed release", |s, c| {
+            s.handle_command(c, Command::Reserve, None);
+            s.handle_command(c, Command::Release { id: 1, pri: 0, delay: 30 }, None);
+            backdate(s, 1, 30);
+            assert_eq!(stat(s, 1, "time-ready"), 0.0);
+            make_due(s, 1);
+            s.tick();
+        }),
+        ("kick of a buried job", |s, c| {
+            s.handle_command(c, Command::Reserve, None);
+            s.handle_command(c, Command::Bury { id: 1, pri: 0 }, None);
+            backdate(s, 1, 30);
+            s.handle_command(c, Command::KickJob { id: 1 }, None);
+        }),
+        ("kick of a delayed job", |s, c| {
+            s.handle_command(c, Command::Reserve, None);
+            s.handle_command(c, Command::Release { id: 1, pri: 0, delay: 99 }, None);
+            backdate(s, 1, 30);
+            s.handle_command(c, Command::KickJob { id: 1 }, None);
+        }),
+        ("timeout", |s, _| lose(s, 1, StateChangeReason::Timeout)),
+        ("disconnect", |s, _| lose(s, 1, StateChangeReason::Disconnect)),
+    ];
+    for (way, become_ready) in ways {
+        let mut s = make_state();
+        let c = register(&mut s);
+        s.handle_command(c, put_cmd(0, 0, 60, 1), Some(b"x".to_vec()));
+        backdate(&mut s, 1, 50);
+        let mut job = s.take_job(1).unwrap();
+        job.created_at = job.created_at.checked_sub(Duration::from_secs(50)).unwrap();
+        s.insert_job(1, job);
+        assert_eq!(stat(&mut s, 1, "time-ready"), 50.0, "{way}");
+
+        become_ready(&mut s, c);
+        assert_eq!(s.jobs[&1].state, JobState::Ready, "{way}");
+        assert_eq!(stat(&mut s, 1, "time-ready"), 0.0, "{way}");
+        assert_eq!(stat(&mut s, 1, "age"), 50.0, "{way}");
+    }
+}
+
+/// An `aft:` job isn't ready while its group holds it.
+#[test]
+fn time_ready_leaves_out_the_wait_for_a_group() {
+    let mut s = make_state();
+    let c = register(&mut s);
+    let put = |ext| Command::Put { pri: 0, delay: 0, ttr: 60, bytes: 1, ext };
+    let member = JobExt { group: Some("g".into()), ..Default::default() };
+    let after = JobExt { after_group: Some("g".into()), ..Default::default() };
+    s.handle_command(c, put(member), Some(b"m".to_vec()));
+    s.handle_command(c, put(after), Some(b"a".to_vec()));
+    backdate(&mut s, 2, 50);
+    assert_eq!(stat(&mut s, 2, "time-ready"), 0.0);
+    s.handle_command(c, Command::Delete { id: 1 }, None);
+    assert_eq!(s.jobs[&2].state, JobState::Ready);
+    assert_eq!(stat(&mut s, 2, "time-ready"), 0.0);
+    backdate(&mut s, 2, 20);
+    assert_eq!(stat(&mut s, 2, "time-ready"), 20.0);
+}
+
+/// The wait that a reserve ends is recorded, and on its `RESERVED` line.
+/// `stats-job` has gone on to how long it's been reserved.
+#[test]
+fn a_reserve_records_how_long_the_job_was_ready() {
+    let mut s = make_state();
+    let c = meta_on(&mut s);
+    s.handle_command(c, put_cmd(0, 0, 60, 1), Some(b"x".to_vec()));
+    backdate(&mut s, 1, 50);
+    let meta = meta_of(s.handle_command(c, Command::Reserve, None)).unwrap();
+    assert!(meta.contains(" time-ready=50 "), "{meta}");
+
+    backdate(&mut s, 1, 20);
+    assert_eq!(stat(&mut s, 1, "time-ready"), 0.0);
+    assert_eq!(stat(&mut s, 1, "time-reserved"), 20.0);
+    let longest = stat(&mut s, 0, "longest-time-reserved");
+    assert!((20.0..=21.0).contains(&longest), "{longest}");
+    assert_eq!(stat(&mut s, 0, "longest-time-ready"), 0.0);
+
+    s.handle_command(c, Command::Release { id: 1, pri: 0, delay: 0 }, None);
+    assert_eq!(stat(&mut s, 0, "longest-time-reserved"), 0.0);
+    backdate(&mut s, 1, 10);
+    let meta = meta_of(s.handle_command(c, Command::Reserve, None)).unwrap();
+    assert!(meta.contains(" time-ready=10 "), "{meta}");
+    assert_eq!(stat(&mut s, 0, "time-ready-samples"), 2.0);
+    assert_eq!(stat(&mut s, 0, "time-ready-sum").round(), 60.0);
+    assert_eq!(stat(&mut s, 0, "time-ready-mean").round(), 30.0);
+}
+
+/// However a worker's hold on a job ends, how long it was is recorded: a job
+/// that always times out costs its worker the time too.
+#[test]
+fn time_reserved_counts_every_way_a_hold_can_end() {
+    type Way = (&'static str, fn(&mut ServerState, u64));
+    let ways: [Way; 6] = [
+        ("delete", |s, c| {
+            s.handle_command(c, Command::Delete { id: 1 }, None);
+        }),
+        ("release", |s, c| {
+            s.handle_command(c, Command::Release { id: 1, pri: 0, delay: 0 }, None);
+        }),
+        ("delayed release", |s, c| {
+            s.handle_command(c, Command::Release { id: 1, pri: 0, delay: 9 }, None);
+        }),
+        ("bury", |s, c| {
+            s.handle_command(c, Command::Bury { id: 1, pri: 0 }, None);
+        }),
+        ("timeout", |s, c| {
+            s.jobs.get_mut(&1).unwrap().deadline_at = Some(Instant::now());
+            s.conns.get_mut(&c).unwrap().min_deadline = None;
+            s.tick();
+        }),
+        ("disconnect", |s, c| s.unregister_conn(c)),
+    ];
+    for (way, end) in ways {
+        let mut s = make_state();
+        let (producer, c) = (register(&mut s), register(&mut s));
+        s.handle_command(producer, put_cmd(0, 0, 60, 1), Some(b"x".to_vec()));
+        backdate(&mut s, 1, 7);
+        s.handle_command(c, Command::Reserve, None);
+        backdate(&mut s, 1, 30);
+        end(&mut s, c);
+        let sum = stat(&mut s, 0, "time-reserved-sum").round();
+        let samples = stat(&mut s, 0, "time-reserved-samples");
+        assert_eq!((sum, samples), (30.0, 1.0), "{way}");
+        let finished = if way == "delete" { 1.0 } else { 0.0 };
+        assert_eq!(stat(&mut s, 0, "time-total-samples"), finished, "{way}");
+    }
+}
+
+/// `stats-tube` shows the kinds of job a tube has, by how long they run.
+#[test]
+fn stats_tube_shows_the_groups_of_run_times() {
+    let mut s = make_state();
+    let c = register(&mut s);
+    let groups = |s: &mut ServerState| {
+        let yaml = ok_yaml(s.cmd_stats_tube("default"));
+        let of = |l: &&str| l.contains("-groups: ") || l.contains("-recent: ");
+        yaml.lines().filter(of).map(String::from).collect::<Vec<_>>()
+    };
+    let none = ["time-reserved-groups: {}", "time-reserved-recent: {}"];
+    assert_eq!(groups(&mut s), none);
+
+    for i in 0..40 {
+        let id = i + 1;
+        s.handle_command(c, put_cmd(0, 0, 600, 1), Some(b"x".to_vec()));
+        s.handle_command(c, Command::Reserve, None);
+        backdate(&mut s, id, if i % 4 == 0 { 100 } else { 2 });
+        s.handle_command(c, Command::Delete { id }, None);
+    }
+    let found = groups(&mut s);
+    assert_eq!(found[0], "time-reserved-groups: {1.96: 0.75, 91.4: 0.25}");
+    assert!(found[1].ends_with(" 100.663296: 10}"), "{}", found[1]);
+}
+
+/// Deleting a job no worker holds finishes nothing, and ends no hold.
+#[test]
+fn deleting_a_job_nobody_holds_is_not_timed() {
+    let mut s = make_state();
+    let c = register(&mut s);
+    s.handle_command(c, put_cmd(0, 0, 60, 1), Some(b"x".to_vec()));
+    s.handle_command(c, Command::Delete { id: 1 }, None);
+    assert_eq!(stat(&mut s, 0, "time-total-samples"), 0.0);
+    assert_eq!(stat(&mut s, 0, "time-reserved-samples"), 0.0);
+}
+
+/// A tube whose jobs hang until they time out costs its workers that long,
+/// though it's never had one deleted, so `weighted-fair` picks it less.
+#[test]
+fn weighted_fair_counts_the_time_lost_to_failures() {
+    let mut s = make_state();
+    let c = register(&mut s);
+    let mode = "weighted-fair".to_string();
+    s.handle_command(c, Command::ReserveMode { mode }, None);
+    for tube in ["hangs", "works"].map(String::from) {
+        s.handle_command(c, Command::Use { tube: tube.clone() }, None);
+        for _ in 0..200 {
+            s.handle_command(c, put_cmd(0, 0, 60, 1), Some(b"x".to_vec()));
+        }
+        // Each tube's first 20 jobs: held a minute and buried, or done in 1 s.
+        let first = if tube == "hangs" { 1 } else { 201 };
+        for id in first..first + 20 {
+            s.handle_command(c, Command::ReserveJob { id }, None);
+            backdate(&mut s, id, if tube == "hangs" { 60 } else { 1 });
+            let done = match tube.as_str() {
+                "hangs" => Command::Bury { id, pri: 0 },
+                _ => Command::Delete { id },
+            };
+            s.handle_command(c, done, None);
+        }
+        s.handle_command(c, Command::Watch { tube, weight: 1 }, None);
+    }
+    let mut hangs = 0;
+    for _ in 0..100 {
+        let Response::Reserved { id, .. } = s.handle_command(c, Command::Reserve, None) else {
+            panic!("expected RESERVED");
+        };
+        hangs += (id <= 200) as u32;
+        s.handle_command(c, Command::Release { id, pri: 0, delay: 9 }, None);
+    }
+    // 1 in 61 of the reserves would be its fair share, to begin with.
+    assert!(hangs < 20, "{hangs} of 100 reserves were of jobs that hang");
+}
+
+/// Until 1.0 the old names keep their old meaning: a job's whole age at each
+/// reserve.
+#[test]
+fn queue_time_is_still_the_job_s_age() {
+    let mut s = make_state();
+    let c = register(&mut s);
+    s.handle_command(c, put_cmd(0, 0, 60, 1), Some(b"x".to_vec()));
+    let mut job = s.take_job(1).unwrap();
+    job.created_at = job.created_at.checked_sub(Duration::from_secs(50)).unwrap();
+    s.insert_job(1, job);
+    s.handle_command(c, Command::Reserve, None);
+    assert_eq!(stat(&mut s, 0, "queue-time-max").round(), 50.0);
+    assert_eq!(stat(&mut s, 0, "time-ready-sum").round(), 0.0);
+}
+
+/// `reserve-job` can take a delayed or buried job, which wasn't waiting for a
+/// worker.
+#[test]
+fn reserving_a_job_that_is_not_ready_records_no_time_ready() {
+    let mut s = make_state();
+    let c = meta_on(&mut s);
+    s.handle_command(c, put_cmd(0, 99, 60, 1), Some(b"x".to_vec()));
+    for _ in 0..2 {
+        backdate(&mut s, 1, 50);
+        let meta = meta_of(s.handle_command(c, Command::ReserveJob { id: 1 }, None)).unwrap();
+        assert!(meta.contains(" time-ready=0 "), "{meta}");
+        s.handle_command(c, Command::Bury { id: 1, pri: 0 }, None);
+    }
+    assert_eq!(stat(&mut s, 0, "time-ready-samples"), 0.0);
+}
+
+/// An urgent job put a moment ago is the next out, and hides no longer wait.
+#[test]
+fn longest_time_ready_sees_past_the_front_of_the_queue() {
+    let mut s = make_state();
+    let c = register(&mut s);
+    s.handle_command(c, put_cmd(100, 0, 60, 1), Some(b"x".to_vec()));
+    backdate(&mut s, 1, 50);
+    s.handle_command(c, put_cmd(0, 0, 60, 1), Some(b"y".to_vec()));
+    assert_eq!(stat(&mut s, 0, "oldest-ready-id"), 2.0);
+    let longest = stat(&mut s, 0, "longest-time-ready");
+    assert!((50.0..=51.0).contains(&longest), "{longest}");
+
+    // Raising a job's priority with a duplicate put doesn't start it again.
+    let idp = |pri| Command::Put {
+        pri,
+        delay: 0,
+        ttr: 60,
+        bytes: 1,
+        ext: JobExt { idempotency_key: Some(("k".into(), 0)), ..Default::default() },
+    };
+    s.handle_command(c, idp(90), Some(b"z".to_vec()));
+    backdate(&mut s, 3, 70);
+    s.handle_command(c, idp(80), Some(b"z".to_vec()));
+    assert_eq!(stat(&mut s, 3, "time-ready"), 70.0);
+    let longest = stat(&mut s, 0, "longest-time-ready");
+    assert!((70.0..=71.0).contains(&longest), "{longest}");
+
+    for id in [1, 3] {
+        s.handle_command(c, Command::Delete { id }, None);
+    }
+    assert!(stat(&mut s, 0, "longest-time-ready") <= 1.0);
+}
+
+/// Whatever is done to the jobs, the ones counted as ready are those in the
+/// ready queue, and the longest wait is the longest of theirs. Likewise the
+/// reserved ones.
+#[test]
+fn state_times_keep_in_step_with_the_jobs() {
+    let mut s = make_state();
+    let mut conns: Vec<u64> = (0..3).map(|_| register(&mut s)).collect();
+    let mut seed = 42u64;
+    let mut rand = |n: u64| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) % n
+    };
+    let mut ready_seen = 0;
+    for step in 0..6_000 {
+        let which = rand(3) as usize;
+        let c = conns[which];
+        let last = s.next_job_id;
+        let id = 1 + rand(last.max(1));
+        let pri = rand(4) as u32;
+        let delay = if rand(3) == 0 { 60 } else { 0 };
+        match rand(16) {
+            0..=3 => {
+                let ext = JobExt {
+                    idempotency_key: (rand(3) == 0).then(|| (format!("i{}", rand(5)), 0)),
+                    group: (rand(6) == 0).then(|| "g".to_string()),
+                    after_group: (rand(6) == 0).then(|| "h".to_string()),
+                    concurrency_key: (rand(4) == 0).then(|| ("c".to_string(), 2)),
+                    rate_key: (rand(4) == 0).then(|| "r".into()),
+                };
+                let put = Command::Put { pri, delay, ttr: 60, bytes: 1, ext };
+                s.handle_command(c, put, Some(b"x".to_vec()));
+            }
+            4..=6 => {
+                s.handle_command(c, Command::ReserveWithTimeout { timeout: 0 }, None);
+            }
+            7 => {
+                s.handle_command(c, Command::ReserveJob { id }, None);
+            }
+            8 => {
+                s.handle_command(c, Command::Release { id, pri, delay }, None);
+            }
+            9 => {
+                s.handle_command(c, Command::Bury { id, pri }, None);
+            }
+            10 => {
+                s.handle_command(c, Command::Kick { bound: 2 }, None);
+            }
+            11 | 12 => {
+                s.handle_command(c, Command::Delete { id }, None);
+            }
+            13 => {
+                let due = s.jobs.values().find(|j| j.deadline_at.is_some() && j.state == JobState::Delayed);
+                if let Some(id) = due.map(|j| j.id) {
+                    make_due(&mut s, id);
+                }
+                s.tick();
+            }
+            14 if rand(20) == 0 => {
+                s.unregister_conn(c);
+                conns[which] = register(&mut s);
+            }
+            15 if rand(100) == 0 => {
+                s.handle_command(c, Command::FlushTube { tube: "default".into() }, None);
+            }
+            _ => {
+                if s.jobs.contains_key(&id) {
+                    backdate(&mut s, id, 10 + rand(50));
+                }
+            }
+        }
+        let ready = s.tubes["default"].ready.ids();
+        ready_seen = ready_seen.max(ready.len());
+        let reserved: Vec<u64> = conns.iter().flat_map(|c| s.conns[c].reserved_jobs.clone()).collect();
+        let counts = (ready.len() as u64, reserved.len() as u64);
+        assert_eq!(s.state_times.counts("default"), counts, "step {step}");
+        let now = Instant::now();
+        for (ids, counted) in [
+            (&ready, s.state_times.longest_ready("default", now)),
+            (&reserved, s.state_times.longest_reserved("default", now)),
+        ] {
+            let longest = ids.iter().map(|id| now - s.jobs[id].state_since).max();
+            let off = longest.unwrap_or_default().as_secs_f64() - counted.as_secs_f64();
+            assert!(off.abs() <= 1.0, "step {step}: off by {off}");
+        }
+    }
+    assert!(ready_seen > 20, "only ever {ready_seen} ready at once");
 }
