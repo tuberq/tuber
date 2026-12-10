@@ -17,6 +17,15 @@ cargo fmt -- --check               # Check formatting
 cargo run -- -l 0.0.0.0 -p 11300  # Run server
 ```
 
+## Benchmarking
+
+`./bench.sh` runs `benches/throughput.rs`. Before believing a difference of a few percent:
+
+- **Run the old version against itself too**, shuffled in with the new one's runs: that difference is all noise. On a laptop in use it has reached 25%, so use an idle machine.
+- **Count the server's instructions, not only its time** (`perf stat -e instructions:u,cycles:u`). A change that does more work has more of them. The same instructions in more cycles is about where things are in memory, the code included, and may be luck.
+
+That luck can be large. A change that touched neither made deletes 36% slower on a Ryzen 5600, when one connection held 100,000 jobs: nearly all of such a delete is the scan in `ServerState::unreserve`, whose 15-byte loop had moved to straddle two 64-byte cache lines, which costs a cycle each time round. Any change can move it, either way, so it's not one to undo. To tell, find the loop in `objdump -d` in both builds. Building both with `RUSTFLAGS="-C llvm-args=-align-all-blocks=6"` made them equal, but slow, so it's a test and not for releases; `-align-loops=64` didn't reach that loop.
+
 ## Architecture
 
 The codebase mirrors the original C beanstalkd structure:
