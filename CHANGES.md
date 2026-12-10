@@ -1,6 +1,6 @@
 # Changes
 
-## Unreleased
+## v0.24.0
 
 **Upgrading with `-b`: start once with `--migrate-wal`.** The WAL is now format v10 (below). Nothing is rewritten, but 0.23.0 and older can't read what this version writes. **Back the directory up first, and to roll back, restore the backup.** 0.21.0 to 0.23.0 refuse to start on a directory this version has run on; don't start an older one on it, as it would take the new segments for damage and come up without their jobs.
 
