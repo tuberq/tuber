@@ -135,23 +135,7 @@ impl WalObserver for StreamSender {
         }
         let record = match event {
             WalEvent::Put { job } => WalRecord::FullJob(Box::new(job.clone())),
-            WalEvent::StateChange {
-                job_id,
-                new_state,
-                new_priority,
-                new_delay_nanos,
-                expiry_epoch_secs,
-                reason,
-                change_epoch_secs,
-            } => WalRecord::StateChange {
-                job_id,
-                new_state,
-                new_priority,
-                new_delay_nanos,
-                expiry_epoch_secs,
-                reason,
-                change_epoch_secs,
-            },
+            WalEvent::StateChange(change) => WalRecord::StateChange(change),
             WalEvent::Tombstone {
                 job_id,
                 tube,
@@ -187,6 +171,7 @@ impl WalObserver for StreamSender {
                 name: name.to_owned(),
                 last_fire,
             },
+            WalEvent::Setting(setting) => WalRecord::Setting(setting.clone()),
         };
         self.forward(TeeFrame::Record { pos, record });
     }

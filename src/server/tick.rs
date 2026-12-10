@@ -40,7 +40,7 @@ impl ServerState {
                         }
                     } else if let Some(job) = self.jobs.get_mut(&job_id) {
                         let released_by_group = job.after_group().is_some() && job.reserve_ct == 0;
-                        Self::set_job_state(&mut self.cons, job, JobState::Ready);
+                        Self::set_job_state(&mut self.cons, &mut self.rates, job, JobState::Ready);
                         job.deadline_at = None;
                         let key = job.ready_key();
                         if let Some(tube) = self.tubes.get_mut(tube_name) {
@@ -68,6 +68,9 @@ impl ServerState {
             {
                 tube.pause = Duration::ZERO;
                 tube.unpause_at = None;
+                if let Some(wal) = self.wal.as_mut() {
+                    wal.end_pause(&tube.name);
+                }
             }
         }
 
@@ -109,48 +112,8 @@ impl ServerState {
             }
 
             for job_id in expired_jobs {
-                // Remove from connection's reserved list
-                self.release_concurrency_key(job_id);
                 self.unreserve(conn_id, job_id);
-                self.stats.reserved_ct = self.stats.reserved_ct.saturating_sub(1);
-                self.stats.timeout_ct += 1;
-
-                // Re-enqueue as ready
-                let mut requeue = None;
-                if let Some(job) = self.jobs.get_mut(&job_id) {
-                    job.timeout_ct += 1;
-                    Self::set_job_state(&mut self.cons, job, JobState::Ready);
-                    job.reserver_id = None;
-                    job.reserved_at = None;
-                    job.deadline_at = None;
-                    requeue = Some((job.tube_name.clone(), job.ready_key()));
-                }
-                if let Some((tube_name, key)) = requeue {
-                    self.ensure_tube(&tube_name);
-                    if let Some(tube) = self.tubes.get_mut(&*tube_name) {
-                        tube.stat.reserved_ct = tube.stat.reserved_ct.saturating_sub(1);
-                        tube.stat.total_timeout_ct += 1;
-                        if let Some(job) = self.jobs.get(&job_id) {
-                            tube.ready.insert(job);
-                        }
-                    }
-                    self.ready_ct += 1;
-                    if key.0 < URGENT_THRESHOLD {
-                        self.stats.urgent_ct += 1;
-                        if let Some(tube) = self.tubes.get_mut(&*tube_name) {
-                            tube.stat.urgent_ct += 1;
-                        }
-                    }
-                }
-                let pri = self.job_pri(job_id);
-                self.wal_write_state_change(
-                    job_id,
-                    Some(JobState::Ready),
-                    pri,
-                    Duration::ZERO,
-                    0,
-                    StateChangeReason::Timeout,
-                );
+                self.lose_job(job_id, StateChangeReason::Timeout);
             }
         }
 
@@ -195,6 +158,7 @@ impl ServerState {
         // Drop the interval wakes that came due with no reserve parked to
         // take them; this pass serves any that are.
         self.cons.take_due(now);
+        self.rates.take_due(now);
 
         // Try to fulfill remaining waiters with newly ready jobs
         self.process_queue();
@@ -314,9 +278,17 @@ impl ServerState {
                     wal.record_migration();
                 }
             }
+
+            // And settings: con: limits, rate: intervals and tube pauses.
+            if let Some(wal) = self.wal.as_mut()
+                && let Err(e) = wal.migrate_settings(target_seq, count)
+            {
+                self.fail_wal("compaction setting write", e);
+            }
         }
 
-        // New connections default to "use default" + "watch default", so always keep it
+        // New connections default to "use default" + "watch default", so
+        // always keep it
         self.tubes
             .retain(|name, tube| name == "default" || !tube.is_idle());
 
@@ -326,15 +298,49 @@ impl ServerState {
         }
     }
 
-    /// Restore jobs from WAL replay into server state. `buried_order` is
-    /// the replay's bury-event order; buried jobs enter their tube's FIFO
-    /// in that order so `kick` stays oldest-first across restarts.
+    /// Restore the settings a WAL replay found: `con:` limits, `rate:`
+    /// intervals and pauses.
+    pub(super) fn restore_settings<'a>(
+        &mut self,
+        settings: impl Iterator<Item = &'a StoredSetting>,
+    ) {
+        for setting in settings {
+            match setting.clone() {
+                StoredSetting::ConLimit {
+                    key,
+                    limit: Some(limit),
+                } => self.cons.restore_limit(key, limit),
+                StoredSetting::RateInterval {
+                    key,
+                    interval: Some(interval),
+                } => self.rates.restore(key, interval),
+                StoredSetting::TubePause {
+                    tube: tube_name,
+                    pause: Some(pause),
+                } => {
+                    self.ensure_tube(&tube_name);
+                    if let Some(tube) = self.tubes.get_mut(&tube_name) {
+                        let left = pause.ends_at.duration_since(jiff::Timestamp::now());
+                        tube.pause = pause.length;
+                        tube.unpause_at =
+                            Some(Instant::now() + Duration::try_from(left).unwrap_or_default());
+                    }
+                }
+                // These aren't in force, so the WAL keeps none.
+                StoredSetting::ConLimit { limit: None, .. }
+                | StoredSetting::RateInterval { interval: None, .. }
+                | StoredSetting::TubePause { pause: None, .. }
+                | StoredSetting::Unknown => {}
+            }
+        }
+    }
+
+    /// Restore jobs from WAL replay into server state.
     pub(super) fn restore_jobs(
         &mut self,
         jobs: HashMap<u64, Box<Job>>,
         next_job_id: u64,
         tombstones: Vec<IdpTombstone>,
-        buried_order: Vec<u64>,
     ) {
         self.next_job_id = next_job_id;
 
@@ -347,14 +353,9 @@ impl ServerState {
 
         // `ids` is in hash order, but tube.buried is a FIFO whose front
         // must stay the oldest bury (kick semantics). Buried jobs are
-        // collected during the loop and queued afterwards in the replay's
-        // bury order.
-        let buried_rank: HashMap<u64, usize> = buried_order
-            .iter()
-            .enumerate()
-            .map(|(rank, &id)| (id, rank))
-            .collect();
-        let mut buried_pending: Vec<(usize, u64, std::sync::Arc<str>)> = Vec::new();
+        // collected during the loop, with when they were buried, and queued
+        // afterwards in that order.
+        let mut buried_pending: Vec<(u64, u64, std::sync::Arc<str>)> = Vec::new();
 
         for id in ids {
             let Some(job) = self.jobs.get(&id) else {
@@ -365,6 +366,7 @@ impl ServerState {
             let pri = job.priority;
             let deadline_at = job.deadline_at;
             let delay = job.delay;
+            let buried_at = job.buried_at;
             let idempotency_key = job.idempotency_key().cloned();
             let group = job.group().cloned();
             let waits_on = job
@@ -407,8 +409,7 @@ impl ServerState {
                     }
                 }
                 JobState::Buried => {
-                    let rank = buried_rank.get(&id).copied().unwrap_or(usize::MAX);
-                    buried_pending.push((rank, id, tube_name.clone()));
+                    buried_pending.push((buried_at, id, tube_name.clone()));
                     if let Some(tube) = self.tubes.get_mut(&*tube_name) {
                         tube.stat.buried_ct += 1;
                     }
@@ -446,11 +447,10 @@ impl ServerState {
             }
         }
 
-        // Rebuild each tube's buried FIFO oldest-bury-first. Buried jobs
-        // absent from `buried_order` (defensive — e.g. reaped between
-        // replay and restore) sort last, ties broken by id.
+        // Rebuild each tube's buried FIFO oldest-bury-first.
         buried_pending.sort_unstable_by_key(|entry| (entry.0, entry.1));
-        for (_, id, tube_name) in buried_pending {
+        for (buried_at, id, tube_name) in buried_pending {
+            self.last_buried_at = buried_at;
             if let Some(tube) = self.tubes.get_mut(&*tube_name) {
                 tube.buried.push_back(id);
             }

@@ -1,7 +1,10 @@
 //! Recurring schedules: the sync protocol, firing, and persistence.
 
+mod common;
+
 use std::time::Duration;
 
+use common::scrape;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
@@ -945,23 +948,6 @@ async fn a_schedules_file_from_a_newer_tuber_stops_startup() {
 // ---------------------------------------------------------------------------
 // Visibility
 // ---------------------------------------------------------------------------
-
-async fn scrape(port: u16) -> String {
-    let ml = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mport = ml.local_addr().unwrap().port();
-    tokio::spawn(tuber::metrics::serve_with_listener(
-        ml,
-        format!("127.0.0.1:{port}"),
-    ));
-    let mut s = TcpStream::connect(("127.0.0.1", mport)).await.unwrap();
-    s.write_all(b"GET /metrics HTTP/1.1\r\nHost: t\r\n\r\n")
-        .await
-        .unwrap();
-    let mut resp = Vec::new();
-    s.read_to_end(&mut resp).await.unwrap();
-    let resp = String::from_utf8(resp).unwrap();
-    resp.split_once("\r\n\r\n").unwrap().1.to_string()
-}
 
 #[tokio::test]
 async fn metrics_show_fires_by_result() {

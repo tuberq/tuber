@@ -242,7 +242,7 @@ So accepted sockets get TCP keepalive, on by default (`--tcp-keepalive 60`, env
 10 s (a sixth of the period) and fails the socket after 6 unanswered probes, so a
 dead peer is noticed within about two minutes. The failure arrives as a read
 error: a parked reserve ends as above, and any other connection disconnects,
-with its reserved jobs going straight back to ready rather than waiting out
+with its reserved jobs going back to the queue rather than waiting out
 their TTR.
 
 Two properties make this the right tool for what idle pruning can't do:

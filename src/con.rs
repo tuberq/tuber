@@ -4,8 +4,9 @@
 //!
 //! A key's settings live in the server, not on its jobs (#12): a `limit`
 //! overriding every job's `:N`, and an `interval`, the least time between
-//! starts of the key's jobs, measured from the last. They're held in memory
-//! only: a restart loses them, and the jobs' `:N` apply again.
+//! starts of the key's jobs, measured from the last. With `-b` the limit is
+//! in the WAL too (`wal::StoredSetting`), so it outlasts a restart; the
+//! interval is held in memory only.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
@@ -35,6 +36,12 @@ pub enum Setting<T> {
 pub enum Expect<T> {
     Unset,
     Is(T),
+}
+
+impl<T> From<Option<T>> for Expect<T> {
+    fn from(v: Option<T>) -> Self {
+        v.map_or(Expect::Unset, Expect::Is)
+    }
 }
 
 /// A parsed `con-set`.
@@ -325,6 +332,15 @@ impl ConKeys {
         }
         self.remove_if_idle(&cs.key);
         SetOutcome::Set { limit, interval }
+    }
+
+    /// Set `key`'s limit to one the WAL held at startup.
+    pub fn restore_limit(&mut self, key: String, limit: u32) {
+        let k = self.keys.entry(key).or_default();
+        if !k.has_settings() {
+            self.with_settings += 1;
+        }
+        k.limit = Some(limit);
     }
 
     /// When the soonest interval ends, if any key is waiting one out.

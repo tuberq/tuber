@@ -32,11 +32,23 @@ struct Server {
 /// dies with EADDRINUSE while its readiness probe connects to the first, so
 /// the two tests share a server -- job ids collide, and once one test ends
 /// and kills it the other gets `Connection refused`.
+///
+/// It isn't enough on macOS, where a socket can't be made close-on-exec in one
+/// step: a client that another test spawns at the wrong moment inherits the
+/// socket the port came from, and holds the port until it exits. So
+/// `try_start` checks whose server answers.
 static STARTING: Mutex<()> = Mutex::new(());
 
 impl Server {
     fn start(extra_args: &[&str]) -> Server {
         let _starting = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
+        (0..5)
+            .find_map(|_| Server::try_start(extra_args))
+            .expect("a tuber server on a port of its own")
+    }
+
+    /// `None` if something else got the port first.
+    fn try_start(extra_args: &[&str]) -> Option<Server> {
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .and_then(|l| l.local_addr())
             .expect("bind ephemeral port")
@@ -48,10 +60,13 @@ impl Server {
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn tuber server");
-        let server = Server { child, port };
+        let mut server = Server { child, port };
         for _ in 0..100 {
-            if TcpStream::connect(server.addr()).is_ok() {
-                return server;
+            if server.answers() {
+                return Some(server);
+            }
+            if server.child.try_wait().unwrap().is_some() {
+                return None;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -59,6 +74,20 @@ impl Server {
             "tuber server never accepted connections on {}",
             server.addr()
         );
+    }
+
+    /// Whether it's this server that answers on its port.
+    fn answers(&self) -> bool {
+        let Ok(mut conn) = TcpStream::connect(self.addr()) else {
+            return false;
+        };
+        conn.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let pid = format!("pid: {}", self.child.id());
+        conn.write_all(b"stats\r\n").is_ok()
+            && BufReader::new(conn)
+                .lines()
+                .map_while(Result::ok)
+                .any(|line| line == pid)
     }
 
     fn addr(&self) -> String {

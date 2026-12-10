@@ -31,7 +31,7 @@ A job is a unit of work with a body (arbitrary bytes), priority, delay, and TTR
 ### Tubes
 
 Tubes are named queues. Each tube has:
-- **ready queue** -- priority-ordered jobs ready for consumption; jobs with a `con:` key are grouped by key, so a reserve steps past a key at its limit, or waiting out its interval, in one move
+- **ready queue** -- priority-ordered jobs ready for consumption; jobs with a `rate:` or `con:` key are grouped by key, so a reserve steps past a key at its limit, or waiting out its interval, in one move
 - **delay heap** -- deadline-ordered min-heap of jobs waiting to become ready
 - **buried list** -- jobs that have been buried (failed), kicked to re-enter ready
 - **waiting connections** -- connections blocked on `reserve` for this tube
@@ -72,7 +72,7 @@ The engine also runs a tick timer (`ServerState::tick`, src/server/tick.rs,
 every 100 ms or the sync interval if shorter) to:
 - Promote delayed jobs to ready when their deadline passes
 - Unpause paused tubes
-- Expire reserved jobs past their TTR back to ready
+- Put back reserved jobs past their TTR, or bury one that keeps being lost
 - Answer parked reserves: `DEADLINE_SOON` within the TTR safety margin,
   `TIMED_OUT` past their timeout, and a job if one is now ready
 - Fire due recurring schedules, on the wall clock
