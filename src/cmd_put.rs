@@ -51,6 +51,7 @@ pub async fn run(
     group: Option<String>,
     after_group: Option<String>,
     concurrency_key: Option<String>,
+    rate_key: Option<String>,
 ) -> io::Result<()> {
     let mut client = TuberClient::connect(addr).await?;
 
@@ -66,6 +67,7 @@ pub async fn run(
         group.as_deref(),
         after_group.as_deref(),
         concurrency_key.as_deref(),
+        rate_key.as_deref(),
     )?;
     let job = Job {
         pri: priority,

@@ -1,158 +1,11 @@
 //! `con:` key settings (#12): `con-set`, `stats-con` and `list-cons`, and
 //! how a key's limit and interval decide when its jobs start.
 
+mod common;
+
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
-use tokio::task::JoinHandle;
-
-struct TestServer {
-    port: u16,
-    handle: JoinHandle<()>,
-}
-
-impl TestServer {
-    async fn start() -> Self {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let handle = tokio::spawn(async move {
-            tuber::server::run_with_listener(listener, 65535, None, None)
-                .await
-                .ok();
-        });
-        TestServer { port, handle }
-    }
-
-    async fn connect(&self) -> TestConn {
-        let stream = TcpStream::connect(("127.0.0.1", self.port)).await.unwrap();
-        stream.set_nodelay(true).unwrap();
-        let (reader, writer) = stream.into_split();
-        TestConn {
-            reader: BufReader::new(reader),
-            writer,
-        }
-    }
-}
-
-impl Drop for TestServer {
-    fn drop(&mut self) {
-        self.handle.abort();
-    }
-}
-
-struct TestConn {
-    reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
-    writer: tokio::net::tcp::OwnedWriteHalf,
-}
-
-impl TestConn {
-    async fn send(&mut self, s: &str) {
-        self.writer.write_all(s.as_bytes()).await.unwrap();
-    }
-
-    async fn readline(&mut self) -> String {
-        let mut buf = String::new();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                self.reader.read_line(&mut buf).await.unwrap();
-                if buf.ends_with("\r\n") || buf.is_empty() {
-                    break;
-                }
-            }
-        })
-        .await
-        .expect("readline timed out after 5s");
-        buf.trim_end().to_string()
-    }
-
-    /// Send `line` and assert the reply.
-    async fn ck(&mut self, line: &str, expected: &str) {
-        self.send(&format!("{line}\r\n")).await;
-        let got = self.readline().await;
-        assert_eq!(got, expected, "reply to {line:?}");
-    }
-
-    /// Put a one-byte job with `tags` into the used tube; its id.
-    async fn put(&mut self, pri: u32, tags: &str) -> u64 {
-        let line = if tags.is_empty() {
-            format!("put {pri} 0 60 1\r\nx\r\n")
-        } else {
-            format!("put {pri} 0 60 1 {tags}\r\nx\r\n")
-        };
-        self.send(&line).await;
-        let reply = self.readline().await;
-        reply
-            .strip_prefix("INSERTED ")
-            .unwrap_or_else(|| panic!("expected INSERTED, got {reply:?}"))
-            .parse()
-            .unwrap()
-    }
-
-    /// Read a `RESERVED <id> <bytes> [meta]` reply and its body; the id and
-    /// the whole line.
-    async fn read_reserved(&mut self) -> (u64, String) {
-        let line = self.readline().await;
-        let id = line
-            .strip_prefix("RESERVED ")
-            .unwrap_or_else(|| panic!("expected RESERVED, got {line:?}"))
-            .split(' ')
-            .next()
-            .unwrap()
-            .parse()
-            .unwrap();
-        self.readline().await;
-        (id, line)
-    }
-
-    /// `reserve-with-timeout 0`: the job reserved, or None on TIMED_OUT.
-    async fn reserve_now(&mut self) -> Option<u64> {
-        self.send("reserve-with-timeout 0\r\n").await;
-        let line = self.readline().await;
-        if line == "TIMED_OUT" {
-            return None;
-        }
-        let id = line
-            .strip_prefix("RESERVED ")
-            .unwrap_or_else(|| panic!("expected RESERVED or TIMED_OUT, got {line:?}"))
-            .split(' ')
-            .next()
-            .unwrap()
-            .parse()
-            .unwrap();
-        self.readline().await;
-        Some(id)
-    }
-
-    /// Read an `OK <len>` reply's body.
-    async fn read_ok_body(&mut self) -> String {
-        let header = self.readline().await;
-        let len: usize = header
-            .strip_prefix("OK ")
-            .unwrap_or_else(|| panic!("expected OK, got {header:?}"))
-            .parse()
-            .unwrap();
-        let mut body = vec![0u8; len + 2];
-        tokio::time::timeout(Duration::from_secs(5), self.reader.read_exact(&mut body))
-            .await
-            .expect("read_ok_body timed out")
-            .unwrap();
-        String::from_utf8(body[..len].to_vec()).unwrap()
-    }
-
-    async fn stats_con(&mut self, key: &str) -> String {
-        self.send(&format!("stats-con {key}\r\n")).await;
-        self.read_ok_body().await
-    }
-}
-
-/// The value of `field` in a flat YAML stats body.
-fn field<'a>(body: &'a str, field: &str) -> &'a str {
-    let prefix = format!("{field}: ");
-    body.lines()
-        .find_map(|l| l.strip_prefix(prefix.as_str()))
-        .unwrap_or_else(|| panic!("no {field} in {body}"))
-}
+use common::{TestServer, field, scrape};
 
 #[tokio::test]
 async fn con_set_replies_with_the_values_in_force() {
@@ -197,7 +50,7 @@ async fn con_set_refuses_bad_input_and_changes_nothing() {
     ] {
         c.ck(bad, "BAD_FORMAT").await;
     }
-    let body = c.stats_con("api").await;
+    let body = c.stats("stats-con api").await;
     assert_eq!(field(&body, "limit"), "2", "{body}");
     assert_eq!(field(&body, "interval"), "100", "{body}");
 }
@@ -416,7 +269,7 @@ async fn compare_and_set() {
         "CON_CHANGED limit=1 interval=1000",
     )
     .await;
-    let body = c.stats_con("api").await;
+    let body = c.stats("stats-con api").await;
     assert_eq!(field(&body, "limit"), "1", "{body}");
     assert_eq!(field(&body, "interval"), "1000", "{body}");
 
@@ -477,7 +330,7 @@ async fn stats_con_and_list_cons() {
     c.put(0, "con:other:2").await;
     c.reserve_now().await.unwrap();
 
-    let body = c.stats_con("api").await;
+    let body = c.stats("stats-con api").await;
     assert!(body.starts_with("---\n"), "{body}");
     assert_eq!(field(&body, "key"), "\"api\"");
     assert_eq!(field(&body, "limit"), "4");
@@ -489,7 +342,7 @@ async fn stats_con_and_list_cons() {
     assert!(left > 50_000 && left <= 60_000, "{body}");
 
     // A key with jobs but no settings has stats too.
-    let body = c.stats_con("other").await;
+    let body = c.stats("stats-con other").await;
     assert_eq!(field(&body, "limit"), "2");
     assert_eq!(field(&body, "limit-set"), "false");
     assert_eq!(field(&body, "interval"), "0");
@@ -509,23 +362,6 @@ async fn stats_con_and_list_cons() {
     c.ck("con-set zed interval=-", "CON_SET limit=1 interval=0").await;
     c.ck("stats-con zed", "NOT_FOUND").await;
     c.ck("stats-con -bad", "BAD_FORMAT").await;
-}
-
-async fn scrape(port: u16) -> String {
-    let ml = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mport = ml.local_addr().unwrap().port();
-    tokio::spawn(tuber::metrics::serve_with_listener(
-        ml,
-        format!("127.0.0.1:{port}"),
-    ));
-    let mut s = TcpStream::connect(("127.0.0.1", mport)).await.unwrap();
-    s.write_all(b"GET /metrics HTTP/1.1\r\nHost: t\r\n\r\n")
-        .await
-        .unwrap();
-    let mut resp = Vec::new();
-    s.read_to_end(&mut resp).await.unwrap();
-    let resp = String::from_utf8(resp).unwrap();
-    resp.split_once("\r\n\r\n").unwrap().1.to_string()
 }
 
 /// Metrics for the keys with settings, and only those.

@@ -112,7 +112,7 @@ written to disk. `schedule-put`, `-commit` and `-abort` outside a sync reply
 
 **Line layout.** Everything up to `<bytes>` is positional, like `put`. After
 it come tags, then the spec, which runs to the end of the line. Every tag has a
-`prefix:` (`idp:`, `grp:`, `aft:`, `con:`, and the schedule-only `catchup:`);
+`prefix:` (`idp:`, `grp:`, `aft:`, `con:`, `rate:`, and the schedule-only `catchup:`);
 no spec token does, so the split is unambiguous. Owner and name follow the
 tube-name rules (1–200 bytes, same character set, no leading `-`). Line length
 is not a constraint: `MAX_LINE_LEN` is sized for `delete` batches.

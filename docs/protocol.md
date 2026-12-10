@@ -17,7 +17,8 @@ each: a second is refused with `BAD_FORMAT`. Before 0.23.0 the last one won.
 | `idp:<key>` or `idp:<key>:<ttl>` | Idempotency key. Deduplicates within the tube — if a live job with the same key exists, returns the original ID and state. Optional TTL (seconds) keeps deduplicating after the job is deleted, unless it was buried when deleted (by `delete` or `flush-buried`). A duplicate's own tags are ignored: it doesn't join its `grp:` group, so an `aft:` job on that group won't wait for it. |
 | `grp:<name>` | Assign the job to a named group for fan-out/fan-in. |
 | `aft:<name>` | Hold the job until all jobs in the named group are deleted. The group is checked when the job is put, or when its delay is up; once released, the job isn't held again. A put that would make groups wait on each other is refused (`BAD_FORMAT CYCLE`, below). |
-| `con:<key>` or `con:<key>:<N>` | Concurrency key. Limits parallel reservations sharing this key, in any tube. Default limit is 1. Jobs with different limits for one key get the smallest declared by any of them that is ready or reserved. A limit set with [`con-set`](#concurrency-key-commands) overrides `:N`, and an interval set there spaces the key's starts. `:N` is deprecated: set the limit on the key instead. |
+| `con:<key>` or `con:<key>:<N>` | Concurrency key. Limits parallel reservations sharing this key, in any tube. Default limit is 1. Jobs with different limits for one key get the smallest declared by any of them that is ready or reserved. A limit set with [`con-set`](#concurrency-key-commands) overrides `:N`. `:N` is deprecated: set the limit on the key instead. |
+| `rate:<key>` | Rate key. Once [`rate-set`](#rate-key-commands) gives the key an interval, its jobs, in any tube, start at least that far apart. Until then it holds nothing back. Separate from any `con:` key of the same name, and a job can have both. After 0.23.0: an older tuber refuses the put with `BAD_FORMAT`. |
 
 Responses:
 - `INSERTED <id>\r\n` — new job created
@@ -215,7 +216,8 @@ Responses:
 - `BAD_FORMAT\r\n` — `<count>` outside 1–1000.
 
 Each job's TTR starts when the batch is reserved, so a worker that handles
-them one after another should send `touch-all` as it goes.
+them one after another should send `touch-all` as it goes. Jobs at the end of
+the batch that keep timing out are [buried](../README.md#lost-jobs).
 
 ### delete \<id\>\r\n
 
@@ -293,29 +295,30 @@ Once it's on, every job handed over, by `reserve`, `reserve-with-timeout`,
 byte count:
 
 ```
-RESERVED 42 5 tube=fetch pri=100 delay=0 ttr=120 age=31 reserves=3 timeouts=0 disconnects=0 releases=2 buries=0 kicks=0 group=import
+RESERVED 42 5 tube=fetch pri=100 delay=0 ttr=120 age=31 reserves=3 timeouts=0 disconnects=0 loss-streak=0 releases=2 buries=0 kicks=0 group=import
 hello
 ```
 
 - **The byte count is still the body's alone**, so the body is read as before.
 - **The keys and values are `stats-job`'s**, taken as the job is reserved, so
   `reserves` includes this reserve. Every line has `tube`, `pri`, `delay`,
-  `ttr`, `age`, `reserves`, `timeouts`, `disconnects`, `releases`, `buries` and
-  `kicks`, and each tag the job was put with: `idempotency-key` and
-  `idempotency-ttl`, `group`, `after-group`, and `concurrency-key` with
-  `concurrency-limit` and `concurrency-interval`. A tag the job doesn't have
-  is left out. `concurrency-limit` and `concurrency-interval` (ms, 0 for none)
-  are the key's values in force (`con-set`), not the job's own `:N`, so a
-  worker whose job makes several requests can pace them from the reply.
+  `ttr`, `age`, `reserves`, `timeouts`, `disconnects`, `loss-streak`,
+  `releases`, `buries` and `kicks`, and each tag the job was put with: `idempotency-key` and
+  `idempotency-ttl`, `group`, `after-group`, `concurrency-key` with
+  `concurrency-limit` and `concurrency-interval`, and `rate-key` with
+  `rate-interval`. A tag the job doesn't have is left out. The limit and the
+  intervals (ms, 0 for none) are the keys' values in force (`con-set`,
+  `rate-set`), not the job's own `:N`, so a worker whose job makes several
+  requests can pace them from the reply.
 - **Split the line on spaces, then each field at its first `=`.** No key holds
   a space or `=`, and no value holds a space. Today's values are numbers, tube
   names and tag keys, which can't, and a field added later will keep to that:
   a time, say, is sent as epoch seconds or `2026-12-09T05:02:12Z`.
 - **Find fields by key, not by position.** They come in no fixed order, and
   more may be added. Ignore keys you don't know.
-- `disconnects` is kept in memory only, so it starts again at 0 when the server
-  restarts. With `-b`, the other counts and `age` survive a restart.
-- `delay` is the job's latest delay: the put's, or the last `release`'s. So on a
+- With `-b`, the counts and `age` survive a restart.
+- `delay` is the job's latest delay: the put's, the last `release`'s, or its
+  wait after being [lost](../README.md#lost-jobs) several times. So on a
   job's first reserve, `age - delay` is how long it waited for a worker.
 
 #### DEADLINE_SOON
@@ -367,7 +370,7 @@ Stage one entry. Framed like `put`: `<body>` is what every fire puts into
 `<tube>`. After `<bytes>` come tags — every one has a `prefix:` — then the
 spec, which runs to the end of the line:
 
-- Tags: `idp:`, `grp:`, `aft:`, `con:` as on `put`, carried by every fire,
+- Tags: `idp:`, `grp:`, `aft:`, `con:`, `rate:` as on `put`, carried by every fire,
   plus `catchup:<seconds>`, at most one of each: fire a missed tick only if it is at most that
   old (`catchup:0`: never). Without it, a run of missed ticks fires once.
 - Spec: 5-field cron with an optional trailing IANA zone, or a `CRON_TZ=`
@@ -426,15 +429,19 @@ Response: `OK <bytes>\r\n<yaml>\r\n` or `NOT_FOUND\r\n`. Fields are in
 A `con:` key's settings live in the server, set at runtime, not on its jobs:
 a **limit** on how many of its jobs are reserved at once, and an
 **interval**, the least time between reserves of its jobs, across every tube
-and worker. Scraping a site at one request every 5 s is `interval=5000`; at
-2 a second, with up to 4 at once, `limit=4 interval=500`.
+and worker.
 
-**Settings are held in memory only, in this release.** A restart clears
-them, and so does a replica's promotion: limits go back to the jobs' `:N`,
-and there's no interval until something sets one again. Have apps send
-their settings on every connect with `if-limit=-` / `if-interval=-` (below),
-which puts them back after a restart without undoing anything tuned by hand.
-They're kept in the WAL from its next format version.
+**The interval is deprecated: use a [`rate:` key](#rate-key-commands).** It
+does the same, and as a key of its own it doesn't take up the job's one
+`con:` key. `con-set`'s `interval` and `if-interval` go by 1.0.
+
+**With `-b`, a limit is kept over a restart. An interval isn't**, and
+without `-b` neither is: the limit goes back to the jobs' `:N`, and there's
+no interval until something sets one again. Have apps send theirs on every
+connect with `if-limit=-` / `if-interval=-` (below), which puts back what a
+restart cleared without undoing anything tuned by hand. A limit sent that way
+does nothing once the key has one, so an app whose limit changes has to send
+the new one without the check.
 
 What applies to a key:
 
@@ -510,6 +517,86 @@ The keys with settings, one `- <key>` line each, as `list-tubes` lists tubes.
 
 Response: `OK <bytes>\r\n<yaml>\r\n`
 
+## Rate Key Commands
+
+After 0.23.0. A `rate:` key's **interval** is the least time between starts
+of its jobs, across every tube and worker. It's set on the server, and the
+job says only which key it has: scraping a site at 2 requests a second is
+`rate:shopify` on each job, and `rate-set shopify interval=500`. How many run
+at once is a [`con:` key's](#concurrency-key-commands) business, and a job
+can have one of each:
+
+```
+put 0 0 60 5 con:order-9 rate:shopify
+```
+
+That job runs alone among `order-9`'s, and starts in its turn among all of
+`shopify`'s. Reserving it takes its slot and starts the interval in one step,
+and a job that's waiting holds neither, so two jobs can't deadlock.
+
+- **No interval, no limit.** Until `rate-set` gives the key one, its jobs
+  start at once. So jobs can carry a key from day one and be slowed later,
+  those already queued too.
+- **The interval runs from the key's last reserve.** Nothing saves up while a
+  key is idle, so there are no bursts. A reserve counts when it's made,
+  whatever then happens to the job: a re-reserve after a release or timeout
+  counts again.
+- **Over a restart:** with `-b` the interval is kept, but not when the last
+  job started, so the first one after can start at once. Without `-b` have
+  apps send theirs on every connect with `if-interval=-`, which puts it back
+  without undoing anything tuned by hand.
+
+While a key waits out its interval, `reserve` steps past its jobs to others,
+`reserve-batch` takes at most one of them per interval, and `reserve-job` on
+one answers `NOT_FOUND`. A parked reserve starts the moment the interval
+ends. Each key waiting one out adds about 70 ns to every reserve that has to
+step past it.
+
+### rate-set \<key\> interval=\<ms\> [if-interval=\<ms\>]\r\n
+
+Set the key's interval, from 1 to 86,400,000 ms (a day), or clear it with
+`interval=-`. `interval=0` is refused: it might be meant as a pause, and would
+be the opposite. (To pause, use `pause-tube`, or `con-set limit=0`.) A key can
+be set before any job uses it. A change applies to the next reserve, counting
+from the last start, and a shorter interval starts a parked reserve at once.
+
+`if-interval` makes it a compare-and-set: change nothing unless the interval
+in force, as `reserve-meta` and `stats-rate` report it, is the one given. `-`
+or `0` expects none. That way ten workers throttled at once don't each double
+the interval: each sends the value it saw, and all but the first get
+`RATE_CHANGED` with the value to retry from.
+
+```
+rate-set shopify interval=500
+RATE_SET interval=500
+rate-set shopify interval=1000 if-interval=500
+RATE_SET interval=1000
+rate-set shopify interval=1000 if-interval=500
+RATE_CHANGED interval=1000
+```
+
+Responses:
+- `RATE_SET interval=<ms>\r\n` — applied; the interval in force now (0 for
+  none)
+- `RATE_CHANGED interval=<ms>\r\n` — the `if-interval` check failed; nothing
+  changed, and this is the current value
+- `OUT_OF_MEMORY\r\n` — 10,000 keys already have an interval. Clearing one
+  always works.
+- `BAD_FORMAT\r\n` — a bad key, field or value, a field twice, or no
+  `interval`
+
+### stats-rate \<key\>\r\n
+
+Response: `OK <bytes>\r\n<yaml>\r\n`, or `NOT_FOUND\r\n` for a key with no
+interval and no ready jobs. Fields are in
+[statistics.md](statistics.md#rate-key-stats-stats-rate-key).
+
+### list-rates\r\n
+
+The keys with an interval, one `- <key>` line each.
+
+Response: `OK <bytes>\r\n<yaml>\r\n`
+
 ## Other Commands
 
 ### peek \<id\>\r\n / peek-ready\r\n / peek-delayed\r\n / peek-buried\r\n / peek-reserved\r\n
@@ -572,6 +659,9 @@ Pause a tube for `<delay>` seconds. A `<delay>` of `0` unpauses the tube
 immediately: `stats-tube` reports `pause: 0` / `pause-time-left: 0` and any
 client blocked in `reserve` is served at once.
 
+With `-b` a pause is kept over a restart, and ends when it would have: the
+time the server is down counts.
+
 Response: `PAUSED\r\n` or `NOT_FOUND\r\n`
 
 ### flush-tube \<tube\>\r\n
@@ -616,7 +706,8 @@ Close the connection.
 | Max possible job size | 1GB |
 | Max jobs in `put-batch`, `reserve-batch`, `delete-batch` | 1000 each |
 | Max `con:` keys with settings | 10,000 |
-| `con-set` interval | 1 ms to 1 day (86,400,000 ms) |
+| Max `rate:` keys with an interval | 10,000 |
+| `rate-set` and `con-set` interval | 1 ms to 1 day (86,400,000 ms) |
 | Max `put-batch` frame | 16 MiB, or one max-size job and its line if larger |
 | Urgent priority threshold | < 1024 |
 | Default TTR | 1 second |

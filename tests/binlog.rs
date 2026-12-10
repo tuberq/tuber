@@ -234,6 +234,15 @@ struct TestConn {
 }
 
 impl TestConn {
+    async fn to(port: u16) -> Self {
+        let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let (read_half, writer) = stream.into_split();
+        TestConn {
+            reader: BufReader::new(read_half),
+            writer,
+        }
+    }
+
     async fn mustsend(&mut self, s: &str) {
         self.writer.write_all(s.as_bytes()).await.unwrap();
     }
@@ -400,6 +409,92 @@ async fn test_binlog_buried_order_survives_restart() {
     }
     c2.mustsend("peek-buried\r\n").await;
     c2.ckresp("NOT_FOUND\r\n").await;
+}
+
+/// A duplicate put that raises a buried job's priority journals its state
+/// again, which isn't another bury: the job keeps its place.
+#[tokio::test]
+async fn test_binlog_a_raised_buried_job_keeps_its_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = TestServer::start_with_wal(dir.path()).await;
+    let mut c = srv.connect().await;
+    for id in 1..=3 {
+        c.mustsend(&format!("put 10 0 60 1 idp:k{id}\r\nx\r\n"))
+            .await;
+        c.ckresp(&format!("INSERTED {id}\r\n")).await;
+        c.mustsend(&format!("reserve-job {id}\r\n")).await;
+        c.ckresp(&format!("RESERVED {id} 1\r\n")).await;
+        c.ckresp("x\r\n").await;
+        c.mustsend(&format!("bury {id} 10\r\n")).await;
+        c.ckresp("BURIED\r\n").await;
+    }
+    c.mustsend("put 5 0 60 1 idp:k1\r\nx\r\n").await;
+    c.ckresp("INSERTED 1 BURIED 5\r\n").await;
+    drop(c);
+    srv.shutdown();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let srv = TestServer::start_with_wal(dir.path()).await;
+    let mut c = srv.connect().await;
+    for id in 1..=3 {
+        c.mustsend("peek-buried\r\n").await;
+        c.ckresp(&format!("FOUND {id} 1\r\n")).await;
+        c.ckresp("x\r\n").await;
+        c.mustsend("kick 1\r\n").await;
+        c.ckresp("KICKED 1\r\n").await;
+    }
+}
+
+/// And once compaction has rewritten some of them, in whatever order, with
+/// more buried after.
+#[tokio::test]
+async fn test_binlog_buried_order_survives_compaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = TestServer::start_with_wal(dir.path()).await;
+    let mut c = srv.connect().await;
+    let mut bury_order: Vec<u64> = (1..=12).map(|i| i * 5 % 13).collect();
+    let bury = async |c: &mut TestConn, id: u64| {
+        c.mustsend(&format!("reserve-job {id}\r\n")).await;
+        c.ckresp(&format!("RESERVED {id} 1\r\n")).await;
+        c.ckresp("x\r\n").await;
+        c.mustsend(&format!("bury {id} 0\r\n")).await;
+        c.ckresp("BURIED\r\n").await;
+    };
+    for id in 1..=14 {
+        c.mustsend("put 0 0 60 1\r\nx\r\n").await;
+        c.ckresp(&format!("INSERTED {id}\r\n")).await;
+    }
+    for &id in &bury_order {
+        bury(&mut c, id).await;
+    }
+    drop(c);
+    srv.shutdown();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // Each start opens a segment, and compaction empties the one before it.
+    for (segment, id) in [(1, 13), (2, 14)] {
+        let srv = TestServer::start_with_wal(dir.path()).await;
+        let mut c = srv.connect().await;
+        assert!(wal_segment_collected(dir.path(), segment).await);
+        bury(&mut c, id).await;
+        bury_order.push(id);
+        drop(c);
+        srv.shutdown();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    let srv = TestServer::start_with_wal(dir.path()).await;
+    let mut c = srv.connect().await;
+    let mut order = Vec::new();
+    for _ in &bury_order {
+        c.mustsend("peek-buried\r\n").await;
+        let line = c.readline().await;
+        order.push(line.split(' ').nth(1).unwrap().parse::<u64>().unwrap());
+        c.ckresp("x\r\n").await;
+        c.mustsend("kick 1\r\n").await;
+        c.ckresp("KICKED 1\r\n").await;
+    }
+    assert_eq!(order, bury_order);
 }
 
 /// flush-buried deletes buried jobs durably: bury two jobs, flush-buried,
@@ -1042,67 +1137,133 @@ async fn test_binlog_timeout_preserves_priority() {
 #[tokio::test]
 async fn test_binlog_sigterm_flushes_wal() {
     let dir = tempfile::tempdir().unwrap();
-    let wal_path = dir.path().to_path_buf();
-
-    let tmp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = tmp_listener.local_addr().unwrap().port();
-    drop(tmp_listener);
-
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_tuber"))
-        .args([
-            "server",
-            "-l",
-            "127.0.0.1",
-            "-p",
-            &port.to_string(),
-            "-b",
-            wal_path.to_str().unwrap(),
-            "--max-storage-bytes",
-            "1g",
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("failed to start tuber subprocess");
-
-    let mut connected = false;
-    for _ in 0..40 {
-        if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
-            connected = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(connected, "server did not start accepting connections");
-
-    let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-    let (read_half, write_half) = stream.into_split();
-    let mut c = TestConn {
-        reader: BufReader::new(read_half),
-        writer: write_half,
-    };
+    let (mut server, port) = spawn_wal_server(dir.path(), &[]).await;
+    let mut c = TestConn::to(port).await;
     c.mustsend("put 10 0 60 12\r\n").await;
     c.mustsend("sigterm-test\r\n").await;
     c.ckresp("INSERTED 1\r\n").await;
     drop(c);
 
-    let pid = child.id().expect("no child pid");
-    unsafe {
-        libc::kill(pid as i32, libc::SIGTERM);
-    }
+    sigterm(&mut server).await;
 
-    // SIGTERM exits with a signal status, not 0 — we only assert it exited.
-    let _ = tokio::time::timeout(Duration::from_secs(5), child.wait())
-        .await
-        .expect("server did not exit within 5s after SIGTERM")
-        .expect("failed to wait on child");
-
-    let srv2 = TestServer::start_with_wal(&wal_path).await;
+    let srv2 = TestServer::start_with_wal(dir.path()).await;
     let mut c2 = srv2.connect().await;
 
     c2.mustsend("peek 1\r\n").await;
     c2.ckresp("FOUND 1 12\r\n").await;
     c2.ckresp("sigterm-test\r\n").await;
+}
+
+/// A job's `disconnects`, and its losses in a row, outlast a restart, and the
+/// restart itself isn't one: a worker still holding the job when the server
+/// stops hasn't lost it.
+#[tokio::test]
+async fn test_binlog_disconnects_survive_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let hold_job_1 = async |port: u16| {
+        let mut c = TestConn::to(port).await;
+        c.mustsend("reserve-job 1\r\n").await;
+        c.ckresp("RESERVED 1 1\r\n").await;
+        c.ckresp("x\r\n").await;
+        c
+    };
+
+    let (mut server, port) = spawn_wal_server(dir.path(), &[]).await;
+    let mut c = TestConn::to(port).await;
+    c.mustsend("put 0 0 60 1\r\nx\r\n").await;
+    c.ckresp("INSERTED 1\r\n").await;
+    for lost in 1..=2 {
+        drop(hold_job_1(port).await);
+        until_disconnects(&mut c, lost).await;
+    }
+    let held = hold_job_1(port).await;
+    sigterm(&mut server).await;
+    drop(held);
+
+    // From its state changes, then from the record compaction rewrote it in.
+    for _ in 0..2 {
+        let (mut server, port) = spawn_wal_server(dir.path(), &[]).await;
+        let mut c = TestConn::to(port).await;
+        ck_stats(
+            &mut c,
+            "stats-job 1",
+            &["disconnects: 2", "loss-streak: 2", "reserves: 3"],
+        )
+        .await;
+        assert!(wal_segment_collected(dir.path(), 1).await);
+        sigterm(&mut server).await;
+    }
+}
+
+/// Wait until job 1's `disconnects` is `n`: the server hears of a closed
+/// connection a moment after the client is gone.
+async fn until_disconnects(c: &mut TestConn, n: u64) {
+    for _ in 0..100 {
+        c.mustsend("stats-job 1\r\n").await;
+        if stat(&c.read_ok_body().await, "disconnects") == n {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("job 1's disconnects never reached {n}");
+}
+
+/// The real binary serving `dir`, with `extra` args, once it's listening, and its
+/// port. The port is only free until the server binds it, and something else can
+/// get there first, so check it's this one that answers.
+async fn spawn_wal_server(dir: &Path, extra: &[&str]) -> (tokio::process::Child, u16) {
+    for _ in 0..5 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_tuber"))
+            .args(["server", "-l", "127.0.0.1", "-p", &port.to_string()])
+            .args(["-b", dir.to_str().unwrap(), "--max-storage-bytes", "1g"])
+            .args(extra)
+            .env_remove("TUBER_WAL_SKIP_CORRUPT")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("failed to start tuber subprocess");
+        for _ in 0..100 {
+            let pid = child.id().expect("no child pid");
+            let asked = tokio::time::timeout(Duration::from_secs(1), server_pid(port));
+            if matches!(asked.await, Ok(Ok(Some(answered))) if answered == pid) {
+                return (child, port);
+            }
+            if child.try_wait().unwrap().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    panic!("the server never started");
+}
+
+/// The process id of the server on `port`, as its `stats` gives it.
+async fn server_pid(port: u16) -> std::io::Result<Option<u32>> {
+    let mut conn = TcpStream::connect(("127.0.0.1", port)).await?;
+    conn.write_all(b"stats\r\n").await?;
+    let mut lines = BufReader::new(conn).lines();
+    while let Some(line) = lines.next_line().await? {
+        if let Some(pid) = line.strip_prefix("pid: ") {
+            return Ok(pid.parse().ok());
+        }
+    }
+    Ok(None)
+}
+
+async fn sigterm(server: &mut tokio::process::Child) {
+    let pid = server.id().expect("no child pid");
+    unsafe {
+        libc::kill(pid as i32, libc::SIGTERM);
+    }
+    // Killed by the signal, so it exits with that status, not 0.
+    tokio::time::timeout(Duration::from_secs(5), server.wait())
+        .await
+        .expect("server did not exit within 5s after SIGTERM")
+        .expect("failed to wait on child");
 }
 
 /// TOAST: when -b is set, a `toast/` subdirectory exists and bodies land in
@@ -2191,29 +2352,8 @@ fn toast_record(n: usize) -> usize {
 /// Start `tuber server -b <dir>` with `extra` args, peek jobs 1 to 10, and
 /// kill it. Returns the ids found, each with its body.
 async fn peek_ten(dir: &Path, extra: &[&str]) -> Vec<(u64, String)> {
-    let tmp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = tmp_listener.local_addr().unwrap().port();
-    drop(tmp_listener);
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_tuber"))
-        .args(["server", "-l", "127.0.0.1", "-p", &port.to_string()])
-        .args(["-b", dir.to_str().unwrap(), "--max-storage-bytes", "1g"])
-        .args(extra)
-        .env_remove("TUBER_WAL_SKIP_CORRUPT")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .expect("failed to start tuber subprocess");
-
-    let mut stream = None;
-    for _ in 0..40 {
-        if let Ok(s) = TcpStream::connect(("127.0.0.1", port)).await {
-            stream = Some(s);
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    let mut c = BufReader::new(stream.expect("the server never started listening"));
+    let (mut child, port) = spawn_wal_server(dir, extra).await;
+    let mut c = BufReader::new(TcpStream::connect(("127.0.0.1", port)).await.unwrap());
     let mut found = Vec::new();
     for id in 1..=10 {
         c.get_mut()
@@ -2807,7 +2947,7 @@ async fn test_flush_tube_cooldowns_stay_cleared_after_a_restart() {
 /// deleted, its delete record carrying the cooldown's expiry.
 fn write_v7_wal_with_cooldown(dir: &Path, id: u64) {
     use tuber::job::{Job, JobExt};
-    use tuber::wal::{StateChangeReason, serialize_full_job, serialize_state_change};
+    use tuber::wal::{StateChange, serialize_full_job, serialize_state_change};
     let mut job = Job::new(
         id,
         0,
@@ -2829,15 +2969,11 @@ fn write_v7_wal_with_cooldown(dir: &Path, id: u64) {
     file.extend_from_slice(&7u32.to_le_bytes());
     file.extend_from_slice(&0u32.to_le_bytes());
     file.extend_from_slice(&serialize_full_job(&job));
-    file.extend_from_slice(&serialize_state_change(
-        id,
-        None,
-        0,
-        0,
-        expiry,
-        StateChangeReason::None,
-        0,
-    ));
+    file.extend_from_slice(&serialize_state_change(&StateChange {
+        job_id: id,
+        expiry_epoch_secs: expiry,
+        ..StateChange::default()
+    }));
     std::fs::create_dir_all(dir).unwrap();
     std::fs::write(dir.join("binlog.000001"), file).unwrap();
 }
@@ -3486,4 +3622,374 @@ async fn test_check_refuses_a_directory_a_running_server_holds() {
     assert!(report.contains("running"), "{report}");
     assert!(report.contains("snapshot"), "{report}");
     drop(srv);
+}
+
+// ---------------------------------------------------------------------------
+// WAL directories released tubers wrote (tests/fixtures)
+// ---------------------------------------------------------------------------
+
+/// A copy of the WAL directory `tests/fixtures/<name>` to start a server on.
+fn wal_fixture(name: &str) -> tempfile::TempDir {
+    let from = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name);
+    let to = tempfile::tempdir().unwrap();
+    std::fs::create_dir(to.path().join("toast")).unwrap();
+    for dir in ["", "toast"] {
+        for entry in std::fs::read_dir(from.join(dir)).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                let name = path.file_name().unwrap();
+                std::fs::copy(&path, to.path().join(dir).join(name)).unwrap();
+            }
+        }
+    }
+    to
+}
+
+/// The WAL format version in segment `seq`'s header.
+fn wal_segment_version(dir: &Path, seq: u64) -> u32 {
+    let data = std::fs::read(dir.join(format!("binlog.{seq:06}"))).unwrap();
+    u32::from_le_bytes(data[4..8].try_into().unwrap())
+}
+
+/// Check that `cmd`'s `OK` reply holds each of `lines`.
+async fn ck_stats(c: &mut TestConn, cmd: &str, lines: &[&str]) {
+    c.mustsend(&format!("{cmd}\r\n")).await;
+    let stats = c.read_ok_body().await;
+    for line in lines {
+        assert!(
+            stats.lines().any(|l| l == *line),
+            "{cmd}: no {line:?} in\n{stats}"
+        );
+    }
+}
+
+async fn ck_peek(c: &mut TestConn, id: u64, body: &str) {
+    c.mustsend(&format!("peek {id}\r\n")).await;
+    c.ckresp(&format!("FOUND {id} {}\r\n", body.len())).await;
+    c.ckresp(&format!("{body}\r\n")).await;
+}
+
+/// Check everything `tests/fixtures/wal-v9` holds (see the README beside it).
+async fn ck_wal_v9_fixture(c: &mut TestConn) {
+    let big = "B".repeat(1000);
+    let buried = ["state: buried", "pri: 61", "reserves: 1", "buries: 1"];
+    let jobs: [(u64, &str, &[&str]); 11] = [
+        (
+            1,
+            "plain",
+            &["tube: \"plain\"", "state: ready", "pri: 10", "ttr: 60"],
+        ),
+        (
+            2,
+            "tagged",
+            &[
+                "state: ready",
+                "idempotency-key: \"order-1\"",
+                "idempotency-ttl: 600",
+                "group: \"batch\"",
+                "concurrency-key: \"shopify\"",
+                "concurrency-limit: 3",
+            ],
+        ),
+        (3, "waiting", &["state: delayed", "after-group: \"batch\""]),
+        (4, &big, &["tube: \"big\"", "state: ready", "ttr: 120"]),
+        (5, "later", &["state: delayed", "pri: 50", "releases: 0"]),
+        (6, "buried-2nd", &buried),
+        (7, "buried-1st", &buried),
+        (
+            8,
+            "busy",
+            &[
+                "state: ready",
+                "pri: 72",
+                "reserves: 3",
+                "timeouts: 1",
+                "releases: 1",
+                "buries: 1",
+                "kicks: 1",
+            ],
+        ),
+        (12, "parked", &["state: delayed", "pri: 81", "releases: 1"]),
+        (
+            13,
+            "fired",
+            &[
+                "tube: \"cron\"",
+                "state: ready",
+                "concurrency-key: \"cron\"",
+            ],
+        ),
+        (14, "second", &["state: ready", "pri: 100"]),
+    ];
+    for (id, body, stats) in jobs {
+        ck_peek(c, id, body).await;
+        ck_stats(c, &format!("stats-job {id}"), stats).await;
+    }
+    for id in [9, 10, 11] {
+        c.mustsend(&format!("peek {id}\r\n")).await;
+        c.ckresp("NOT_FOUND\r\n").await;
+    }
+    // Delayed by 126 years, so still delayed whenever this runs.
+    for id in [5, 12] {
+        c.mustsend(&format!("stats-job {id}\r\n")).await;
+        let stats = c.read_ok_body().await;
+        assert!(stat(&stats, "time-left") > 1_000_000_000, "{stats}");
+    }
+    // The cooldown.
+    c.mustsend("use gone\r\n").await;
+    c.ckresp("USING gone\r\n").await;
+    c.mustsend("put 0 0 60 4 idp:paid-9:4000000000\r\npaid\r\n")
+        .await;
+    c.ckresp("INSERTED 9 DELETED\r\n").await;
+    ck_stats(
+        c,
+        "stats-schedule app fired",
+        &[
+            "spec: \"39 8 10 12 * UTC\"",
+            "tags: \"con:cron\"",
+            "last-fire: 2026-12-10T08:39:00+00:00",
+        ],
+    )
+    .await;
+    ck_stats(
+        c,
+        "stats-schedule app unfired",
+        &["spec: \"0 0 29 2 * UTC\"", "last-fire: \"\""],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_a_v9_wal_survives_the_upgrade() {
+    let dir = wal_fixture("wal-v9");
+    let refusal = match TestServer::try_start_with_migrate_wal(dir.path(), false).await {
+        Ok(_) => panic!("server must refuse a v9 WAL without --migrate-wal"),
+        Err(e) => e.to_string(),
+    };
+    assert!(refusal.contains("v9"), "{refusal}");
+    assert!(refusal.contains("No records are rewritten"), "{refusal}");
+
+    let srv = TestServer::try_start_with_migrate_wal(dir.path(), true)
+        .await
+        .unwrap();
+    let mut c = srv.connect().await;
+    ck_wal_v9_fixture(&mut c).await;
+    // The order they were buried in.
+    c.mustsend("use buried\r\n").await;
+    c.ckresp("USING buried\r\n").await;
+    c.mustsend("peek-buried\r\n").await;
+    c.ckresp("FOUND 7 10\r\n").await;
+    c.ckresp("buried-1st\r\n").await;
+    // Compaction rewrites it all into a segment of this version.
+    assert!(
+        wal_segment_collected(dir.path(), 1).await,
+        "the v9 segment was never collected"
+    );
+    ck_wal_v9_fixture(&mut c).await;
+    drop(c);
+    srv.shutdown();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(wal_segment_version(dir.path(), 2), tuber::wal::WAL_VERSION);
+
+    let srv = TestServer::try_start_with_migrate_wal(dir.path(), false)
+        .await
+        .unwrap();
+    let mut c = srv.connect().await;
+    ck_wal_v9_fixture(&mut c).await;
+    c.mustsend("use buried\r\n").await;
+    c.ckresp("USING buried\r\n").await;
+    c.mustsend("peek-buried\r\n").await;
+    c.ckresp("FOUND 7 10\r\n").await;
+    c.ckresp("buried-1st\r\n").await;
+
+    // The group still holds job 3 back, and ids carry on from the last.
+    c.mustsend("delete 2\r\n").await;
+    c.ckresp("DELETED\r\n").await;
+    ck_stats(&mut c, "stats-job 3", &["state: ready"]).await;
+    c.mustsend("put 0 0 60 1\r\na\r\n").await;
+    c.ckresp("INSERTED 15\r\n").await;
+}
+
+// ---------------------------------------------------------------------------
+// Settings in the WAL (v10): con: limits, rate: intervals and tube pauses
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_a_con_limit_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    with_wal_server(dir.path(), |mut c| async move {
+        c.mustsend("con-set k limit=0\r\n").await;
+        c.ckresp("CON_SET limit=0 interval=0\r\n").await;
+        c.mustsend("con-set cleared limit=0\r\n").await;
+        c.ckresp("CON_SET limit=0 interval=0\r\n").await;
+        c.mustsend("con-set cleared limit=-\r\n").await;
+        c.ckresp("CON_SET limit=1 interval=0\r\n").await;
+        c.mustsend("put 0 0 60 1 con:k\r\na\r\n").await;
+        c.ckresp("INSERTED 1\r\n").await;
+    })
+    .await;
+
+    with_wal_server(dir.path(), |mut c| async move {
+        c.mustsend("list-cons\r\n").await;
+        assert_eq!(c.read_ok_body().await, "---\n- k\n");
+        ck_stats(&mut c, "stats-con k", &["limit: 0", "limit-set: true"]).await;
+        c.mustsend("reserve-with-timeout 0\r\n").await;
+        c.ckresp("TIMED_OUT\r\n").await;
+
+        c.mustsend("con-set k limit=-\r\n").await;
+        c.ckresp("CON_SET limit=1 interval=0\r\n").await;
+    })
+    .await;
+
+    with_wal_server(dir.path(), |mut c| async move {
+        c.mustsend("list-cons\r\n").await;
+        assert_eq!(c.read_ok_body().await, "---\n");
+        c.mustsend("reserve-with-timeout 0\r\n").await;
+        c.ckresp("RESERVED 1 1\r\n").await;
+        c.ckresp("a\r\n").await;
+    })
+    .await;
+}
+
+/// And so does the key on its jobs, as they were put and once compacted.
+#[tokio::test]
+async fn test_a_rate_key_and_its_interval_survive_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    with_wal_server(dir.path(), |mut c| async move {
+        c.mustsend("rate-set k interval=86400000\r\n").await;
+        c.ckresp("RATE_SET interval=86400000\r\n").await;
+        c.mustsend("rate-set cleared interval=500\r\n").await;
+        c.ckresp("RATE_SET interval=500\r\n").await;
+        c.mustsend("rate-set cleared interval=-\r\n").await;
+        c.ckresp("RATE_SET interval=0\r\n").await;
+        for id in 1..=2 {
+            c.mustsend("put 0 0 60 1 con:lock:2 rate:k\r\na\r\n").await;
+            c.ckresp(&format!("INSERTED {id}\r\n")).await;
+        }
+    })
+    .await;
+
+    let d = dir.path().to_path_buf();
+    with_wal_server(dir.path(), |mut c| async move {
+        c.mustsend("list-rates\r\n").await;
+        assert_eq!(c.read_ok_body().await, "---\n- k\n");
+        ck_stats(&mut c, "stats-rate k", &["interval: 86400000", "ready: 2"]).await;
+        assert!(
+            wal_segment_collected(&d, 1).await,
+            "the first segment was never collected"
+        );
+    })
+    .await;
+
+    with_wal_server(dir.path(), |mut c| async move {
+        ck_stats(&mut c, "stats-rate k", &["interval: 86400000", "ready: 2"]).await;
+        let tags = [
+            "concurrency-key: \"lock\"",
+            "rate-key: \"k\"",
+            "rate-interval: 86400000",
+        ];
+        ck_stats(&mut c, "stats-job 1", &tags).await;
+        // The interval isn't counted from a start before the restart.
+        c.mustsend("reserve-with-timeout 0\r\n").await;
+        c.ckresp("RESERVED 1 1\r\n").await;
+        c.ckresp("a\r\n").await;
+        c.mustsend("reserve-with-timeout 0\r\n").await;
+        c.ckresp("TIMED_OUT\r\n").await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_a_pause_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    with_wal_server(dir.path(), |mut c| async move {
+        // The tube has no jobs: only the pause keeps it.
+        c.mustsend("use p\r\n").await;
+        c.ckresp("USING p\r\n").await;
+        c.mustsend("pause-tube p 3600\r\n").await;
+        c.ckresp("PAUSED\r\n").await;
+    })
+    .await;
+
+    with_wal_server(dir.path(), |mut c| async move {
+        ck_stats(&mut c, "stats-tube p", &["pause: 3600"]).await;
+        c.mustsend("stats-tube p\r\n").await;
+        let stats = c.read_ok_body().await;
+        let left = stat(&stats, "pause-time-left");
+        assert!((3500..=3600).contains(&left), "{stats}");
+
+        c.mustsend("use p\r\n").await;
+        c.ckresp("USING p\r\n").await;
+        c.mustsend("put 0 0 60 1\r\na\r\n").await;
+        c.ckresp("INSERTED 1\r\n").await;
+        c.mustsend("watch p\r\n").await;
+        c.ckresp("WATCHING 2\r\n").await;
+        c.mustsend("reserve-with-timeout 0\r\n").await;
+        c.ckresp("TIMED_OUT\r\n").await;
+
+        c.mustsend("pause-tube p 0\r\n").await;
+        c.ckresp("PAUSED\r\n").await;
+    })
+    .await;
+
+    with_wal_server(dir.path(), |mut c| async move {
+        c.mustsend("watch p\r\n").await;
+        c.ckresp("WATCHING 2\r\n").await;
+        c.mustsend("reserve-with-timeout 0\r\n").await;
+        c.ckresp("RESERVED 1 1\r\n").await;
+        c.ckresp("a\r\n").await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_a_pause_that_ends_while_the_server_is_down_stays_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    with_wal_server(dir.path(), |mut c| async move {
+        c.mustsend("put 0 0 60 1\r\na\r\n").await;
+        c.ckresp("INSERTED 1\r\n").await;
+        c.mustsend("pause-tube default 1\r\n").await;
+        c.ckresp("PAUSED\r\n").await;
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+
+    with_wal_server(dir.path(), |mut c| async move {
+        c.mustsend("reserve-with-timeout 0\r\n").await;
+        c.ckresp("RESERVED 1 1\r\n").await;
+        c.ckresp("a\r\n").await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_settings_outlive_the_segment_they_were_written_to() {
+    let dir = tempfile::tempdir().unwrap();
+    with_wal_server(dir.path(), |mut c| async move {
+        c.mustsend("con-set k limit=3\r\n").await;
+        c.ckresp("CON_SET limit=3 interval=0\r\n").await;
+        c.mustsend("use p\r\n").await;
+        c.ckresp("USING p\r\n").await;
+        c.mustsend("pause-tube p 3600\r\n").await;
+        c.ckresp("PAUSED\r\n").await;
+    })
+    .await;
+
+    let d = dir.path().to_path_buf();
+    with_wal_server(dir.path(), |mut c| async move {
+        ck_stats(&mut c, "stats-con k", &["limit: 3"]).await;
+        assert!(
+            wal_segment_collected(&d, 1).await,
+            "the first segment was never collected"
+        );
+    })
+    .await;
+
+    with_wal_server(dir.path(), |mut c| async move {
+        ck_stats(&mut c, "stats-con k", &["limit: 3", "limit-set: true"]).await;
+        ck_stats(&mut c, "stats-tube p", &["pause: 3600"]).await;
+    })
+    .await;
 }

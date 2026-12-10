@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use crate::con::{self, ConSet, Expect, Setting};
 use crate::job::{JobExt, MAX_TUBE_NAME_LEN};
+use crate::rate::RateSet;
 use crate::schedule::spec::Spec;
 use crate::schedule::{Catchup, Line, SyncCounts};
 
@@ -13,10 +14,7 @@ pub enum Command {
         delay: u32,
         ttr: u32,
         bytes: u32,
-        idempotency_key: Option<(String, u32)>,
-        group: Option<String>,
-        after_group: Option<String>,
-        concurrency_key: Option<(String, u32)>,
+        ext: JobExt,
     },
     Use {
         tube: String,
@@ -130,6 +128,12 @@ pub enum Command {
         key: String,
     },
     ListCons,
+    /// `rate-set <key> interval=.. [if-interval=..]`.
+    RateSet(RateSet),
+    StatsRate {
+        key: String,
+    },
+    ListRates,
     Drain,
     Undrain,
     /// Start staging a replacement set of schedule entries for `owner`.
@@ -244,6 +248,11 @@ pub enum Response {
         limit: u32,
         interval: Duration,
     },
+    /// Reply to `rate-set`, as `con-set`'s.
+    RateSet {
+        changed: bool,
+        interval: Duration,
+    },
 }
 
 impl Response {
@@ -336,6 +345,10 @@ impl Response {
             Response::ConSet { changed, limit, interval } => {
                 let word = if *changed { "CON_CHANGED" } else { "CON_SET" };
                 let _ = write!(buf, "{word} limit={limit} interval={}\r\n", interval.as_millis());
+            }
+            Response::RateSet { changed, interval } => {
+                let word = if *changed { "RATE_CHANGED" } else { "RATE_SET" };
+                let _ = write!(buf, "{word} interval={}\r\n", interval.as_millis());
             }
         }
     }
@@ -475,6 +488,19 @@ pub fn parse_command(line: &str) -> Result<Command, Response> {
         parse_con_set(rest)
     } else if line == "list-cons" {
         Ok(Command::ListCons)
+    } else if let Some(rest) = line.strip_prefix("stats-rate ") {
+        if !is_valid_key(rest) {
+            return Err(Response::BadFormat);
+        }
+        Ok(Command::StatsRate {
+            key: rest.to_string(),
+        })
+    } else if let Some(rest) = line.strip_prefix("rate-set")
+        && matches!(rest.as_bytes().first(), None | Some(b' '))
+    {
+        parse_rate_set(rest)
+    } else if line == "list-rates" {
+        Ok(Command::ListRates)
     } else if line == "stats" {
         Ok(Command::Stats)
     } else if let Some(rest) = line.strip_prefix("use ") {
@@ -567,7 +593,7 @@ fn once<T>(slot: &mut Option<T>, v: T) -> Result<(), Response> {
     }
 }
 
-/// Parse one `idp:`/`grp:`/`aft:`/`con:` tag into `tags`. `Ok(false)`
+/// Parse one `idp:`/`grp:`/`aft:`/`con:`/`rate:` tag into `tags`. `Ok(false)`
 /// when `part` is none of them. A job has at most one of each, so a second
 /// is refused rather than quietly dropped.
 fn parse_tag(tags: &mut JobExt, part: &str) -> Result<bool, Response> {
@@ -616,6 +642,11 @@ fn parse_tag(tags: &mut JobExt, part: &str) -> Result<bool, Response> {
             }
             once(&mut tags.concurrency_key, (val.to_string(), 1))?;
         }
+    } else if let Some(val) = part.strip_prefix("rate:") {
+        if !is_valid_key(val) {
+            return Err(Response::BadFormat);
+        }
+        once(&mut tags.rate_key, val.into())?;
     } else {
         return Ok(false);
     }
@@ -681,10 +712,7 @@ fn parse_put(rest: &str) -> Result<Command, Response> {
         delay,
         ttr,
         bytes,
-        idempotency_key: tags.idempotency_key,
-        group: tags.group,
-        after_group: tags.after_group,
-        concurrency_key: tags.concurrency_key,
+        ext: tags,
     })
 }
 
@@ -698,8 +726,8 @@ pub const MAX_PUT_BATCH: u32 = 1000;
 pub const MAX_PUT_BATCH_BYTES: u32 = 16 * 1024 * 1024;
 
 /// Room for one job line and the CRLFs around its body. The longest line
-/// the tags allow is under 900 bytes.
-const PUT_BATCH_LINE_ROOM: u32 = 1024;
+/// the tags allow is under 1,100 bytes.
+const PUT_BATCH_LINE_ROOM: u32 = 1280;
 
 /// The frame limit in force: [`MAX_PUT_BATCH_BYTES`], or enough for one job
 /// of `max_job_size` if that's more, so any job `put` takes fits in a batch.
@@ -1111,23 +1139,8 @@ fn parse_con_set(rest: &str) -> Result<Command, Response> {
             _ => parse_uint::<u32>(v).map(Some),
         }
     }
-    fn interval(v: &str) -> Result<Option<Duration>, Response> {
-        let ms = match v {
-            "-" => return Ok(None),
-            _ => parse_uint::<u64>(v)?,
-        };
-        let interval = Duration::from_millis(ms);
-        match ms {
-            0 => Ok(None),
-            _ if interval > con::MAX_INTERVAL => Err(Response::BadFormat),
-            _ => Ok(Some(interval)),
-        }
-    }
     fn setting<T>(v: Option<T>) -> Setting<T> {
         v.map_or(Setting::Clear, Setting::Set)
-    }
-    fn expect<T>(v: Option<T>) -> Expect<T> {
-        v.map_or(Expect::Unset, Expect::Is)
     }
 
     let mut parts = rest.split_whitespace();
@@ -1141,9 +1154,9 @@ fn parse_con_set(rest: &str) -> Result<Command, Response> {
         let (name, value) = part.split_once('=').ok_or(Response::BadFormat)?;
         match name {
             "limit" => once(&mut set_limit, setting(limit(value)?))?,
-            "interval" => once(&mut set_interval, setting(interval(value)?))?,
-            "if-limit" => once(&mut if_limit, expect(limit(value)?))?,
-            "if-interval" => once(&mut if_interval, expect(interval(value)?))?,
+            "interval" => once(&mut set_interval, setting(parse_interval(value)?))?,
+            "if-limit" => once(&mut if_limit, Expect::from(limit(value)?))?,
+            "if-interval" => once(&mut if_interval, Expect::from(parse_interval(value)?))?,
             _ => return Err(Response::BadFormat),
         }
     }
@@ -1155,6 +1168,50 @@ fn parse_con_set(rest: &str) -> Result<Command, Response> {
         limit: set_limit.unwrap_or_default(),
         interval: set_interval.unwrap_or_default(),
         if_limit,
+        if_interval,
+    }))
+}
+
+/// An interval in ms: `-` or 0 for none.
+fn parse_interval(v: &str) -> Result<Option<Duration>, Response> {
+    let ms = match v {
+        "-" => return Ok(None),
+        _ => parse_uint::<u64>(v)?,
+    };
+    let interval = Duration::from_millis(ms);
+    match ms {
+        0 => Ok(None),
+        _ if interval > con::MAX_INTERVAL => Err(Response::BadFormat),
+        _ => Ok(Some(interval)),
+    }
+}
+
+/// `rate-set`'s arguments, as `con-set`'s. An `interval` of 0 is refused: it
+/// could be meant as a pause, and would be the opposite, so only `-` clears.
+fn parse_rate_set(rest: &str) -> Result<Command, Response> {
+    let mut parts = rest.split_whitespace();
+    let key = parts.next().ok_or(Response::BadFormat)?;
+    if !is_valid_key(key) {
+        return Err(Response::BadFormat);
+    }
+    let (mut interval, mut if_interval) = (None, None);
+    for part in parts {
+        let (name, value) = part.split_once('=').ok_or(Response::BadFormat)?;
+        match name {
+            "interval" => {
+                let v = parse_interval(value)?;
+                if v.is_none() && value != "-" {
+                    return Err(Response::BadFormat);
+                }
+                once(&mut interval, v)?;
+            }
+            "if-interval" => once(&mut if_interval, Expect::from(parse_interval(value)?))?,
+            _ => return Err(Response::BadFormat),
+        }
+    }
+    Ok(Command::RateSet(RateSet {
+        key: key.to_string(),
+        interval: interval.ok_or(Response::BadFormat)?,
         if_interval,
     }))
 }
@@ -1205,10 +1262,7 @@ mod tests {
             delay,
             ttr,
             bytes,
-            idempotency_key: None,
-            group: None,
-            after_group: None,
-            concurrency_key: None,
+            ext: JobExt::default(),
         }
     }
 
@@ -1242,10 +1296,10 @@ mod tests {
                 delay: 0,
                 ttr: 10,
                 bytes: 5,
-                idempotency_key: Some(("abc123".into(), 0)),
-                group: None,
-                after_group: None,
-                concurrency_key: None,
+                ext: JobExt {
+                    idempotency_key: Some(("abc123".into(), 0)),
+                    ..Default::default()
+                },
             }
         );
     }
@@ -1259,10 +1313,13 @@ mod tests {
                 delay: 0,
                 ttr: 10,
                 bytes: 5,
-                idempotency_key: Some(("k1".into(), 0)),
-                group: Some("g1".into()),
-                after_group: Some("g0".into()),
-                concurrency_key: Some(("c1".into(), 1)),
+                ext: JobExt {
+                    idempotency_key: Some(("k1".into(), 0)),
+                    group: Some("g1".into()),
+                    after_group: Some("g0".into()),
+                    concurrency_key: Some(("c1".into(), 1)),
+                    ..Default::default()
+                },
             }
         );
     }
@@ -1276,10 +1333,11 @@ mod tests {
                 delay: 0,
                 ttr: 10,
                 bytes: 5,
-                idempotency_key: Some(("k1".into(), 0)),
-                group: None,
-                after_group: None,
-                concurrency_key: Some(("c1".into(), 1)),
+                ext: JobExt {
+                    idempotency_key: Some(("k1".into(), 0)),
+                    concurrency_key: Some(("c1".into(), 1)),
+                    ..Default::default()
+                },
             }
         );
     }
@@ -1678,10 +1736,10 @@ mod tests {
                 delay: 0,
                 ttr: 10,
                 bytes: 5,
-                idempotency_key: None,
-                group: None,
-                after_group: None,
-                concurrency_key: Some(("api".into(), 5)),
+                ext: JobExt {
+                    concurrency_key: Some(("api".into(), 5)),
+                    ..Default::default()
+                },
             }
         );
     }
@@ -1695,10 +1753,10 @@ mod tests {
                 delay: 0,
                 ttr: 10,
                 bytes: 5,
-                idempotency_key: None,
-                group: None,
-                after_group: None,
-                concurrency_key: Some(("mykey".into(), 1)),
+                ext: JobExt {
+                    concurrency_key: Some(("mykey".into(), 1)),
+                    ..Default::default()
+                },
             }
         );
     }
@@ -1722,10 +1780,10 @@ mod tests {
                 delay: 0,
                 ttr: 10,
                 bytes: 5,
-                idempotency_key: None,
-                group: None,
-                after_group: None,
-                concurrency_key: Some(("api".into(), 1)),
+                ext: JobExt {
+                    concurrency_key: Some(("api".into(), 1)),
+                    ..Default::default()
+                },
             }
         );
     }
@@ -1739,10 +1797,10 @@ mod tests {
                 delay: 0,
                 ttr: 10,
                 bytes: 5,
-                idempotency_key: Some(("key".into(), 60)),
-                group: None,
-                after_group: None,
-                concurrency_key: None,
+                ext: JobExt {
+                    idempotency_key: Some(("key".into(), 60)),
+                    ..Default::default()
+                },
             }
         );
     }
@@ -1756,10 +1814,10 @@ mod tests {
                 delay: 0,
                 ttr: 10,
                 bytes: 5,
-                idempotency_key: Some(("key".into(), 0)),
-                group: None,
-                after_group: None,
-                concurrency_key: None,
+                ext: JobExt {
+                    idempotency_key: Some(("key".into(), 0)),
+                    ..Default::default()
+                },
             }
         );
     }
@@ -2249,6 +2307,16 @@ mod tests {
             parse_put_batch_frame(frame, 2, 65535).unwrap_err(),
             Response::Cycle
         );
+    }
+
+    #[test]
+    fn test_put_batch_line_room_fits_the_longest_line() {
+        let (n, k) = (u32::MAX, "k".repeat(200));
+        let other = "o".repeat(200);
+        let line = format!("{n} {n} {n} {n} idp:{k}:{n} grp:{k} aft:{other} con:{k}:{n} rate:{k}");
+        assert!(parse_job_line(&line).is_ok());
+        let crlfs = 4;
+        assert!(line.len() + crlfs <= PUT_BATCH_LINE_ROOM as usize);
     }
 
     #[test]

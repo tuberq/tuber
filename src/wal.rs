@@ -14,7 +14,7 @@ use jiff::Timestamp;
 
 use crate::body_store::BodyStore;
 use crate::body_store::DurablePoint;
-use crate::job::{BodyId, BodyRef, Job, JobState};
+use crate::job::{BodyId, BodyRef, Job, JobExt, JobState};
 
 // --- Constants ---
 
@@ -49,7 +49,12 @@ const WAL_MAGIC: &[u8; 4] = b"TWAL";
 ///   `docs/toast-recovery-point.md`. Recurring schedules moved into the
 ///   WAL too, from two files beside it: a schedule set record holds one
 ///   owner's entries, and a schedule fired record one entry's last fire.
-pub const WAL_VERSION: u32 = 9;
+/// - v10: `FullJob` and state-change records can end in extension fields,
+///   each an id, a length and its bytes ([`PayloadReader::ext_field`]). A
+///   reader skips the ids it doesn't know, so a later field needs no bump.
+///   A setting record holds a `con:` key's limit, a `rate:` key's interval or
+///   a tube's pause, so they outlast a restart ([`StoredSetting`]).
+pub const WAL_VERSION: u32 = 10;
 /// The oldest WAL version this binary reads.
 pub const WAL_VERSION_MIN: u32 = 3;
 
@@ -65,12 +70,35 @@ const RECORD_TYPE_ID_MARK: u8 = 0x04; // v8
 const RECORD_TYPE_TOAST_MARK: u8 = 0x05; // v9
 const RECORD_TYPE_SCHEDULE_SET: u8 = 0x06; // v9
 const RECORD_TYPE_SCHEDULE_FIRED: u8 = 0x07; // v9
+const RECORD_TYPE_SETTING: u8 = 0x08; // v10
 /// First version with tombstone and id-mark records.
 const WAL_VERSION_TOMBSTONES: u32 = 8;
 /// First version with TOAST marks and body CRCs.
 const WAL_VERSION_TOAST_MARKS: u32 = 9;
 /// First version with schedule records.
 const WAL_VERSION_SCHEDULES: u32 = 9;
+/// First version with extension fields.
+const WAL_VERSION_EXT_FIELDS: u32 = 10;
+/// First version with setting records.
+const WAL_VERSION_SETTINGS: u32 = 10;
+/// First version whose losses count towards a job's loss streak.
+const WAL_VERSION_LOSS_STREAKS: u32 = 10;
+
+// Setting kinds
+const SETTING_UNKNOWN: u8 = 0;
+const SETTING_CON_LIMIT: u8 = 1;
+const SETTING_TUBE_PAUSE: u8 = 2;
+const SETTING_RATE_INTERVAL: u8 = 3;
+
+// A FullJob's extension fields
+const EXT_RATE_KEY: u8 = 1;
+const EXT_BURIED_AT: u8 = 2;
+const EXT_DISCONNECTS: u8 = 3;
+const EXT_LOSS_STREAK: u8 = 4;
+
+// And a StateChange's, numbered separately
+const STATE_CHANGE_EXT_BURIED_AT: u8 = 1;
+
 /// Size of an id-mark record: type(1) + high_water(8) + payload_len(4) + crc(4).
 #[cfg(test)]
 const ID_MARK_RECORD_SIZE: usize = 1 + 8 + 4 + 4;
@@ -109,14 +137,17 @@ const STATE_DELETED: u8 = 0xFF;
 
 // --- State change reason encoding ---
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StateChangeReason {
+    #[default]
     None = 0,
     Reserve = 1,
     Release = 2,
     Bury = 3,
     Kick = 4,
     Timeout = 5,
+    /// The connection holding the job closed (v10+).
+    Disconnect = 6,
 }
 
 fn reason_to_u8(r: StateChangeReason) -> u8 {
@@ -130,6 +161,7 @@ fn u8_to_reason(v: u8) -> StateChangeReason {
         3 => StateChangeReason::Bury,
         4 => StateChangeReason::Kick,
         5 => StateChangeReason::Timeout,
+        6 => StateChangeReason::Disconnect,
         _ => StateChangeReason::None,
     }
 }
@@ -410,32 +442,91 @@ pub struct ReplayedSchedules {
     pub seen: bool,
 }
 
+/// A setting made on a running server, as the WAL holds it (v10). A record
+/// holds one, superseding any earlier record of the same one; `None` clears
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoredSetting {
+    /// `con-set`'s limit on a `con:` key.
+    ConLimit { key: String, limit: Option<u32> },
+    /// `rate-set`'s interval on a `rate:` key.
+    RateInterval {
+        key: String,
+        interval: Option<Duration>,
+    },
+    /// A tube's pause.
+    TubePause {
+        tube: String,
+        pause: Option<StoredPause>,
+    },
+    /// A kind this tuber doesn't know, which a later one wrote: skipped.
+    Unknown,
+}
+
+/// A tube's pause: `length` from when it was paused, to `ends_at`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoredPause {
+    pub length: Duration,
+    pub ends_at: Timestamp,
+}
+
+impl StoredSetting {
+    /// Which setting this is: its kind and the key or tube it's on.
+    fn slot(&self) -> Option<(u8, String)> {
+        match self {
+            StoredSetting::ConLimit { key, .. } => Some((SETTING_CON_LIMIT, key.clone())),
+            StoredSetting::RateInterval { key, .. } => Some((SETTING_RATE_INTERVAL, key.clone())),
+            StoredSetting::TubePause { tube, .. } => Some((SETTING_TUBE_PAUSE, tube.clone())),
+            StoredSetting::Unknown => None,
+        }
+    }
+
+    /// Whether the record sets something that still holds at `now`, rather
+    /// than clearing it: one that does holds a reference on its segment.
+    fn holds_at(&self, now: Timestamp) -> bool {
+        match self {
+            StoredSetting::ConLimit { limit, .. } => limit.is_some(),
+            StoredSetting::RateInterval { interval, .. } => interval.is_some(),
+            StoredSetting::TubePause { pause, .. } => pause.is_some_and(|p| p.ends_at > now),
+            StoredSetting::Unknown => false,
+        }
+    }
+}
+
 /// What [`Wal::replay`] returns: `(jobs, next_job_id, idempotency
-/// tombstones, orphaned body ids, buried order)`.
+/// tombstones, orphaned body ids)`.
 pub type ReplayOutcome = (
     HashMap<u64, Box<Job>>,
     u64,
     Vec<IdpTombstone>,
     Vec<BodyId>,
-    Vec<u64>,
 );
+
+/// A change to a job's state, field for field as its record holds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StateChange {
+    pub job_id: u64,
+    /// `None` for a delete.
+    pub new_state: Option<JobState>,
+    pub new_priority: u32,
+    pub new_delay_nanos: u64,
+    /// When the cooldown a delete leaves ends; 0 = none. Before v8, which
+    /// gives a cooldown a record of its own.
+    pub expiry_epoch_secs: u64,
+    pub reason: StateChangeReason,
+    /// Wall-clock second at which this change was applied (v7+). Lets a
+    /// release/kick-to-delayed job replay with its *remaining* delay rather
+    /// than resetting to the full delay on every restart. 0 = absent
+    /// (pre-v7 record) → fall back to full delay.
+    pub change_epoch_secs: u64,
+    /// For a bury, the job's `buried_at` (v10+). 0 = absent.
+    pub buried_at: u64,
+}
 
 #[derive(Debug)]
 pub enum WalRecord {
     FullJob(Box<Job>),
-    StateChange {
-        job_id: u64,
-        new_state: Option<JobState>, // None = Deleted
-        new_priority: u32,
-        new_delay_nanos: u64,
-        expiry_epoch_secs: u64, // For idempotency tombstones (0 = no tombstone)
-        reason: StateChangeReason,
-        // Wall-clock second at which this change was applied (v7+). Lets a
-        // release/kick-to-delayed job replay with its *remaining* delay rather
-        // than resetting to the full delay on every restart. 0 = absent
-        // (pre-v7 record) → fall back to full delay.
-        change_epoch_secs: u64,
-    },
+    StateChange(StateChange),
     /// An `idp:` cooldown (v8+): `key` in `tube` stays taken by `job_id`
     /// until `expires_epoch_secs`. Supersedes any earlier record for the
     /// same tube and key; `expires_epoch_secs == 0` clears the cooldown.
@@ -466,6 +557,8 @@ pub enum WalRecord {
         name: String,
         last_fire: Option<Timestamp>,
     },
+    /// A `con:` key's limit, a `rate:` key's interval or a tube's pause (v10+).
+    Setting(StoredSetting),
 }
 
 impl WalRecord {
@@ -477,23 +570,7 @@ impl WalRecord {
     pub fn as_event(&self) -> WalEvent<'_> {
         match self {
             WalRecord::FullJob(job) => WalEvent::Put { job },
-            WalRecord::StateChange {
-                job_id,
-                new_state,
-                new_priority,
-                new_delay_nanos,
-                expiry_epoch_secs,
-                reason,
-                change_epoch_secs,
-            } => WalEvent::StateChange {
-                job_id: *job_id,
-                new_state: *new_state,
-                new_priority: *new_priority,
-                new_delay_nanos: *new_delay_nanos,
-                expiry_epoch_secs: *expiry_epoch_secs,
-                reason: *reason,
-                change_epoch_secs: *change_epoch_secs,
-            },
+            WalRecord::StateChange(change) => WalEvent::StateChange(*change),
             WalRecord::Tombstone {
                 job_id,
                 tube,
@@ -522,6 +599,7 @@ impl WalRecord {
                 name,
                 last_fire: *last_fire,
             },
+            WalRecord::Setting(setting) => WalEvent::Setting(setting),
         }
     }
 }
@@ -618,17 +696,8 @@ pub enum WalEvent<'a> {
     /// must too). For `BodyRef::External` bodies only the reference is in
     /// the job — the bytes live in the body store.
     Put { job: &'a Job },
-    /// A StateChange record was appended. Fields are exactly the record's
-    /// payload; `new_state: None` is a delete.
-    StateChange {
-        job_id: u64,
-        new_state: Option<JobState>,
-        new_priority: u32,
-        new_delay_nanos: u64,
-        expiry_epoch_secs: u64,
-        reason: StateChangeReason,
-        change_epoch_secs: u64,
-    },
+    /// A StateChange record was appended.
+    StateChange(StateChange),
     /// A Tombstone record was appended: an `idp:` cooldown set, or cleared
     /// when `expires_epoch_secs == 0`.
     Tombstone {
@@ -657,6 +726,9 @@ pub enum WalEvent<'a> {
         name: &'a str,
         last_fire: Option<Timestamp>,
     },
+    /// A Setting record was appended: a `con:` key's limit, a `rate:` key's
+    /// interval or a tube's pause, set or cleared.
+    Setting(&'a StoredSetting),
 }
 
 /// The entries of a [`WalEvent::ScheduleSet`], in record order. Borrowed
@@ -793,6 +865,8 @@ pub trait WalObserver: Send {
 // --- Serialization ---
 
 pub fn serialize_full_job(job: &Job) -> Vec<u8> {
+    // What a lost or buried job adds (`buried_at` and so on) isn't counted:
+    // it's rewritten seldom, and the buffer grows.
     let mut p = Payload::with_capacity(estimate_full_job_size(job) - Payload::HEADER - 4);
     let payload = &mut p.0;
 
@@ -863,32 +937,42 @@ pub fn serialize_full_job(job: &Job) -> Vec<u8> {
         }
     }
 
+    // extension fields (v10)
+    if let Some(key) = job.rate_key() {
+        p.ext_field(EXT_RATE_KEY, key.as_bytes());
+    }
+    // It matters only while the job is buried.
+    if job.state == JobState::Buried && job.buried_at != 0 {
+        p.ext_field(EXT_BURIED_AT, &job.buried_at.to_le_bytes());
+    }
+    if job.disconnect_ct != 0 {
+        p.ext_field(EXT_DISCONNECTS, &job.disconnect_ct.to_le_bytes());
+    }
+    if job.loss_streak != 0 {
+        p.ext_field(EXT_LOSS_STREAK, &job.loss_streak.to_le_bytes());
+    }
+
     p.frame(RECORD_TYPE_FULL_JOB, job.id)
 }
 
-pub fn serialize_state_change(
-    job_id: u64,
-    state: Option<JobState>,
-    priority: u32,
-    delay_nanos: u64,
-    expiry_epoch_secs: u64,
-    reason: StateChangeReason,
-    change_epoch_secs: u64,
-) -> Vec<u8> {
+pub fn serialize_state_change(change: &StateChange) -> Vec<u8> {
     // payload (v7): state + priority + delay_nanos + expiry_epoch_secs + reason
-    //             + change_epoch_secs
+    //             + change_epoch_secs, then extension fields (v10)
     let mut p = Payload::with_capacity(STATE_CHANGE_PAYLOAD_LEN as usize);
-    let state_byte = match state {
+    let state_byte = match change.new_state {
         Some(s) => state_to_u8(s),
         None => STATE_DELETED,
     };
     p.0.push(state_byte);
-    p.0.extend_from_slice(&priority.to_le_bytes());
-    p.0.extend_from_slice(&delay_nanos.to_le_bytes());
-    p.0.extend_from_slice(&expiry_epoch_secs.to_le_bytes());
-    p.0.push(reason_to_u8(reason));
-    p.0.extend_from_slice(&change_epoch_secs.to_le_bytes());
-    p.frame(RECORD_TYPE_STATE_CHANGE, job_id)
+    p.0.extend_from_slice(&change.new_priority.to_le_bytes());
+    p.0.extend_from_slice(&change.new_delay_nanos.to_le_bytes());
+    p.0.extend_from_slice(&change.expiry_epoch_secs.to_le_bytes());
+    p.0.push(reason_to_u8(change.reason));
+    p.0.extend_from_slice(&change.change_epoch_secs.to_le_bytes());
+    if change.buried_at != 0 {
+        p.ext_field(STATE_CHANGE_EXT_BURIED_AT, &change.buried_at.to_le_bytes());
+    }
+    p.frame(RECORD_TYPE_STATE_CHANGE, change.job_id)
 }
 
 /// A v8 tombstone record. `expires_epoch_secs == 0` clears the cooldown.
@@ -951,6 +1035,40 @@ pub fn serialize_schedule_fired(owner: &str, name: &str, last_fire: Option<Times
     p.frame(RECORD_TYPE_SCHEDULE_FIRED, 0)
 }
 
+/// A v10 setting record: its kind, the key or tube it's on, a flag byte that
+/// is 1 if it's set, and then its value.
+pub fn serialize_setting(setting: &StoredSetting) -> Vec<u8> {
+    let mut p = Payload::with_capacity(0);
+    match setting {
+        StoredSetting::ConLimit { key, limit } => {
+            p.0.push(SETTING_CON_LIMIT);
+            p.str16(key);
+            p.opt(*limit, |p, limit| {
+                p.0.extend_from_slice(&limit.to_le_bytes())
+            });
+        }
+        StoredSetting::RateInterval { key, interval } => {
+            p.0.push(SETTING_RATE_INTERVAL);
+            p.str16(key);
+            // At most a day.
+            p.opt(*interval, |p, interval| {
+                p.0.extend_from_slice(&(interval.as_millis() as u32).to_le_bytes());
+            });
+        }
+        StoredSetting::TubePause { tube, pause } => {
+            p.0.push(SETTING_TUBE_PAUSE);
+            p.str16(tube);
+            p.opt(*pause, |p, pause| {
+                // A pause is set in whole seconds, as a u32.
+                p.0.extend_from_slice(&(pause.length.as_secs() as u32).to_le_bytes());
+                p.time(pause.ends_at);
+            });
+        }
+        StoredSetting::Unknown => p.0.push(SETTING_UNKNOWN),
+    }
+    p.frame(RECORD_TYPE_SETTING, 0)
+}
+
 /// Builds a record: type(1) + job_id(8) + payload_len(4) + payload +
 /// crc(4), the CRC covering everything before it. The payload is written
 /// after room for the header [`Payload::frame`] fills in, so it is copied
@@ -991,18 +1109,29 @@ impl Payload {
         self.0.extend_from_slice(s.as_bytes());
     }
 
+    /// One of the extension fields (v10) a payload ends in.
+    fn ext_field(&mut self, id: u8, value: &[u8]) {
+        self.0.push(id);
+        self.0
+            .extend_from_slice(&(value.len() as u16).to_le_bytes());
+        self.0.extend_from_slice(value);
+    }
+
     fn time(&mut self, t: Timestamp) {
         self.0.extend_from_slice(&t.as_second().to_le_bytes());
         self.0.extend_from_slice(&t.subsec_nanosecond().to_le_bytes());
     }
 
     fn opt_time(&mut self, t: Option<Timestamp>) {
-        match t {
-            None => self.0.push(0),
-            Some(t) => {
-                self.0.push(1);
-                self.time(t);
-            }
+        self.opt(t, Self::time);
+    }
+
+    /// A flag byte, 1 if there's a value, and then the value as `write` writes
+    /// it.
+    fn opt<T>(&mut self, value: Option<T>, write: impl FnOnce(&mut Self, T)) {
+        self.0.push(value.is_some().into());
+        if let Some(value) = value {
+            write(self, value);
         }
     }
 }
@@ -1024,6 +1153,10 @@ impl<'a> PayloadReader<'a> {
         Ok(self.take(1)?[0])
     }
 
+    fn u16(&mut self) -> Result<u16, WalError> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+    }
+
     fn u32(&mut self) -> Result<u32, WalError> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
@@ -1033,7 +1166,7 @@ impl<'a> PayloadReader<'a> {
     }
 
     fn str16(&mut self) -> Result<String, WalError> {
-        let len = u16::from_le_bytes(self.take(2)?.try_into().unwrap());
+        let len = self.u16()?;
         String::from_utf8(self.take(len as usize)?.to_vec()).map_err(|_| WalError::InvalidData)
     }
 
@@ -1053,11 +1186,30 @@ impl<'a> PayloadReader<'a> {
     }
 
     fn opt_time(&mut self) -> Result<Option<Timestamp>, WalError> {
-        match self.take(1)?[0] {
+        self.opt(Self::time)
+    }
+
+    /// A flag byte, then the value `read` takes if the flag is 1.
+    fn opt<T>(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Result<T, WalError>,
+    ) -> Result<Option<T>, WalError> {
+        match self.u8()? {
             0 => Ok(None),
-            1 => self.time().map(Some),
+            1 => read(self).map(Some),
             _ => Err(WalError::InvalidData),
         }
+    }
+
+    /// The next of the extension fields (v10) a payload ends in, as its id
+    /// and value: `id u8 + len u16 + bytes`. `None` at the payload's end.
+    fn ext_field(&mut self) -> Result<Option<(u8, &'a [u8])>, WalError> {
+        if self.0.is_empty() {
+            return Ok(None);
+        }
+        let id = self.u8()?;
+        let len = self.u16()?;
+        Ok(Some((id, self.take(len as usize)?)))
     }
 
     /// The payload must be used up: anything left over is damage.
@@ -1081,17 +1233,12 @@ fn body_section_bytes(body_len: usize, body_external: bool) -> usize {
     }
 }
 
+/// The size of `job`'s record when it's new: neither buried nor lost yet.
 pub fn estimate_full_job_size(job: &Job) -> usize {
     let body_external = matches!(job.body, BodyRef::External(..));
-    estimate_full_job_size_raw(
-        &job.tube_name,
-        job.idempotency_key().map(|(k, _)| k.as_str()),
-        job.group().map(|s| s.as_str()),
-        job.after_group().map(|s| s.as_str()),
-        job.concurrency_key().map(|(k, _)| k.as_str()),
-        job.body.len(),
-        body_external,
-    )
+    let no_tags = JobExt::default();
+    let tags = job.ext.as_deref().unwrap_or(&no_tags);
+    estimate_full_job_size_raw(&job.tube_name, tags, job.body.len(), body_external)
 }
 
 /// Estimate full job record size without needing a Job struct.
@@ -1100,10 +1247,7 @@ pub fn estimate_full_job_size(job: &Job) -> usize {
 /// body lives in the body store (BodyId reference) rather than inline.
 pub fn estimate_full_job_size_raw(
     tube_name: &str,
-    idempotency_key: Option<&str>,
-    group: Option<&str>,
-    after_group: Option<&str>,
-    concurrency_key: Option<&str>,
+    tags: &JobExt,
     body_len: usize,
     body_external: bool,
 ) -> usize {
@@ -1115,10 +1259,12 @@ pub fn estimate_full_job_size_raw(
     //          + concurrency_limit(4)
     let fixed = 17 + 4 + 8 + 8 + 8 + 1 + 20 + 2 + 8 + 4 + 4;
     let variable = tube_name.len()
-        + idempotency_key.map_or(0, str::len)
-        + group.map_or(0, str::len)
-        + after_group.map_or(0, str::len)
-        + concurrency_key.map_or(0, str::len);
+        + tags.idempotency_key.as_ref().map_or(0, |(key, _)| key.len())
+        + tags.group.as_ref().map_or(0, String::len)
+        + tags.after_group.as_ref().map_or(0, String::len)
+        + tags.concurrency_key.as_ref().map_or(0, |(key, _)| key.len())
+        // an extension field: id(1) + len(2) + key
+        + tags.rate_key.as_ref().map_or(0, |key| 3 + key.len());
     fixed + variable + body_section_bytes(body_len, body_external)
 }
 
@@ -1133,7 +1279,7 @@ pub fn deserialize_record(data: &[u8], version: u32) -> Result<(WalRecord, usize
     let record_type = data[0];
     match record_type {
         RECORD_TYPE_FULL_JOB => deserialize_full_job(data, version),
-        RECORD_TYPE_STATE_CHANGE => deserialize_state_change(data),
+        RECORD_TYPE_STATE_CHANGE => deserialize_state_change(data, version),
         RECORD_TYPE_TOMBSTONE if version >= WAL_VERSION_TOMBSTONES => deserialize_tombstone(data),
         RECORD_TYPE_ID_MARK if version >= WAL_VERSION_TOMBSTONES => deserialize_id_mark(data),
         RECORD_TYPE_TOAST_MARK if version >= WAL_VERSION_TOAST_MARKS => {
@@ -1145,6 +1291,7 @@ pub fn deserialize_record(data: &[u8], version: u32) -> Result<(WalRecord, usize
         RECORD_TYPE_SCHEDULE_FIRED if version >= WAL_VERSION_SCHEDULES => {
             deserialize_schedule_fired(data)
         }
+        RECORD_TYPE_SETTING if version >= WAL_VERSION_SETTINGS => deserialize_setting(data),
         _ => Err(WalError::UnknownRecordType(record_type)),
     }
 }
@@ -1237,6 +1384,33 @@ fn deserialize_schedule_fired(data: &[u8]) -> Result<(WalRecord, usize), WalErro
         },
         total_len,
     ))
+}
+
+fn deserialize_setting(data: &[u8]) -> Result<(WalRecord, usize), WalError> {
+    let (_, payload, total_len) = unframe_record(data)?;
+    let mut r = PayloadReader(payload);
+    let setting = match r.u8()? {
+        SETTING_CON_LIMIT => StoredSetting::ConLimit {
+            key: r.str16()?,
+            limit: r.opt(PayloadReader::u32)?,
+        },
+        SETTING_RATE_INTERVAL => StoredSetting::RateInterval {
+            key: r.str16()?,
+            interval: r.opt(|r| Ok(Duration::from_millis(r.u32()?.into())))?,
+        },
+        SETTING_TUBE_PAUSE => StoredSetting::TubePause {
+            tube: r.str16()?,
+            pause: r.opt(|r| {
+                Ok(StoredPause {
+                    length: Duration::from_secs(r.u32()?.into()),
+                    ends_at: r.time()?,
+                })
+            })?,
+        },
+        _ => return Ok((WalRecord::Setting(StoredSetting::Unknown), total_len)),
+    };
+    r.finish()?;
+    Ok((WalRecord::Setting(setting), total_len))
 }
 
 fn deserialize_full_job(data: &[u8], version: u32) -> Result<(WalRecord, usize), WalError> {
@@ -1370,7 +1544,29 @@ fn deserialize_full_job(data: &[u8], version: u32) -> Result<(WalRecord, usize),
         off += body_len;
         BodyRef::new_inline(body)
     };
-    let _ = off;
+
+    // Extension fields (v10). One it doesn't know is skipped, but one that
+    // doesn't fit is damage. Earlier versions wrote none, and ignored
+    // anything here.
+    let mut rate_key = None;
+    let mut buried_at = 0;
+    let mut disconnect_ct = 0;
+    let mut loss_streak = 0;
+    if version >= WAL_VERSION_EXT_FIELDS {
+        let mut ext = PayloadReader(&payload[off..]);
+        while let Some((id, value)) = ext.ext_field()? {
+            match id {
+                EXT_RATE_KEY => {
+                    let key = std::str::from_utf8(value).map_err(|_| WalError::InvalidData)?;
+                    rate_key = Some(key.into());
+                }
+                EXT_BURIED_AT => buried_at = u64::from_le_bytes(ext_bytes(value)?),
+                EXT_DISCONNECTS => disconnect_ct = u32::from_le_bytes(ext_bytes(value)?),
+                EXT_LOSS_STREAK => loss_streak = u32::from_le_bytes(ext_bytes(value)?),
+                _ => {}
+            }
+        }
+    }
 
     let delay = Duration::from_nanos(delay_nanos);
     let ttr = Duration::from_nanos(ttr_nanos);
@@ -1412,6 +1608,7 @@ fn deserialize_full_job(data: &[u8], version: u32) -> Result<(WalRecord, usize),
     job.state = replay_state;
     job.deadline_at = deadline_at;
     job.created_at_epoch = created_at_epoch;
+    job.buried_at = buried_at;
     // `age` counts from the put, not from this replay (`stats-job`,
     // `stats-tube`'s oldest ages, `reserve-meta`). An Instant can't reach back
     // past its clock's start, the boot on macOS, so a job older than that
@@ -1419,6 +1616,8 @@ fn deserialize_full_job(data: &[u8], version: u32) -> Result<(WalRecord, usize),
     job.created_at = now.checked_sub(since_put).unwrap_or(now);
     job.reserve_ct = reserve_ct;
     job.timeout_ct = timeout_ct;
+    job.disconnect_ct = disconnect_ct;
+    job.loss_streak = loss_streak;
     job.release_ct = release_ct;
     job.bury_ct = bury_ct;
     job.kick_ct = kick_ct;
@@ -1429,20 +1628,30 @@ fn deserialize_full_job(data: &[u8], version: u32) -> Result<(WalRecord, usize),
         group,
         after_group,
         concurrency_key,
+        rate_key,
     });
     job.reserver_id = None;
 
     Ok((WalRecord::FullJob(Box::new(job)), total_len))
 }
 
-fn deserialize_state_change(data: &[u8]) -> Result<(WalRecord, usize), WalError> {
+/// The value of an extension field that's always `N` bytes.
+fn ext_bytes<const N: usize>(value: &[u8]) -> Result<[u8; N], WalError> {
+    value.try_into().map_err(|_| WalError::InvalidData)
+}
+
+fn deserialize_state_change(data: &[u8], version: u32) -> Result<(WalRecord, usize), WalError> {
     // The payload's length gives its version: v3 (21), v4-v6 (22) or v7
-    // (30), so a newer reader can still decode older, shorter records.
+    // (30), so a newer reader can still decode older, shorter records. From
+    // v10, extension fields can follow the 30.
     let (job_id, payload, total_len) = unframe_record(data)?;
     let payload_len = payload.len() as u32;
+    let has_ext_fields =
+        payload_len > STATE_CHANGE_PAYLOAD_LEN_V7 && version >= WAL_VERSION_EXT_FIELDS;
     if payload_len != STATE_CHANGE_PAYLOAD_LEN_V3
         && payload_len != STATE_CHANGE_PAYLOAD_LEN_V4
         && payload_len != STATE_CHANGE_PAYLOAD_LEN_V7
+        && !has_ext_fields
     {
         return Err(WalError::InvalidData);
     }
@@ -1466,9 +1675,16 @@ fn deserialize_state_change(data: &[u8]) -> Result<(WalRecord, usize), WalError>
     } else {
         0
     };
+    let mut buried_at = 0;
+    while let Some((id, value)) = r.ext_field()? {
+        // As in a `FullJob`, one it doesn't know is skipped.
+        if id == STATE_CHANGE_EXT_BURIED_AT {
+            buried_at = u64::from_le_bytes(ext_bytes(value)?);
+        }
+    }
 
     Ok((
-        WalRecord::StateChange {
+        WalRecord::StateChange(StateChange {
             job_id,
             new_state,
             new_priority,
@@ -1476,7 +1692,8 @@ fn deserialize_state_change(data: &[u8]) -> Result<(WalRecord, usize), WalError>
             expiry_epoch_secs,
             reason,
             change_epoch_secs,
-        },
+            buried_at,
+        }),
         total_len,
     ))
 }
@@ -1711,6 +1928,9 @@ pub struct Wal {
     toast_mark: Option<DurablePoint>,
     /// The schedules the last replay found, until taken.
     replayed_schedules: ReplayedSchedules,
+    /// The settings in force, by what each is on, with the record holding
+    /// each, which keeps its segment until the setting changes or ends.
+    settings: HashMap<(u8, String), (StoredSetting, RecordRef)>,
     /// What the last replay did to segments beyond reading them.
     startup_changes: Vec<StartupChange>,
     /// Optional tap on the write path; see [`WalObserver`]. Absent in
@@ -1843,6 +2063,7 @@ impl Wal {
             body_store: None,
             toast_mark: None,
             replayed_schedules: ReplayedSchedules::default(),
+            settings: HashMap::new(),
             startup_changes: Vec::new(),
             observer: None,
             generation: 0,
@@ -2331,7 +2552,6 @@ impl Wal {
         expiry_epoch_secs: u64,
         reason: StateChangeReason,
     ) -> io::Result<()> {
-        let delay_nanos = new_delay.as_nanos().min(u64::MAX as u128) as u64;
         // Stamp the wall-clock instant of this change so a delayed replay can
         // subtract the elapsed time (v7). For a release/kick-to-delayed, this
         // is when the delay started; for other changes it is simply unused.
@@ -2339,25 +2559,23 @@ impl Wal {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        let buried_at = match new_state {
+            Some(JobState::Buried) => job.buried_at,
+            _ => 0,
+        };
+        let change = StateChange {
+            job_id: job.id,
+            new_state,
+            new_priority,
+            new_delay_nanos: new_delay.as_nanos().min(u64::MAX as u128) as u64,
+            expiry_epoch_secs,
+            reason,
+            change_epoch_secs,
+            buried_at,
+        };
         self.append(
-            &serialize_state_change(
-                job.id,
-                new_state,
-                new_priority,
-                delay_nanos,
-                expiry_epoch_secs,
-                reason,
-                change_epoch_secs,
-            ),
-            WalEvent::StateChange {
-                job_id: job.id,
-                new_state,
-                new_priority,
-                new_delay_nanos: delay_nanos,
-                expiry_epoch_secs,
-                reason,
-                change_epoch_secs,
-            },
+            &serialize_state_change(&change),
+            WalEvent::StateChange(change),
         )?;
 
         // Release reservation
@@ -2457,6 +2675,68 @@ impl Wal {
         Ok(self.hold(record))
     }
 
+    /// Journal a setting, unless it's what is in force already. One that
+    /// holds keeps a reference on its segment until it's changed, cleared or
+    /// over. One that clears keeps none, as for a tombstone.
+    pub fn write_setting(&mut self, setting: &StoredSetting) -> io::Result<()> {
+        let now = Timestamp::now();
+        let held = setting.slot().and_then(|slot| self.settings.get(&slot));
+        let unchanged = match held {
+            Some((held, _)) => held == setting,
+            None => !setting.holds_at(now),
+        };
+        if unchanged {
+            return Ok(());
+        }
+        self.append_setting(setting.clone(), now)
+    }
+
+    fn append_setting(&mut self, setting: StoredSetting, now: Timestamp) -> io::Result<()> {
+        let record = self.append(&serialize_setting(&setting), WalEvent::Setting(&setting))?;
+        self.keep_setting(setting, record, now);
+        Ok(())
+    }
+
+    /// Put `setting`, which `record` holds, in the place of any earlier one.
+    fn keep_setting(&mut self, setting: StoredSetting, record: RecordRef, now: Timestamp) {
+        let Some(slot) = setting.slot() else {
+            return;
+        };
+        if let Some((_, old)) = self.settings.remove(&slot) {
+            self.release_record(old);
+        }
+        if setting.holds_at(now) {
+            let record = self.hold(record);
+            self.settings.insert(slot, (setting, record));
+        }
+    }
+
+    /// A tube's pause is over. Its record needs no successor: replay ignores
+    /// one that has ended.
+    pub fn end_pause(&mut self, tube: &str) {
+        if let Some((_, record)) = self.settings.remove(&(SETTING_TUBE_PAUSE, tube.to_owned())) {
+            self.release_record(record);
+        }
+    }
+
+    /// Compaction: record up to `count` of the settings in segment `seq`
+    /// again, in the current one, so it can be collected.
+    pub fn migrate_settings(&mut self, seq: u64, count: usize) -> io::Result<()> {
+        let moving: Vec<StoredSetting> = self
+            .settings
+            .values()
+            .filter(|(_, record)| record.seq == seq)
+            .map(|(setting, _)| setting.clone())
+            .take(count)
+            .collect();
+        let now = Timestamp::now();
+        for setting in moving {
+            self.append_setting(setting, now)?;
+            self.record_migration();
+        }
+        Ok(())
+    }
+
     /// Append `record` to the current segment, taking no reference, and tee
     /// it to the observer as `event`. Every record goes through here, so a
     /// new kind can't miss the tee; only the marks a segment opens with and
@@ -2497,6 +2777,17 @@ impl Wal {
     /// The schedules the last [`Wal::replay`] found. Empty if taken already.
     pub fn take_replayed_schedules(&mut self) -> ReplayedSchedules {
         std::mem::take(&mut self.replayed_schedules)
+    }
+
+    /// The settings in force.
+    pub fn settings(&self) -> impl Iterator<Item = &StoredSetting> {
+        self.settings.values().map(|(setting, _)| setting)
+    }
+
+    /// Bytes of the records that hold a reference on their segment.
+    #[cfg(test)]
+    pub fn alive_bytes(&self) -> u64 {
+        self.alive_bytes
     }
 
     /// What the last [`Wal::replay`] did to segments beyond reading them:
@@ -2567,11 +2858,8 @@ impl Wal {
     }
 
     /// Rebuild job state from the WAL. Returns `(jobs, next_job_id,
-    /// idempotency tombstones, orphaned body ids, buried order)`. The
-    /// buried order lists every job that ends replay in `Buried` state, in
-    /// the WAL order of its last bury event — callers use it to rebuild
-    /// each tube's buried FIFO oldest-first, which a bare iteration over
-    /// the returned map cannot (hash order loses bury order).
+    /// idempotency tombstones, orphaned body ids)`. Every buried job has its
+    /// `buried_at`, for rebuilding each tube's buried FIFO oldest-first.
     ///
     /// A crash can only damage the newest segment, by cutting its last
     /// writes short, and replay truncates that quietly. Anything else — a
@@ -2587,11 +2875,17 @@ impl Wal {
         // ones, rebuilt from a pre-v8 delete record, have no record of their
         // own (`record: None`).
         let mut cooldowns: HashMap<(Arc<str>, String), IdpTombstone> = HashMap::new();
-        // Every record that leaves a job buried, in WAL order. Stale
-        // entries (job later kicked, deleted, or re-buried) are filtered
-        // after the loop; keeping raw events avoids per-transition
-        // bookkeeping in the hot replay path.
-        let mut bury_events: Vec<u64> = Vec::new();
+        // When a job was buried, from what its record saved. Before v10 that
+        // was the second of the bury, or for a job compaction had rewritten,
+        // nothing: such buries keep their order in the WAL.
+        let mut last_bury = 0;
+        let mut buried_at = |saved: u64, epoch_secs: u64| {
+            if saved != 0 {
+                return saved;
+            }
+            last_bury = epoch_secs.saturating_mul(1_000_000_000).max(last_bury + 1);
+            last_bury
+        };
         // Bodies referenced by jobs that the WAL says are deleted. The
         // runtime delete path calls `BodyStore::delete` after the WAL
         // delete record lands, but a crash between the two leaves the
@@ -2604,6 +2898,7 @@ impl Wal {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        let replay_now = Timestamp::now();
 
         // Read and process each file
         let file_infos: Vec<(u64, PathBuf)> =
@@ -2615,6 +2910,7 @@ impl Wal {
         }
         self.alive_bytes = 0;
         self.reserved_bytes = 0;
+        self.settings.clear();
 
         let total_segments = file_infos.len();
         let total_bytes = self.total_disk_bytes;
@@ -2767,13 +3063,13 @@ impl Wal {
 
                                 self.incref_file(*seq, record_size);
                                 if job.state == JobState::Buried {
-                                    bury_events.push(job.id);
+                                    job.buried_at = buried_at(job.buried_at, 0);
                                 }
                                 // The record already owns a Box<Job>; move it in
                                 // whole — no unbox-and-copy into the table slot.
                                 jobs.insert(job.id, job);
                             }
-                            WalRecord::StateChange {
+                            WalRecord::StateChange(StateChange {
                                 job_id,
                                 new_state,
                                 new_priority,
@@ -2781,7 +3077,8 @@ impl Wal {
                                 expiry_epoch_secs,
                                 reason,
                                 change_epoch_secs,
-                            } => {
+                                buried_at: saved_buried_at,
+                            }) => {
                                 if job_id > max_id {
                                     max_id = job_id;
                                 }
@@ -2827,7 +3124,8 @@ impl Wal {
                                             };
                                             job.state = replay_state;
                                             if replay_state == JobState::Buried {
-                                                bury_events.push(job_id);
+                                                job.buried_at =
+                                                    buried_at(saved_buried_at, change_epoch_secs);
                                             }
                                             job.priority = new_priority;
                                             job.delay = Duration::from_nanos(new_delay_nanos);
@@ -2858,14 +3156,11 @@ impl Wal {
                                             }
                                             job.reserver_id = None;
 
-                                            // Increment counter based on reason
-                                            match reason {
-                                                StateChangeReason::Reserve => job.reserve_ct += 1,
-                                                StateChangeReason::Release => job.release_ct += 1,
-                                                StateChangeReason::Bury => job.bury_ct += 1,
-                                                StateChangeReason::Kick => job.kick_ct += 1,
-                                                StateChangeReason::Timeout => job.timeout_ct += 1,
-                                                StateChangeReason::None => {}
+                                            job.count_change(replay_state, reason);
+                                            // An upgrade mustn't bury a job for
+                                            // losses that cost it nothing then.
+                                            if version < WAL_VERSION_LOSS_STREAKS {
+                                                job.loss_streak = 0;
                                             }
 
                                             // Do NOT update WAL tracking here.
@@ -2962,6 +3257,13 @@ impl Wal {
                                         self.release_record(old);
                                     }
                                 }
+                            }
+                            WalRecord::Setting(setting) => {
+                                let record = RecordRef {
+                                    seq: *seq,
+                                    len: consumed as u32,
+                                };
+                                self.keep_setting(setting, record, replay_now);
                             }
                         }
                         offset += consumed;
@@ -3076,21 +3378,9 @@ impl Wal {
         let live_body_ids = crate::job::live_external_body_ids(jobs.values().map(Box::as_ref));
         orphan_bodies.retain(|id| !live_body_ids.contains(id));
 
-        // Reduce raw bury events to the final order: keep only the last
-        // event of each job that is still buried, preserving WAL
-        // (chronological) order across the survivors.
-        let mut seen_buried: std::collections::HashSet<u64> = std::collections::HashSet::new();
-        let mut buried_order: Vec<u64> = Vec::new();
-        for &id in bury_events.iter().rev() {
-            if jobs.get(&id).is_some_and(|j| j.state == JobState::Buried) && seen_buried.insert(id)
-            {
-                buried_order.push(id);
-            }
-        }
-        buried_order.reverse();
         self.replayed_schedules = schedules;
 
-        Ok((jobs, max_id + 1, tombstones, orphan_bodies, buried_order))
+        Ok((jobs, max_id + 1, tombstones, orphan_bodies))
     }
 
     // --- GC and compaction ---
@@ -3369,12 +3659,15 @@ mod tests {
         );
         job.reserve_ct = 3;
         job.timeout_ct = 1;
+        job.disconnect_ct = 4;
+        job.loss_streak = 2;
         job.release_ct = 2;
         job.bury_ct = 0;
         job.kick_ct = 1;
         job.ext_mut().idempotency_key = Some(("idem-key".to_string(), 60));
         job.ext_mut().group = Some("group1".to_string());
         job.ext_mut().concurrency_key = Some(("conc".to_string(), 3));
+        job.ext_mut().rate_key = Some("rate".into());
         external_body(&mut job);
         job
     }
@@ -3395,6 +3688,8 @@ mod tests {
             assert_eq!(j.tube_name.as_ref(), "test-tube");
             assert_eq!(j.reserve_ct, 3);
             assert_eq!(j.timeout_ct, 1);
+            assert_eq!(j.disconnect_ct, 4);
+            assert_eq!(j.loss_streak, 2);
             assert_eq!(j.release_ct, 2);
             assert_eq!(j.bury_ct, 0);
             assert_eq!(j.kick_ct, 1);
@@ -3405,6 +3700,7 @@ mod tests {
             assert_eq!(j.group().map(|s| s.as_str()), Some("group1"));
             assert!(j.after_group().is_none());
             assert_eq!(j.concurrency_key().cloned(), Some(("conc".to_string(), 3)));
+            assert_eq!(j.rate_key(), Some("rate"));
             // Reserved replays as Ready
             assert_eq!(j.state, JobState::Delayed); // original was delayed (delay > 0)
             // The round-trip preserves the BodyId reference and the body's
@@ -3563,21 +3859,21 @@ mod tests {
 
     #[test]
     fn test_serialize_deserialize_state_change() {
-        let record = serialize_state_change(
-            99,
-            Some(JobState::Buried),
-            500,
-            0,
-            0,
-            StateChangeReason::Bury,
-            1_700_000_000,
-        );
-        assert_eq!(record.len(), STATE_CHANGE_RECORD_SIZE);
+        let record = serialize_state_change(&StateChange {
+            job_id: 99,
+            new_state: Some(JobState::Buried),
+            new_priority: 500,
+            reason: StateChangeReason::Bury,
+            change_epoch_secs: 1_700_000_000,
+            buried_at: 1_700_000_000_123_456_789,
+            ..StateChange::default()
+        });
+        assert_eq!(record.len(), STATE_CHANGE_RECORD_SIZE + 11);
 
         let (rec, consumed) = deserialize_record(&record, WAL_VERSION).unwrap();
-        assert_eq!(consumed, STATE_CHANGE_RECORD_SIZE);
+        assert_eq!(consumed, record.len());
 
-        if let WalRecord::StateChange {
+        if let WalRecord::StateChange(StateChange {
             job_id,
             new_state,
             new_priority,
@@ -3585,7 +3881,8 @@ mod tests {
             expiry_epoch_secs,
             reason,
             change_epoch_secs,
-        } = rec
+            buried_at,
+        }) = rec
         {
             assert_eq!(job_id, 99);
             assert_eq!(new_state, Some(JobState::Buried));
@@ -3594,6 +3891,7 @@ mod tests {
             assert_eq!(expiry_epoch_secs, 0);
             assert_eq!(reason, StateChangeReason::Bury);
             assert_eq!(change_epoch_secs, 1_700_000_000);
+            assert_eq!(buried_at, 1_700_000_000_123_456_789);
         } else {
             panic!("expected StateChange");
         }
@@ -3601,10 +3899,13 @@ mod tests {
 
     #[test]
     fn test_serialize_deserialize_state_change_deleted() {
-        let record = serialize_state_change(77, None, 0, 0, 0, StateChangeReason::None, 0);
+        let record = serialize_state_change(&StateChange {
+            job_id: 77,
+            ..StateChange::default()
+        });
         let (rec, _) = deserialize_record(&record, WAL_VERSION).unwrap();
 
-        if let WalRecord::StateChange { new_state, .. } = rec {
+        if let WalRecord::StateChange(StateChange { new_state, .. }) = rec {
             assert!(new_state.is_none());
         } else {
             panic!("expected StateChange");
@@ -3613,8 +3914,11 @@ mod tests {
 
     #[test]
     fn test_crc32_validation() {
-        let mut record =
-            serialize_state_change(99, Some(JobState::Ready), 0, 0, 0, StateChangeReason::None, 0);
+        let mut record = serialize_state_change(&StateChange {
+            job_id: 99,
+            new_state: Some(JobState::Ready),
+            ..StateChange::default()
+        });
         // Corrupt a byte in the middle
         record[5] ^= 0xFF;
         let result = deserialize_record(&record, WAL_VERSION);
@@ -3674,9 +3978,17 @@ mod tests {
         assert_eq!(u8_to_state(STATE_DELETED), None);
     }
 
+    /// The estimate is for a new job, which hasn't been lost yet.
+    fn new_job(body: &[u8]) -> Job {
+        let mut job = make_test_job(1, body);
+        job.disconnect_ct = 0;
+        job.loss_streak = 0;
+        job
+    }
+
     #[test]
     fn test_estimate_full_job_size() {
-        let job = make_test_job(1, b"data");
+        let job = new_job(b"data");
         let estimated = estimate_full_job_size(&job);
         let actual = serialize_full_job(&job).len();
         assert_eq!(estimated, actual);
@@ -3684,12 +3996,13 @@ mod tests {
 
     #[test]
     fn the_size_estimate_counts_a_job_s_tags() {
-        let mut job = make_test_job(1, b"data");
+        let mut job = new_job(b"data");
         job.set_ext(crate::job::JobExt {
             idempotency_key: Some(("order-1234".into(), 60)),
             group: Some("batch-7".into()),
             after_group: Some("batch-6".into()),
             concurrency_key: Some(("customer-42".into(), 2)),
+            rate_key: Some("shopify".into()),
         });
         assert_eq!(estimate_full_job_size(&job), serialize_full_job(&job).len());
     }
@@ -3709,16 +4022,109 @@ mod tests {
         let crc = crc32fast::hash(&expected);
         expected.extend_from_slice(&crc.to_le_bytes());
 
-        let record = serialize_state_change(
-            id,
-            Some(JobState::Delayed),
-            pri,
-            delay,
-            expiry,
-            StateChangeReason::Release,
-            epoch,
-        );
+        let record = serialize_state_change(&StateChange {
+            job_id: id,
+            new_state: Some(JobState::Delayed),
+            new_priority: pri,
+            new_delay_nanos: delay,
+            expiry_epoch_secs: expiry,
+            reason: StateChangeReason::Release,
+            change_epoch_secs: epoch,
+            ..StateChange::default()
+        });
         assert_eq!(record, expected);
+    }
+
+    // --- Extension fields (v10) ---
+
+    /// `record` with `fields` added to the end of its payload.
+    fn with_fields(record: &[u8], fields: &[u8]) -> Vec<u8> {
+        let (job_id, payload, _) = unframe_record(record).unwrap();
+        let mut p = Payload::with_capacity(payload.len() + fields.len());
+        p.0.extend_from_slice(payload);
+        p.0.extend_from_slice(fields);
+        p.frame(record[0], job_id)
+    }
+
+    /// Two fields no tuber writes, the second empty.
+    const UNKNOWN_FIELDS: &[u8] = &[254, 3, 0, b'a', b'b', b'c', 255, 0, 0];
+
+    fn a_state_change() -> Vec<u8> {
+        let reason = StateChangeReason::Release;
+        serialize_state_change(&StateChange {
+            job_id: 7,
+            new_state: Some(JobState::Delayed),
+            new_priority: 1,
+            new_delay_nanos: 2,
+            expiry_epoch_secs: 3,
+            reason,
+            change_epoch_secs: 4,
+            ..StateChange::default()
+        })
+    }
+
+    #[test]
+    fn a_job_s_unknown_fields_are_skipped() {
+        let inline = make_test_job(7, b"data");
+        let mut external = make_test_job(8, b"data");
+        external_body(&mut external);
+        for mut job in [inline, external] {
+            let plain = serialize_full_job(&job);
+            let record = with_fields(&plain, UNKNOWN_FIELDS);
+            let read = |version| match deserialize_record(&record, version).unwrap() {
+                (WalRecord::FullJob(job), consumed) => {
+                    assert_eq!(consumed, record.len());
+                    serialize_full_job(&job)
+                }
+                other => panic!("expected FullJob, got {other:?}"),
+            };
+            assert_eq!(read(WAL_VERSION), plain);
+            // Before v10 there were none to read, known or not.
+            job.ext_mut().rate_key = None;
+            job.disconnect_ct = 0;
+            job.loss_streak = 0;
+            assert_eq!(read(9), serialize_full_job(&job));
+        }
+    }
+
+    #[test]
+    fn a_state_change_s_unknown_fields_are_skipped() {
+        let record = with_fields(&a_state_change(), UNKNOWN_FIELDS);
+        let (rec, consumed) = deserialize_record(&record, WAL_VERSION).unwrap();
+        assert_eq!(consumed, record.len());
+        let WalRecord::StateChange(StateChange {
+            job_id,
+            change_epoch_secs,
+            ..
+        }) = rec
+        else {
+            panic!("expected StateChange");
+        };
+        assert_eq!((job_id, change_epoch_secs), (7, 4));
+
+        // Before v10 the payload had to be one of three lengths.
+        assert!(matches!(
+            deserialize_record(&record, 9),
+            Err(WalError::InvalidData)
+        ));
+    }
+
+    #[test]
+    fn a_field_that_runs_past_its_record_is_damage() {
+        let job = serialize_full_job(&make_test_job(7, b"data"));
+        for record in [job, a_state_change()] {
+            for cut in [&[254][..], &[254, 3], &[254, 3, 0], &[254, 3, 0, b'a']] {
+                let record = with_fields(&record, cut);
+                assert!(
+                    matches!(
+                        deserialize_record(&record, WAL_VERSION),
+                        Err(WalError::InvalidData)
+                    ),
+                    "record type {}, {cut:?}",
+                    record[0]
+                );
+            }
+        }
     }
 
     // --- Corruption / edge-case tests ---
@@ -3777,8 +4183,12 @@ mod tests {
 
     #[test]
     fn test_corrupted_state_change_crc() {
-        let mut record =
-            serialize_state_change(1, Some(JobState::Ready), 100, 0, 0, StateChangeReason::None, 0);
+        let mut record = serialize_state_change(&StateChange {
+            job_id: 1,
+            new_state: Some(JobState::Ready),
+            new_priority: 100,
+            ..StateChange::default()
+        });
         let len = record.len();
         record[len - 2] ^= 0xFF;
         assert!(matches!(deserialize_record(&record, WAL_VERSION), Err(WalError::BadCrc)));
@@ -3804,8 +4214,11 @@ mod tests {
 
     #[test]
     fn test_invalid_state_byte_in_state_change() {
-        let mut record =
-            serialize_state_change(1, Some(JobState::Ready), 0, 0, 0, StateChangeReason::None, 0);
+        let mut record = serialize_state_change(&StateChange {
+            job_id: 1,
+            new_state: Some(JobState::Ready),
+            ..StateChange::default()
+        });
         // State byte is at offset 13 in state change record
         record[13] = 0xEE; // invalid state (not 0-3 or 0xFF)
         // Recompute CRC
@@ -3940,7 +4353,7 @@ mod tests {
 
         // Replay should recover both valid jobs, skip the garbage
         let mut wal = Wal::open(dir_path, WalConfig::with_max_file_size(1024 * 1024)).unwrap();
-        let (jobs, next_id, _, _, _) = wal.replay().unwrap();
+        let (jobs, next_id, ..) = wal.replay().unwrap();
         assert_eq!(jobs.len(), 2);
         assert!(jobs.contains_key(&1));
         assert!(jobs.contains_key(&2));
@@ -3983,7 +4396,7 @@ mod tests {
 
         // Replay must quarantine the segment (preserve it), not skip-then-GC it.
         let mut wal = Wal::open(dir_path, WalConfig::with_max_file_size(1024 * 1024)).unwrap();
-        let (jobs, _, _, _, _) = wal.replay().unwrap();
+        let (jobs, ..) = wal.replay().unwrap();
         assert!(jobs.is_empty(), "corrupt segment's jobs are not loaded");
         assert!(!seg.exists(), "corrupt segment must be renamed away");
         assert!(
@@ -4021,7 +4434,7 @@ mod tests {
         fs::write(&stub, b"TB").unwrap();
 
         let mut wal = Wal::open(dir_path, WalConfig::with_max_file_size(1024 * 1024)).unwrap();
-        let (jobs, _, _, _, _) = wal.replay().unwrap();
+        let (jobs, ..) = wal.replay().unwrap();
         assert_eq!(jobs.len(), 1, "jobs from older segments are unaffected");
         assert!(!stub.exists(), "headerless newest segment is removed");
         assert!(
@@ -4372,6 +4785,135 @@ mod tests {
         wal.gc();
         assert!(!segment(dir.path(), set.seq).exists(), "collected once released");
         assert!(!segment(dir.path(), stamp.seq).exists(), "collected once released");
+    }
+
+    fn con_limit(key: &str, limit: Option<u32>) -> StoredSetting {
+        StoredSetting::ConLimit {
+            key: key.into(),
+            limit,
+        }
+    }
+
+    fn rate_interval(key: &str, ms: Option<u64>) -> StoredSetting {
+        StoredSetting::RateInterval {
+            key: key.into(),
+            interval: ms.map(Duration::from_millis),
+        }
+    }
+
+    /// A pause of `tube` for an hour, ending `ends_in` from now.
+    fn pause(tube: &str, ends_in: jiff::SignedDuration) -> StoredSetting {
+        StoredSetting::TubePause {
+            tube: tube.into(),
+            pause: Some(StoredPause {
+                length: Duration::from_secs(3600),
+                ends_at: Timestamp::now() + ends_in,
+            }),
+        }
+    }
+
+    #[test]
+    fn setting_records_round_trip_and_v9_segments_refuse_them() {
+        for setting in [
+            con_limit("shopify", Some(4)),
+            con_limit("shopify", Some(0)),
+            con_limit("shopify", None),
+            rate_interval("shopify", Some(1)),
+            rate_interval("shopify", Some(86_400_000)),
+            rate_interval("shopify", None),
+            pause("emails", jiff::SignedDuration::from_secs(60)),
+            StoredSetting::TubePause {
+                tube: "emails".into(),
+                pause: None,
+            },
+            StoredSetting::Unknown,
+        ] {
+            let record = serialize_setting(&setting);
+            match deserialize_record(&record, WAL_VERSION).unwrap() {
+                (WalRecord::Setting(got), consumed) => {
+                    assert_eq!(got, setting);
+                    assert_eq!(consumed, record.len());
+                }
+                other => panic!("expected a Setting, got {other:?}"),
+            }
+            assert!(matches!(
+                deserialize_record(&record, 9),
+                Err(WalError::UnknownRecordType(RECORD_TYPE_SETTING))
+            ));
+        }
+    }
+
+    #[test]
+    fn replay_keeps_the_settings_that_still_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let hour = jiff::SignedDuration::from_hours(1);
+        let paused = pause("emails", hour);
+        {
+            let mut wal = Wal::open(dir.path(), WalConfig::default()).unwrap();
+            for setting in [
+                con_limit("shopify", Some(4)),
+                con_limit("shopify", Some(2)),
+                con_limit("cleared", Some(2)),
+                con_limit("cleared", None),
+                // A rate: key or tube of the same name is another setting.
+                rate_interval("shopify", Some(500)),
+                rate_interval("cleared", Some(500)),
+                rate_interval("cleared", None),
+                pause("shopify", -hour),
+                paused.clone(),
+            ] {
+                wal.write_setting(&setting).unwrap();
+            }
+            // A kind a later tuber might write.
+            let mut p = Payload::with_capacity(0);
+            p.0.extend_from_slice(&[200, 1, 2, 3]);
+            let record = p.frame(RECORD_TYPE_SETTING, 0);
+            wal.append(&record, WalEvent::Setting(&StoredSetting::Unknown))
+                .unwrap();
+            wal.write_put(&mut make_test_job(1, b"x")).unwrap();
+            wal.sync().unwrap();
+        }
+        let mut wal = Wal::open(dir.path(), WalConfig::default()).unwrap();
+        let (jobs, ..) = wal.replay().unwrap();
+        assert_eq!(jobs.len(), 1, "the record after the unknown kind");
+        let mut found: Vec<StoredSetting> = wal.settings().cloned().collect();
+        found.sort_by_key(StoredSetting::slot);
+        let rate = rate_interval("shopify", Some(500));
+        assert_eq!(found, [con_limit("shopify", Some(2)), paused, rate]);
+    }
+
+    #[test]
+    fn a_setting_in_force_pins_its_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        // A segment for each record.
+        let mut wal = Wal::open(dir.path(), WalConfig::with_max_file_size(1)).unwrap();
+        let held = |wal: &mut Wal, seq| {
+            wal.write_tombstone("t", "pins nothing", 1, 0).unwrap();
+            wal.sync().unwrap();
+            wal.gc();
+            segment(dir.path(), seq).exists()
+        };
+        wal.write_setting(&con_limit("k", Some(2))).unwrap();
+        let first = wal.current_seq();
+        // In force already, or nothing to clear, so nothing to write.
+        for setting in [
+            con_limit("k", Some(2)),
+            con_limit("other", None),
+            pause("t", jiff::SignedDuration::from_secs(-1)),
+        ] {
+            wal.write_setting(&setting).unwrap();
+        }
+        assert_eq!(wal.current_seq(), first);
+        assert!(held(&mut wal, first));
+
+        wal.migrate_settings(first, 10).unwrap();
+        let second = wal.current_seq();
+        assert!(!held(&mut wal, first), "moved out of the first");
+        assert!(held(&mut wal, second));
+
+        wal.write_setting(&con_limit("k", None)).unwrap();
+        assert_eq!(wal.settings().count(), 0);
+        assert!(!held(&mut wal, second));
     }
 
     /// A WAL with a body store attached, as the server runs it.
@@ -4895,13 +5437,74 @@ mod tests {
         drop(wal);
 
         let mut wal = Wal::open(dir.path(), WalConfig::with_max_file_size(1024 * 1024)).unwrap();
-        let (jobs, _, _, _, buried_order) = wal.replay().unwrap();
+        let (jobs, ..) = wal.replay().unwrap();
         assert_eq!(jobs.len(), 5);
         assert_eq!(
-            buried_order,
+            bury_order(&jobs),
             vec![4, 5, 1, 2],
             "buried order must follow the last bury event of each job, in WAL order"
         );
+    }
+
+    /// The buried jobs a replay returned, in the order they were buried.
+    fn bury_order(jobs: &HashMap<u64, Box<Job>>) -> Vec<u64> {
+        let buried = jobs.values().filter(|j| j.state == JobState::Buried);
+        let mut order: Vec<(u64, u64)> = buried.map(|j| (j.buried_at, j.id)).collect();
+        order.sort();
+        order.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// Compaction rewrites buried jobs in any order, some after jobs buried
+    /// later than them, whose own records it hasn't reached.
+    #[test]
+    fn bury_order_survives_rewritten_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = || WalConfig::with_max_file_size(1024 * 1024);
+        let mut wal = Wal::open(dir.path(), config()).unwrap();
+        let mut jobs: Vec<Job> = (1..=5).map(|id| make_test_job(id, b"")).collect();
+        for job in &mut jobs {
+            wal.write_put(job).unwrap();
+        }
+        let buries = [4, 2, 5, 1, 3];
+        for (i, &id) in buries.iter().enumerate() {
+            let job = &mut jobs[id as usize - 1];
+            job.state = JobState::Buried;
+            job.buried_at = 1_700_000_000_000_000_000 + i as u64;
+            let reason = StateChangeReason::Bury;
+            wal.write_state_change(job, Some(JobState::Buried), 10, Duration::ZERO, 0, reason)
+                .unwrap();
+        }
+        for id in [5, 4] {
+            wal.write_put(&mut jobs[id - 1]).unwrap();
+        }
+        drop(wal);
+
+        let mut wal = Wal::open(dir.path(), config()).unwrap();
+        let (mut jobs, ..) = wal.replay().unwrap();
+        assert_eq!(bury_order(&jobs), buries);
+
+        // And again, rewritten from what that replay read.
+        for id in [3, 1, 2, 5, 4] {
+            wal.write_put(jobs.get_mut(&id).unwrap()).unwrap();
+        }
+        drop(wal);
+        let mut wal = Wal::open(dir.path(), config()).unwrap();
+        let (jobs, ..) = wal.replay().unwrap();
+        assert_eq!(bury_order(&jobs), buries);
+    }
+
+    /// A job's record saves when it was buried only while it's buried.
+    #[test]
+    fn buried_at_is_saved_while_the_job_is_buried() {
+        let mut job = make_test_job(1, b"");
+        job.buried_at = 1_700_000_000_123_456_789;
+        let read = |job: &Job| match deserialize_record(&serialize_full_job(job), WAL_VERSION) {
+            Ok((WalRecord::FullJob(job), _)) => job.buried_at,
+            other => panic!("expected FullJob, got {other:?}"),
+        };
+        assert_eq!(read(&job), 0);
+        job.state = JobState::Buried;
+        assert_eq!(read(&job), 1_700_000_000_123_456_789);
     }
 
     #[test]
@@ -4935,24 +5538,23 @@ mod tests {
             .unwrap()
             .as_secs();
         let one_hour_nanos = Duration::from_secs(3600).as_nanos() as u64;
-        let expired = serialize_state_change(
-            1,
-            Some(JobState::Delayed),
-            10,
-            one_hour_nanos,
-            0,
-            StateChangeReason::Release,
-            now_epoch - 7200,
-        );
-        let no_ts = serialize_state_change(
-            2,
-            Some(JobState::Delayed),
-            10,
-            one_hour_nanos,
-            0,
-            StateChangeReason::Release,
-            0,
-        );
+        let expired = serialize_state_change(&StateChange {
+            job_id: 1,
+            new_state: Some(JobState::Delayed),
+            new_priority: 10,
+            new_delay_nanos: one_hour_nanos,
+            reason: StateChangeReason::Release,
+            change_epoch_secs: now_epoch - 7200,
+            ..StateChange::default()
+        });
+        let no_ts = serialize_state_change(&StateChange {
+            job_id: 2,
+            new_state: Some(JobState::Delayed),
+            new_priority: 10,
+            new_delay_nanos: one_hour_nanos,
+            reason: StateChangeReason::Release,
+            ..StateChange::default()
+        });
 
         let wal_file = fs::read_dir(dir_path)
             .unwrap()
@@ -4966,7 +5568,7 @@ mod tests {
         }
 
         let mut wal = Wal::open(dir_path, WalConfig::with_max_file_size(1024 * 1024)).unwrap();
-        let (jobs, _, _, _, _) = wal.replay().unwrap();
+        let (jobs, ..) = wal.replay().unwrap();
 
         let j1 = jobs.get(&1).unwrap();
         assert_eq!(j1.state, JobState::Delayed);
@@ -5017,7 +5619,7 @@ mod tests {
 
         // Replay should skip the bad file, recover nothing
         let mut wal = Wal::open(dir_path, WalConfig::with_max_file_size(1024 * 1024)).unwrap();
-        let (jobs, _, _, _, _) = wal.replay().unwrap();
+        let (jobs, ..) = wal.replay().unwrap();
         assert!(jobs.is_empty());
     }
 
@@ -5066,7 +5668,7 @@ mod tests {
 
         // Should recover job 1 only
         let mut wal = Wal::open(dir_path, WalConfig::with_max_file_size(1024 * 1024)).unwrap();
-        let (jobs, next_id, _, _, _) = wal.replay().unwrap();
+        let (jobs, next_id, ..) = wal.replay().unwrap();
         assert_eq!(jobs.len(), 1);
         assert!(jobs.contains_key(&1));
         assert!(next_id >= 2);
@@ -5209,7 +5811,7 @@ mod tests {
         // Replay
         {
             let mut wal = Wal::open(dir_path, WalConfig::with_max_file_size(1024 * 1024)).unwrap();
-            let (jobs, next_id, _, _, _) = wal.replay().unwrap();
+            let (jobs, next_id, ..) = wal.replay().unwrap();
 
             // Job 1 was deleted
             assert!(!jobs.contains_key(&1));
@@ -5567,7 +6169,7 @@ mod tests {
         // Reopen and replay — job must survive
         {
             let mut wal = Wal::open(dir.path(), WalConfig::with_max_file_size(64)).unwrap();
-            let (jobs, _next_id, _tombstones, _orphans, _) = wal.replay().unwrap();
+            let (jobs, ..) = wal.replay().unwrap();
 
             assert!(jobs.contains_key(&1), "job 1 must survive replay after GC");
             let job = jobs.get(&1).unwrap();
@@ -5703,7 +6305,15 @@ mod tests {
                 StateChangeReason::Timeout,
             )
             .unwrap();
-            // reserve #3
+            // reserve #3, lost to a disconnect
+            for (state, reason) in [
+                (JobState::Reserved, StateChangeReason::Reserve),
+                (JobState::Ready, StateChangeReason::Disconnect),
+            ] {
+                wal.write_state_change(&mut job, Some(state), 10, Duration::ZERO, 0, reason)
+                    .unwrap();
+            }
+            // reserve #4
             job.reserve_ct += 1;
             wal.write_state_change(
                 &mut job,
@@ -5736,7 +6346,7 @@ mod tests {
                 StateChangeReason::Kick,
             )
             .unwrap();
-            // reserve #4 (to bury again)
+            // reserve #5 (to bury again)
             job.reserve_ct += 1;
             wal.write_state_change(
                 &mut job,
@@ -5763,16 +6373,101 @@ mod tests {
         // Replay and verify all counters
         {
             let mut wal = Wal::open(dir_path, WalConfig::with_max_file_size(1024 * 1024)).unwrap();
-            let (jobs, _, _, _, _) = wal.replay().unwrap();
+            let (jobs, ..) = wal.replay().unwrap();
 
             let job = jobs.get(&1).expect("job 1 should exist after replay");
             assert_eq!(job.state, JobState::Buried);
-            assert_eq!(job.reserve_ct, 4, "reserve_ct: 4 reserves");
+            assert_eq!(job.reserve_ct, 5, "reserve_ct: 5 reserves");
             assert_eq!(job.release_ct, 1, "release_ct: 1 release");
             assert_eq!(job.timeout_ct, 1, "timeout_ct: 1 timeout");
+            assert_eq!(job.disconnect_ct, 1, "disconnect_ct: 1 disconnect");
             assert_eq!(job.bury_ct, 2, "bury_ct: 2 buries");
             assert_eq!(job.kick_ct, 1, "kick_ct: 1 kick");
         }
+    }
+
+    /// A job's losses in a row are counted from its state changes, and kept in
+    /// the record compaction rewrites it in. One too many buries it, counting
+    /// as a bury too, and a kick starts again from none.
+    #[test]
+    fn replay_counts_a_job_s_losses_in_a_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = || WalConfig::with_max_file_size(1024 * 1024);
+        let change = |wal: &mut Wal, job: &mut Job, state, reason| {
+            wal.write_state_change(job, Some(state), 10, Duration::ZERO, 0, reason)
+                .unwrap();
+        };
+        let mut wal = Wal::open(dir.path(), config()).unwrap();
+        let mut job = make_test_job(1, b"");
+        (job.timeout_ct, job.disconnect_ct, job.loss_streak) = (0, 0, 0);
+        wal.write_put(&mut job).unwrap();
+        for (state, reason) in [
+            (JobState::Ready, StateChangeReason::Timeout),
+            (JobState::Ready, StateChangeReason::Release),
+            (JobState::Ready, StateChangeReason::Timeout),
+            (JobState::Delayed, StateChangeReason::Disconnect),
+            (JobState::Buried, StateChangeReason::Timeout),
+        ] {
+            change(&mut wal, &mut job, state, reason);
+        }
+        drop(wal);
+
+        for _ in 0..2 {
+            let mut wal = Wal::open(dir.path(), config()).unwrap();
+            let (mut jobs, ..) = wal.replay().unwrap();
+            let job = jobs.get_mut(&1).unwrap();
+            assert_eq!(job.state, JobState::Buried);
+            assert_eq!((job.timeout_ct, job.disconnect_ct), (3, 1));
+            assert_eq!((job.loss_streak, job.bury_ct), (3, 1));
+            wal.write_put(job).unwrap();
+        }
+
+        let mut wal = Wal::open(dir.path(), config()).unwrap();
+        let (mut jobs, ..) = wal.replay().unwrap();
+        let job = jobs.get_mut(&1).unwrap();
+        change(&mut wal, job, JobState::Ready, StateChangeReason::Kick);
+        drop(wal);
+        let mut wal = Wal::open(dir.path(), config()).unwrap();
+        let (jobs, ..) = wal.replay().unwrap();
+        assert_eq!(jobs[&1].loss_streak, 0);
+    }
+
+    /// Before v10 a lost job just went back to ready, so an upgrade doesn't
+    /// count those losses: a job with several would be buried at its next.
+    #[test]
+    fn losses_before_v10_don_t_count_towards_a_streak() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = || WalConfig::with_max_file_size(1024 * 1024);
+        let lose = |wal: &mut Wal, job: &mut Job| {
+            let (state, reason) = (JobState::Ready, StateChangeReason::Timeout);
+            wal.write_state_change(job, Some(state), 10, Duration::ZERO, 0, reason)
+                .unwrap();
+        };
+        let mut wal = Wal::open(dir.path(), config()).unwrap();
+        let mut job = make_test_job(1, b"");
+        (job.timeout_ct, job.loss_streak) = (0, 0);
+        wal.write_put(&mut job).unwrap();
+        for _ in 0..6 {
+            lose(&mut wal, &mut job);
+        }
+        drop(wal);
+        let segment = dir.path().join("binlog.000001");
+        let mut bytes = std::fs::read(&segment).unwrap();
+        bytes[4..8].copy_from_slice(&9u32.to_le_bytes());
+        std::fs::write(&segment, bytes).unwrap();
+
+        // Two more, in this version's segment.
+        let mut wal = Wal::open(dir.path(), config()).unwrap();
+        let (mut jobs, ..) = wal.replay().unwrap();
+        let job = jobs.get_mut(&1).unwrap();
+        assert_eq!((job.timeout_ct, job.loss_streak), (6, 0));
+        lose(&mut wal, job);
+        lose(&mut wal, job);
+        drop(wal);
+
+        let mut wal = Wal::open(dir.path(), config()).unwrap();
+        let (jobs, ..) = wal.replay().unwrap();
+        assert_eq!((jobs[&1].timeout_ct, jobs[&1].loss_streak), (8, 2));
     }
 
     #[test]
@@ -5797,9 +6492,9 @@ mod tests {
 
         let (rec, consumed) = deserialize_record(&v3_record, WAL_VERSION).unwrap();
         assert_eq!(consumed, 38);
-        if let WalRecord::StateChange {
+        if let WalRecord::StateChange(StateChange {
             reason, new_state, ..
-        } = rec
+        }) = rec
         {
             assert_eq!(reason, StateChangeReason::None);
             assert_eq!(new_state, Some(JobState::Buried));
@@ -5965,7 +6660,7 @@ mod tests {
             config_with_interval(1024 * 1024, Duration::from_secs(3600)),
         )
         .unwrap();
-        let (jobs, _, _, _, _) = wal.replay().unwrap();
+        let (jobs, ..) = wal.replay().unwrap();
         assert!(jobs.contains_key(&1), "job should survive buffered replay");
         assert!(matches!(&jobs[&1].body, BodyRef::External(..)));
     }
@@ -6000,7 +6695,7 @@ mod tests {
             config_with_interval(1024 * 1024, Duration::from_secs(3600)),
         )
         .unwrap();
-        let (jobs, _, _, _, _) = wal.replay().unwrap();
+        let (jobs, ..) = wal.replay().unwrap();
         assert!(jobs.contains_key(&1));
     }
 
@@ -6036,7 +6731,7 @@ mod tests {
         }
 
         let mut wal = Wal::open(dir.path(), config_with_interval(1024 * 1024, Duration::from_secs(3600))).unwrap();
-        let (jobs, _, _, orphans, _) = wal.replay().unwrap();
+        let (jobs, _, _, orphans) = wal.replay().unwrap();
         assert!(jobs.is_empty(), "deleted job must not survive replay");
         assert_eq!(orphans, vec![BodyId(42)]);
     }
@@ -6074,7 +6769,7 @@ mod tests {
         }
 
         let mut wal = Wal::open(dir.path(), config_with_interval(1024 * 1024, Duration::from_secs(3600))).unwrap();
-        let (jobs, _, _, orphans, _) = wal.replay().unwrap();
+        let (jobs, _, _, orphans) = wal.replay().unwrap();
         assert!(jobs.contains_key(&7), "re-put job must survive replay");
         assert!(
             orphans.is_empty(),
@@ -6231,6 +6926,7 @@ mod tests {
             name: String,
             last_fire: Option<jiff::Timestamp>,
         },
+        Setting(StoredSetting),
     }
 
     /// Observer that records everything it sees behind shared handles the
@@ -6247,12 +6943,12 @@ mod tests {
         fn of(event: WalEvent<'_>) -> SeenRecord {
             match event {
                 WalEvent::Put { job } => SeenRecord::Put { job_id: job.id },
-                WalEvent::StateChange {
+                WalEvent::StateChange(StateChange {
                     job_id,
                     new_state,
                     reason,
                     ..
-                } => SeenRecord::StateChange {
+                }) => SeenRecord::StateChange {
                     job_id,
                     new_state,
                     reason,
@@ -6291,6 +6987,7 @@ mod tests {
                     name: name.to_string(),
                     last_fire,
                 },
+                WalEvent::Setting(setting) => SeenRecord::Setting(setting.clone()),
             }
         }
     }
@@ -6491,6 +7188,8 @@ mod tests {
             wal.write_schedule_set("app", &set).unwrap();
             wal.write_schedule_fired("app", &format!("s{id}"), Some(ts("2026-10-11T04:00:00Z")))
                 .unwrap();
+            wal.write_setting(&con_limit("shopify", Some(id as u32)))
+                .unwrap();
             wal.sync().unwrap();
         }
         // The owner's removal: a set with no entries.
@@ -6517,6 +7216,7 @@ mod tests {
             "ToastMark",
             "ScheduleSet",
             "ScheduleFired",
+            "Setting",
         ] {
             assert!(
                 in_files

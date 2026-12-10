@@ -90,6 +90,7 @@ give the size of a batch: `cmd-put` counts single puts as well as batched ones.
 | `max-delete-batch` | Most ids one `delete-batch` can name |
 | `job-timeouts` | Cumulative TTR expirations |
 | `job-disconnects` | Cumulative jobs put back because the connection holding them closed (including `quit`) |
+| `job-loss-buries` | Cumulative jobs buried for being [lost](../README.md#lost-jobs) `--max-losses` times in a row. Alert on this: such a job is probably hanging or crashing its workers |
 | `current-concurrency-keys` | Active concurrency keys |
 | `current-schedules` | Recurring schedule entries held, across all owners |
 | `current-schedules-size` | Memory those entries are charged against `--max-jobs-size`, beside `current-jobs-size` |
@@ -145,6 +146,7 @@ Returns per-tube statistics in YAML format.
 | `total-reserves` | Cumulative reserve operations |
 | `total-timeouts` | Cumulative TTR timeouts |
 | `total-disconnects` | Cumulative jobs put back because the connection holding them closed |
+| `total-loss-buries` | Cumulative jobs buried for being [lost](../README.md#lost-jobs) `--max-losses` times in a row. Also counted in `total-buries` |
 | `total-buries` | Cumulative bury operations |
 | `bury-rate` | Fraction of reserves that ended in a bury (`total-buries / total-reserves`, 0 if no reserves) |
 
@@ -230,7 +232,8 @@ Returns per-job statistics in YAML format.
 | `time-reserved` | Seconds this job has been reserved (0 if not reserved) |
 | `reserves` | Times this job has been reserved |
 | `timeouts` | Times this job has timed out (TTR expired) |
-| `disconnects` | Times this job was put back because the connection holding it closed (including `quit`). Not persisted: it starts again at 0 after a restart, where `timeouts` doesn't |
+| `disconnects` | Times this job was put back because the connection holding it closed (including `quit`) |
+| `loss-streak` | Times in a row this job has been [lost](../README.md#lost-jobs): its timeouts and disconnects since it was last released, buried by a worker, or kicked |
 | `releases` | Times this job has been released |
 | `buries` | Times this job has been buried |
 | `kicks` | Times this job has been kicked |
@@ -241,6 +244,8 @@ Returns per-job statistics in YAML format.
 | `concurrency-key` | Concurrency key (empty if none) |
 | `concurrency-limit` | The key's limit in force: its `con-set` limit, or else the smallest `:N` declared by its ready and reserved jobs and this one (0 if no key) |
 | `concurrency-interval` | The key's `con-set` interval in ms (0 if none, or no key) |
+| `rate-key` | Rate key (empty if none) |
+| `rate-interval` | The rate key's `rate-set` interval in ms (0 if none, or no key) |
 | `file` | WAL file sequence number (0 if no WAL) |
 
 ## Group Stats (`stats-group <name>`)
@@ -292,6 +297,18 @@ or reserved jobs. Times are in milliseconds, as `con-set` takes them.
 | `running` | The key's reserved jobs |
 | `ready` | The key's ready jobs, in any tube |
 
+## Rate Key Stats (`stats-rate <key>`)
+
+One `rate:` key, in YAML. `NOT_FOUND` for a key with no interval and no ready
+jobs. Times are in milliseconds, as `rate-set` takes them.
+
+| Field | Description |
+|---|---|
+| `key` | The key |
+| `interval` | The `rate-set` interval (0 if none) |
+| `interval-left` | Until the interval lets another job start (0 if it can now) |
+| `ready` | The key's ready jobs, in any tube |
+
 ## Schedule Stats (`stats-schedule <owner> <name>`)
 
 One recurring schedule entry, in YAML. `NOT_FOUND` if the owner has no
@@ -305,7 +322,7 @@ none yet. Counters live in memory and restart from 0 with the server;
 | `owner`, `name` | The entry's identity |
 | `spec` | The schedule as the app wrote it |
 | `tube`, `pri`, `delay`, `ttr` | What each fire puts |
-| `tags` | `idp:`/`grp:`/`aft:`/`con:` tags each fire carries |
+| `tags` | `idp:`/`grp:`/`aft:`/`con:`/`rate:` tags each fire carries |
 | `catchup` | What a missed tick does: `once`, `once within <n>s` (`catchup:<n>`), or `never` (`catchup:0`) |
 | `synced-at` | When this definition took effect: added, or last changed |
 | `next-fire`, `next-fire-2`, `next-fire-3` | The next three fires. The quickest way to check tuber read a zone the way it was meant |
@@ -348,6 +365,7 @@ keep it local while the queue port is public.
 | `tuber_jobs_total` | Total jobs created |
 | `tuber_job_timeouts_total` | Total TTR timeouts |
 | `tuber_job_disconnects_total` | Total jobs put back because the connection holding them closed |
+| `tuber_job_loss_buries_total` | Total jobs buried for being lost `--max-losses` times in a row |
 | `tuber_connections_total` | Total connections |
 | `tuber_cmd_total{cmd="<name>"}` | Per-command counters |
 
@@ -367,6 +385,7 @@ Each has a `tube` label:
 | `tuber_tube_deletes_total{tube="..."}` | Total deletes |
 | `tuber_tube_timeouts_total{tube="..."}` | Total TTR timeouts |
 | `tuber_tube_disconnects_total{tube="..."}` | Total jobs put back because the connection holding them closed |
+| `tuber_tube_loss_buries_total{tube="..."}` | Total jobs buried for being lost `--max-losses` times in a row |
 | `tuber_tube_bury_rate{tube="..."}` | Bury rate |
 | `tuber_tube_processing_time_ewma{tube="..."}` | Processing time EWMA |
 | `tuber_tube_processing_time_ewma_fast{tube="..."}` | Processing time EWMA (fast jobs) |
@@ -388,6 +407,13 @@ named only by jobs are left out, since there may be one per user:
 | `tuber_con_interval_seconds{key="..."}` | The interval between starts (0 for none) |
 | `tuber_con_running_jobs{key="..."}` | Reserved jobs |
 | `tuber_con_ready_jobs{key="..."}` | Ready jobs |
+
+For each `rate:` key with an interval (`list-rates`), likewise:
+
+| Metric | Description |
+|---|---|
+| `tuber_rate_interval_seconds{key="..."}` | The interval between starts |
+| `tuber_rate_ready_jobs{key="..."}` | Ready jobs |
 
 ### Per-schedule metrics
 

@@ -189,13 +189,13 @@ $ tuber job-history 48213
 ```
 
 - **Record history only once a job leaves the normal path.** Put → reserve → delete records nothing. The first timeout, disconnect, release, bury or kick gives the job a small ring in `JobExt`: the last ~8 events, each a time, the event and the connection address. The reserve that led to it is filled in from the job's current reservation. Memory grows with the number of troubled jobs, not with all jobs, and counts against `--max-jobs-size`. A ring per tube of recent events wouldn't work: on a busy tube it holds seconds of history, and the job you look up has usually been failing for an hour.
-- **In memory only**, like `disconnects`: no WAL change, and the history is gone after a restart.
+- **In memory only**: no WAL change, and the history is gone after a restart.
 - **A cheaper first step** is an INFO line for each such event, giving job id, tube, event and connection address. Today a TTR timeout is only counted (`src/server/tick.rs`). These events are rare enough to log, the lines survive restarts in the log pipeline, and they can be grepped.
 - **The reply** is a YAML list like `list-tubes`. tuber-tui could show it beside a buried job.
 
 ### `rate:` keys
 
-Planned for WAL v10. `con:` has done two jobs since 0.22.0: how many run at once, and how often they start. This splits them, so a job can have a lock of its own and a shared pace: `con:order-9 rate:shopify`, with `rate-set shopify interval=500` on the server. The design, and why not several `con:` keys or one general `tag:`, are in [`docs/future/rate-keys.md`](future/rate-keys.md).
+Done, for the WAL v10 release. `con:` did two jobs in 0.22.0: how many run at once, and how often they start. This splits them, so a job can have a lock of its own and a shared pace: `con:order-9 rate:shopify`, with `rate-set shopify interval=500` on the server. Left to do by 1.0: take `interval` out of `con-set`. The design, and why not several `con:` keys or one general `tag:`, are in [`docs/future/rate-keys.md`](future/rate-keys.md).
 
 ### Several `grp:` groups on one job
 

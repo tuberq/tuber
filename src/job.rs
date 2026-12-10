@@ -3,6 +3,8 @@ use std::time::Duration;
 use std::time::Instant;
 use std::time::SystemTime;
 
+use crate::wal::StateChangeReason;
+
 pub const MAX_TUBE_NAME_LEN: usize = 200;
 pub const URGENT_THRESHOLD: u32 = 1024;
 /// Default per-job body cap. Raised from beanstalkd's 65535 once bodies
@@ -173,7 +175,7 @@ impl JobState {
     }
 }
 
-/// Extension keys carried by `idp:`/`grp:`/`aft:`/`con:` put tags. Most
+/// Extension keys carried by `idp:`/`grp:`/`aft:`/`con:`/`rate:` put tags. Most
 /// jobs have none, so `Job` holds these behind `Option<Box<JobExt>>` —
 /// see the field comment there. Allocate only when a tag is present.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -182,6 +184,8 @@ pub struct JobExt {
     pub group: Option<String>,
     pub after_group: Option<String>,
     pub concurrency_key: Option<(String, u32)>,
+    /// A `Box<str>`, as every job with any tag pays for this field.
+    pub rate_key: Option<Box<str>>,
 }
 
 /// The tags as a put line would carry them, defaults left out.
@@ -209,6 +213,9 @@ impl std::fmt::Display for JobExt {
             Some((key, limit)) => tag(f, format_args!("con:{key}:{limit}"))?,
             None => {}
         }
+        if let Some(key) = &self.rate_key {
+            tag(f, format_args!("rate:{key}"))?;
+        }
         Ok(())
     }
 }
@@ -220,6 +227,7 @@ impl JobExt {
             && self.group.is_none()
             && self.after_group.is_none()
             && self.concurrency_key.is_none()
+            && self.rate_key.is_none()
     }
 }
 
@@ -238,8 +246,8 @@ pub struct Job {
     pub tube_name: Arc<str>,
 
     // Future feature extension fields
-    /// Rarely-used extension keys (`idp:`/`grp:`/`aft:`/`con:` put tags),
-    /// boxed so the common untagged job pays 8 bytes instead of 112.
+    /// Rarely-used extension keys (`idp:`/`grp:`/`aft:`/`con:`/`rate:` put tags),
+    /// boxed so the common untagged job pays 8 bytes instead of 128.
     /// `Job` lives by value in the server's job table, so its inline size
     /// multiplies across every slot (including empty ones); keep cold,
     /// mostly-absent fields behind a pointer.
@@ -260,9 +268,10 @@ pub struct Job {
     pub reserve_ct: u32,
     pub timeout_ct: u32,
     /// Times the job was put back because the connection holding it closed.
-    /// In memory only: the WAL doesn't carry it, so it starts again at 0
-    /// after a restart.
     pub disconnect_ct: u32,
+    /// Timeouts and disconnects since a worker last released or buried the
+    /// job, or it was kicked. Enough of them bury it (`LossPolicy`).
+    pub loss_streak: u32,
     pub release_ct: u32,
     pub bury_ct: u32,
     pub kick_ct: u32,
@@ -276,9 +285,42 @@ pub struct Job {
     pub wal_file_seq: Option<std::num::NonZeroU32>,
     pub wal_used: u32,
     pub created_at_epoch: u64,
+    /// When the job was last buried, in nanoseconds since the epoch: the order
+    /// a tube's buried jobs are kicked in. No two jobs share one
+    /// (`ServerState::next_buried_at`). 0 if never buried.
+    pub buried_at: u64,
 }
 
 impl Job {
+    /// Count a change to `state` for `reason` in the job's counters. The server
+    /// calls it as it journals a change (`ServerState::record_state_change`)
+    /// and replay as it reads one back, so a restart leaves the counts as they
+    /// were.
+    pub fn count_change(&mut self, state: JobState, reason: StateChangeReason) {
+        match reason {
+            StateChangeReason::None => {}
+            StateChangeReason::Reserve => self.reserve_ct += 1,
+            StateChangeReason::Release => self.release_ct += 1,
+            StateChangeReason::Bury => self.bury_ct += 1,
+            StateChangeReason::Kick => self.kick_ct += 1,
+            StateChangeReason::Timeout => self.timeout_ct += 1,
+            StateChangeReason::Disconnect => self.disconnect_ct += 1,
+        }
+        match reason {
+            StateChangeReason::None | StateChangeReason::Reserve => {}
+            StateChangeReason::Release | StateChangeReason::Bury | StateChangeReason::Kick => {
+                self.loss_streak = 0;
+            }
+            StateChangeReason::Timeout | StateChangeReason::Disconnect => {
+                self.loss_streak = self.loss_streak.saturating_add(1);
+                // One loss too many in a row (`LossPolicy`).
+                if state == JobState::Buried {
+                    self.bury_ct += 1;
+                }
+            }
+        }
+    }
+
     pub fn new(
         id: u64,
         priority: u32,
@@ -310,6 +352,7 @@ impl Job {
             reserve_ct: 0,
             timeout_ct: 0,
             disconnect_ct: 0,
+            loss_streak: 0,
             release_ct: 0,
             bury_ct: 0,
             kick_ct: 0,
@@ -319,6 +362,7 @@ impl Job {
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs(),
+            buried_at: 0,
         }
     }
 
@@ -337,15 +381,16 @@ impl Job {
     /// a field by its key. `docs/protocol.md` promises that no key holds a
     /// space or `=`, no value a space, and that the order isn't fixed: a field
     /// added here must keep to that. `con` is the job's `con:` limit and
-    /// interval in force (`ServerState::con_in_force`), which the key's
-    /// settings decide, not the job.
-    pub fn reserve_meta(&self, now: Instant, con: (u32, Duration)) -> String {
+    /// interval in force (`ServerState::con_in_force`), and `rate` its `rate:`
+    /// interval (`rate_in_force`), which the keys' settings decide, not the
+    /// job.
+    pub fn reserve_meta(&self, now: Instant, con: (u32, Duration), rate: Duration) -> String {
         use std::fmt::Write;
         let mut meta = String::with_capacity(128);
         let _ = write!(
             meta,
             "tube={} pri={} delay={} ttr={} age={} reserves={} timeouts={} disconnects={} \
-             releases={} buries={} kicks={}",
+             loss-streak={} releases={} buries={} kicks={}",
             self.tube_name,
             self.priority,
             self.delay.as_secs(),
@@ -354,6 +399,7 @@ impl Job {
             self.reserve_ct,
             self.timeout_ct,
             self.disconnect_ct,
+            self.loss_streak,
             self.release_ct,
             self.bury_ct,
             self.kick_ct,
@@ -375,6 +421,9 @@ impl Job {
                 interval.as_millis()
             );
         }
+        if let Some(key) = self.rate_key() {
+            let _ = write!(meta, " rate-key={key} rate-interval={}", rate.as_millis());
+        }
         meta
     }
 
@@ -394,6 +443,10 @@ impl Job {
 
     pub fn concurrency_key(&self) -> Option<&(String, u32)> {
         self.ext.as_ref().and_then(|e| e.concurrency_key.as_ref())
+    }
+
+    pub fn rate_key(&self) -> Option<&str> {
+        self.ext.as_ref().and_then(|e| e.rate_key.as_deref())
     }
 
     /// Mutable access to the extension keys, allocating the box on first

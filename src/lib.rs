@@ -21,6 +21,7 @@ pub mod job;
 pub mod metrics;
 pub mod net;
 pub mod protocol;
+pub mod rate;
 pub mod schedule;
 pub mod server;
 pub mod shrink;

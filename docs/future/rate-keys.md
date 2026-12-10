@@ -1,8 +1,8 @@
 # `rate:` keys
 
-> **Status: planned for WAL v10 (#13) (2026-12-10).** The same release, so
-> that the interval never reaches the disk among `con:`'s settings, which it
-> moves out of: `con-set` got it in 0.22.0, and it isn't on disk until v10.
+> **Status: built, for the WAL v10 release (#13) (2026-12-10).** How to use
+> it is in [protocol.md](../protocol.md#rate-key-commands); this is why it's
+> as it is. `con-set`'s `interval` still works, in memory only, until it goes.
 
 ```
 put ... con:order-9 rate:shopify
@@ -65,9 +65,8 @@ that set an interval today would move over.
 
 `ReadyQueue` (`src/tube.rs`) groups jobs by `con:` key, so a reserve steps
 past a blocked key's whole backlog in one move. With two keys, group by
-`rate:` first and by `con:` within that: each `rate:` key's jobs are a
-`ReadyQueue` as it is now, and jobs with no `rate:` key are one more, which
-is never blocked.
+`rate:` first and by `con:` within that, with jobs with no `rate:` key as one
+more group, which is never blocked.
 
 - **A blocked `rate:` key** is passed in one move, whatever `con:` keys its
   jobs have.

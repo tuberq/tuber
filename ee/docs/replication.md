@@ -90,7 +90,7 @@ Why logical wins:
 Mechanics:
 
 - **Tap point:** tee logical records into a channel where
-  `wal_write_state_change` / the FullJob write happens. The sender inlines
+  `record_state_change` / the FullJob write happens. The sender inlines
   body bytes for FullJob records.
 - **Positions (LSN equivalent):** `(segment seq, byte offset)` on the
   primary's WAL. Every streamed record is tagged with its position. The
