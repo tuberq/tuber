@@ -155,7 +155,7 @@ server.
 
 ### Tuber extensions
 
-Tuber adds four optional tags to `put`, at most one of each:
+Tuber adds five optional tags to `put`, at most one of each:
 
 | Tag | `tuber-cli put` | `tuber put` | Effect |
 | --- | --- | --- | --- |
@@ -163,6 +163,7 @@ Tuber adds four optional tags to `put`, at most one of each:
 | `grp:<name>` | `--group <name>` | `-g <name>` | Add the job to a group (fan-out) |
 | `aft:<name>` | `--after <name>` | `--aft <name>` | Hold the job until every job in the group is deleted (fan-in); checked once, see below |
 | `con:<key>[:<n>]` | `--concurrency <key>[:<n>]` | `-c <key>[:<n>]` | At most `n` (default 1) jobs with this key reserved at once; mixed limits take the smallest, and a limit set on the key (`con-set`) overrides them all, see below |
+| `rate:<key>` | (none yet) | `--rate <key>` | Start this key's jobs at least its `rate-set` interval apart, see below |
 
 ```bash
 # Idempotent put -- drops the put if a job with this key exists in the tube
@@ -192,10 +193,17 @@ it can run.
 **A key can also have settings in the server** (tuber after 0.21.0), set with
 `con-set` over [raw protocol](#concurrency-key-settings) since tuber-cli has no
 command for it yet: a `limit` that overrides every job's `:n`, up or down
-(`limit=0` pauses the key), and an `interval` in ms, the least time between
-starts of its jobs across every tube and worker, so `interval=500` is 2 a
-second. Jobs then name only the key (`con:shopify`). With `-b` a limit is
-kept over a restart (tuber after 0.23.0); an interval isn't.
+(`limit=0` pauses the key). Jobs then name only the key (`con:shopify`). With
+`-b` it's kept over a restart (tuber after 0.23.0). It takes an `interval`
+too, but that's deprecated: use `rate:`.
+
+**`con:` is how many run at once, `rate:` how often they start** (tuber after
+0.23.0; an older one answers the put `BAD_FORMAT`). `rate-set`, over
+[raw protocol](#rate-key-settings), gives a `rate:` key an interval in ms, the
+least time between starts of its jobs across every tube and worker, so
+`interval=500` is 2 a second. Until it has one, the key holds nothing back. A
+job can have both: `con:order-9 rate:shopify`. With `-b` the interval is kept
+over a restart.
 
 **An `aft:` job checks its group once**, when it is put (or when its delay is
 up). If the group has no pending jobs then, the job is released, and it stays
@@ -384,7 +392,7 @@ Specs: 5-field cron (`5 * * * *`, names like `MON-FRI`), optionally followed
 by an IANA zone (`0 2 * * * Australia/Melbourne`; default UTC) or prefixed
 `CRON_TZ=<zone>`; `@hourly`, `@daily`, `@weekly`, `@monthly`, `@yearly`; or
 `every 30s|10m|1h|1d [offset 5m]`, aligned to the epoch (`every 10m` fires at
-:00, :10, :20). Tags are `put`'s (`idp:`, `con:`, `grp:`, `aft:`), plus
+:00, :10, :20). Tags are `put`'s (`idp:`, `con:`, `grp:`, `aft:`, `rate:`), plus
 `catchup:<secs>`: after downtime, missed ticks fire **once** by default;
 `catchup:300` fires that one only if it's under 5 minutes stale, `catchup:0`
 never. Give recurring entries an `idp:` key so a fire is skipped while the last
@@ -541,28 +549,43 @@ worker heartbeating `600 … 600 … 598` has just learned its TTR is too tight.
 ### Concurrency key settings
 
 Not connection-scoped, so a one-shot `nc` works; tuber-cli has no command for
-them yet. `-` clears a setting, a setting not named stays as it is, and
-`interval` runs from 1 ms to a day (`0` = none).
+them yet. `-` clears a setting, and a setting not named stays as it is.
 
 ```bash
-printf 'con-set shopify limit=4 interval=500\r\n' | nc -w 1 localhost 11300
-# CON_SET limit=4 interval=500   (the values now in force)
+printf 'con-set shopify limit=4\r\n' | nc -w 1 localhost 11300
+# CON_SET limit=4 interval=0   (the values now in force)
 
-# Compare-and-set against the values in force, all or nothing: back off on a
-# 429 without ten workers each doubling it. `-` expects no setting, so an app
-# can send its defaults on every connect without undoing a hand-tuned value.
-con-set shopify interval=1000 if-interval=500\r\n   # CON_SET ... | CON_CHANGED limit=<n> interval=<ms> (nothing changed)
-con-set shopify limit=4 if-limit=-\r\n
-con-set shopify limit=0\r\n                         # pause: running jobs finish, none start
+# Compare-and-set against the values in force. `-` expects no setting, so an
+# app can send its defaults on every connect without undoing a hand-tuned value.
+con-set shopify limit=4 if-limit=-\r\n   # CON_SET ... | CON_CHANGED limit=<n> interval=<ms> (nothing changed)
+con-set shopify limit=0\r\n              # pause: running jobs finish, none start
 
 stats-con shopify\r\n   # OK <bytes> + YAML: limit, limit-set, interval, interval-left, running, ready
 list-cons\r\n           # OK <bytes> + YAML list of the keys with settings
 ```
 
-A key waiting out its interval is skipped like a full one: `reserve` hands out
-other jobs, `reserve-batch` gets at most one of its jobs per interval, and
-`reserve-job` on one answers `NOT_FOUND`. `reserve-meta` reports the key's
-`concurrency-limit` and `concurrency-interval` in force.
+`reserve-meta` reports the key's `concurrency-limit` in force.
+
+### Rate key settings
+
+`interval` runs from 1 ms to a day; `-` clears it, and `0` is refused.
+
+```bash
+printf 'rate-set shopify interval=500\r\n' | nc -w 1 localhost 11300
+# RATE_SET interval=500   (now in force; 0 = none)
+
+# Compare-and-set: back off on a 429 without ten workers each doubling it.
+rate-set shopify interval=1000 if-interval=500\r\n   # RATE_SET ... | RATE_CHANGED interval=<ms> (nothing changed)
+rate-set shopify interval=-\r\n                      # no limit
+
+stats-rate shopify\r\n   # OK <bytes> + YAML: interval, interval-left, ready
+list-rates\r\n           # OK <bytes> + YAML list of the keys with an interval
+```
+
+A key waiting out its interval is skipped: `reserve` hands out other jobs,
+`reserve-batch` gets at most one of its jobs per interval, and `reserve-job`
+on one answers `NOT_FOUND`. `reserve-meta` reports the job's `rate-key` and
+the `rate-interval` in force.
 
 ### Batch commands
 

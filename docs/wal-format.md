@@ -328,6 +328,7 @@ is 0.
 |------|--------------------------------|------|-------------------------------|
 | `1`  | `con-set`'s limit              | key  | limit (u32)                   |
 | `2`  | `pause-tube`                   | tube | length in seconds (u32), then when it ends (`time`, as in ScheduleSet) |
+| `3`  | `rate-set`'s interval          | key  | interval in ms (u32)          |
 
 A record supersedes every earlier one of the same kind and name. While its
 setting holds, until it's changed or cleared or the pause is over, it holds a
@@ -387,8 +388,13 @@ fields, up to the end of the payload:
 
 *Offsets relative to the field's start.
 
-None are defined yet, so a record with no fields is what v9 wrote. The two
-record types number their fields separately.
+The two record types number their fields separately. A FullJob's:
+
+| Id  | Field      | Value            |
+|-----|------------|------------------|
+| `1` | `rate:` key | the key, UTF-8  |
+
+StateChange has none yet. A record with no fields is what v9 wrote.
 
 - **A field is added without a version bump.** A reader skips an id it
   doesn't know. So an older v10 tuber starts on the directory but loses the
@@ -616,7 +622,7 @@ When the dead-to-live ratio across all WAL files reaches 2:1, the engine
 migrates jobs out of the oldest file into the current one (re-writing
 their FullJob records) at a rate of `ratio` jobs per tick, and the same
 number of live cooldowns (re-writing their Tombstone records), of `con:`
-limits and of pauses (re-writing their Setting records), and of schedule
+limits, `rate:` intervals and pauses (re-writing their Setting records), and of schedule
 owners with a record there (re-writing each owner's ScheduleSet, which
 carries its entries' last fires). This frees the oldest file for GC. Self-regulating: more waste = more migration.
 
@@ -650,7 +656,7 @@ This prevents multiple tuber instances from writing to the same WAL.
 | 7       | 12 bytes    | StateChange payload gains `change_epoch_secs` (u64), so a delayed job replays with its remaining delay. |
 | 8       | 12 bytes    | Tombstone (0x03) and IdMark (0x04) records. A cooldown no longer depends on its job's FullJob record surviving GC, and job ids never go backwards. Deletes write `expiry_epoch_secs = 0`. Startup on an older WAL needs `--migrate-wal`; an older tuber can't read v8 segments. |
 | 9       | 12 bytes    | ToastMark (0x05) records the TOAST recovery point, so startup tells a torn TOAST tail from corruption. FullJob body kind 0x02 carries the TOAST body's CRC32. ScheduleSet (0x06) and ScheduleFired (0x07) hold the recurring schedules, which were two files beside the WAL. Startup on an older WAL needs `--migrate-wal`. An older tuber sets a v9 newest segment aside as `.corrupt` and starts without it, and refuses an older one. The header's third word, `flags`, was still written as 0 and ignored on read. It later became the replication generation with no version change (see File Header). |
-| 10      | 12 bytes    | FullJob and StateChange can end in extension fields, which a reader that doesn't know them skips. Setting (0x08) records keep a `con:` key's limit and a tube's pause over a restart. Startup on an older WAL needs `--migrate-wal`. 0.21.0 to 0.23.0 refuse a v10 segment; older tubers take it for damage (below). |
+| 10      | 12 bytes    | FullJob and StateChange can end in extension fields, which a reader that doesn't know them skips. Setting (0x08) records keep a `con:` key's limit, a `rate:` key's interval and a tube's pause over a restart. Startup on an older WAL needs `--migrate-wal`. 0.21.0 to 0.23.0 refuse a v10 segment; older tubers take it for damage (below). |
 
 ## Compatibility
 

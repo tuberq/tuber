@@ -85,7 +85,7 @@ The beanstalkd primitives, intact:
 - **Peek** — inspect jobs without reserving them.
 - **Pause** — temporarily stop a tube from serving jobs. With `-b`, a restart doesn't unpause it.
 
-Plus tuber's extensions — see [Unique Jobs](#unique-jobs-idempotency), [Job Dependencies](#job-dependencies-fan-out--fan-in), [Concurrency Keys](#concurrency-keys), [Recurring Schedules](#recurring-schedules), [Weighted Reserve](#weighted-reserve), and [Batch Operations](#batch-operations).
+Plus tuber's extensions — see [Unique Jobs](#unique-jobs-idempotency), [Job Dependencies](#job-dependencies-fan-out--fan-in), [Concurrency Keys](#concurrency-keys), [Rate Keys](#rate-keys), [Recurring Schedules](#recurring-schedules), [Weighted Reserve](#weighted-reserve), and [Batch Operations](#batch-operations).
 
 ### Operations
 
@@ -307,18 +307,33 @@ If jobs sharing a key declare different limits, the strictest wins: the key's li
 
 #### Settings on the key
 
-`con-set` gives a key a limit, overriding every job's `:N` at once, up or down, and an interval: the least time, in milliseconds, between starts of its jobs, across every tube and worker. For scraping a site that allows 2 requests a second, 4 at a time:
+`con-set` gives a key a limit, overriding every job's `:N` at once, up or down:
 
 ```text
-con-set shopify limit=4 interval=500
-CON_SET limit=4 interval=500
+con-set shopify limit=4
+CON_SET limit=4 interval=0
 ```
 
-The jobs then name only the key (`con:shopify`). While the key waits out its interval, `reserve` hands out other jobs, and a parked reserve starts the moment the interval ends. `limit=0` pauses the key. `if-interval=<ms>` makes it a compare-and-set, so a worker that sees a 429 can back off without ten workers each doubling the interval. `stats-con <key>` and `list-cons` show the settings, and `reserve-meta` reports them on each job. With `-b` a limit is kept over a restart; **an interval isn't yet**, so have apps send theirs on connect with `if-interval=-`, which leaves a value tuned by hand alone. See [`docs/protocol.md`](docs/protocol.md#concurrency-key-commands).
+The jobs then name only the key (`con:shopify`). `limit=0` pauses the key. `stats-con <key>` and `list-cons` show the settings, and `reserve-meta` reports them on each job. With `-b` a limit is kept over a restart. `con-set` can also give the key an interval, but that's deprecated: use a [`rate:` key](#rate-keys). See [`docs/protocol.md`](docs/protocol.md#concurrency-key-commands).
 
 **A key is shared across tubes, so give it one limit everywhere.** A single plain `con:k` job, put from any tube or app, holds every `con:k` job to one at a time for as long as it's ready or reserved, including while its tube is paused.
 
 Burying or releasing-with-delay a job frees its concurrency slot immediately — the slot is only held while the job is reserved. Delayed jobs don't occupy a slot until they become ready and are reserved. Use `stats-job <id>` to check a job's current state if reserves are unexpectedly blocked.
+
+### Rate Keys
+
+`con:` is how many run at once; `rate:` is how often they start. Once `rate-set` gives a key an interval, its jobs start at least that many milliseconds apart, across every tube and worker. For a site that allows 2 requests a second:
+
+```text
+rate-set shopify interval=500
+RATE_SET interval=500
+put 0 0 30 7 rate:shopify
+payload
+```
+
+A job can have both, so two kinds of job that each work on an order can be kept from running on one order at once, `con:order-9`, and all of them paced by `rate:shopify`.
+
+While the key waits out its interval, `reserve` hands out other jobs, and a parked reserve starts the moment the interval ends. Until it has an interval, a key holds nothing back. `if-interval=<ms>` makes `rate-set` a compare-and-set, so a worker that sees a 429 can back off without ten workers each doubling the interval. `stats-rate <key>` and `list-rates` show the intervals, and `reserve-meta` reports them on each job. With `-b` an interval is kept over a restart. See [`docs/protocol.md`](docs/protocol.md#rate-key-commands).
 
 ### Recurring Schedules
 
@@ -372,7 +387,7 @@ goodbye
 → INSERTED 3
 ```
 
-Job lines take the same tags as `put` (`idp:`, `grp:`, `aft:`, `con:`), and
+Job lines take the same tags as `put` (`idp:`, `grp:`, `aft:`, `con:`, `rate:`), and
 the jobs go in as if sent one after another: an `idp:` key a later job repeats
 dedups against the earlier one.
 

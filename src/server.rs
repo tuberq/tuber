@@ -14,6 +14,7 @@ use crate::con::ConKeys;
 use crate::conn::{ConnState, ReserveMode, WatchedTube};
 use crate::job::{BodyId, BodyRef, Job, JobExt, JobState, URGENT_THRESHOLD};
 use crate::protocol::{self, BatchJob, Command, MAX_DELETE_BATCH, ReservedJob, Response};
+use crate::rate::RateKeys;
 use crate::tube::{Cooldown, Tube, TubeStats};
 use crate::wal::{
     IdpTombstone, RecordRef, StateChangeReason, StoredPause, StoredSetting, Wal, WalObserver,
@@ -588,6 +589,9 @@ struct ServerState {
     /// `set_job_state`, the reservations by `acquire_concurrency_key` and
     /// `release_concurrency_key`.
     cons: ConKeys,
+    /// Each `rate:` key's ready jobs, counted as `cons`'s limits are, and its
+    /// interval.
+    rates: RateKeys,
     /// Waiter replies that `process_queue` produced during the current engine
     /// step but must not be sent yet. In strict durability mode a `RESERVED`
     /// ack for a parked consumer has to wait for the same fsync as the write
@@ -719,6 +723,7 @@ impl ServerState {
             groups: HashMap::new(),
             group_waiters: HashMap::new(),
             cons: ConKeys::default(),
+            rates: RateKeys::default(),
             deferred_replies: Vec::new(),
             wal_failed: false,
             fd_budget,
@@ -786,9 +791,10 @@ impl ServerState {
     }
 
     /// Give back the room a burst left in the collections that grow with
-    /// jobs, tubes, groups and `con:` keys ([`crate::shrink`]): the job, tube
-    /// and group tables, the `con:` key table, the set of tubes reserves are
-    /// parked on, each tube's queues and indexes, and the TOAST index.
+    /// jobs, tubes, groups and keys ([`crate::shrink`]): the job, tube and
+    /// group tables, the `con:` and `rate:` key tables, the set of tubes
+    /// reserves are parked on, each tube's queues and indexes, and the TOAST
+    /// index.
     fn shrink_sparse_collections(&mut self) {
         use crate::shrink::shrink_if_sparse;
         shrink_if_sparse(&mut self.jobs);
@@ -796,6 +802,7 @@ impl ServerState {
         shrink_if_sparse(&mut self.groups);
         shrink_if_sparse(&mut self.group_waiters);
         self.cons.shrink_if_sparse();
+        self.rates.shrink_if_sparse();
         shrink_if_sparse(&mut self.waited_tubes);
         for tube in self.tubes.values_mut() {
             tube.shrink_if_sparse();
@@ -874,9 +881,7 @@ impl ServerState {
         self.total_job_bytes = self
             .total_job_bytes
             .saturating_add(Self::job_memory_cost(&job));
-        if Self::counts_con_limit(job.state) {
-            self.cons.count_declared(&job, true);
-        }
+        Self::count_keys(&mut self.cons, &mut self.rates, &job, true);
         self.jobs.insert(id, job);
     }
 
@@ -888,9 +893,7 @@ impl ServerState {
         self.total_job_bytes = self
             .total_job_bytes
             .saturating_sub(Self::job_memory_cost(&job));
-        if Self::counts_con_limit(job.state) {
-            self.cons.count_declared(&job, false);
-        }
+        Self::count_keys(&mut self.cons, &mut self.rates, &job, false);
         Some(job)
     }
 
@@ -901,15 +904,32 @@ impl ServerState {
         matches!(state, JobState::Ready | JobState::Reserved)
     }
 
-    /// Move a job in the map to `state`, counting its `con:` limit while
-    /// it's ready or reserved. Every state change of a job in the map goes
-    /// through here. A field-level helper, so callers holding a job borrow
-    /// can use it.
-    fn set_job_state(cons: &mut ConKeys, job: &mut Job, state: JobState) {
-        let counted = Self::counts_con_limit(job.state);
+    /// Count what a job in its state counts toward its keys (`add`), or stop
+    /// counting it: its `con:` limit while it's ready or reserved, and toward
+    /// its `rate:` key's ready jobs.
+    fn count_keys(cons: &mut ConKeys, rates: &mut RateKeys, job: &Job, add: bool) {
+        if Self::counts_con_limit(job.state) {
+            cons.count_declared(job, add);
+        }
+        if job.state == JobState::Ready {
+            rates.count_ready(job, add);
+        }
+    }
+
+    /// Move a job in the map to `state`, keeping its keys' counts. Every
+    /// state change of a job in the map goes through here. A field-level
+    /// helper, so callers holding a job borrow can use it.
+    fn set_job_state(cons: &mut ConKeys, rates: &mut RateKeys, job: &mut Job, state: JobState) {
+        let (counted, was_ready) = (
+            Self::counts_con_limit(job.state),
+            job.state == JobState::Ready,
+        );
         job.state = state;
         if Self::counts_con_limit(state) != counted {
             cons.count_declared(job, !counted);
+        }
+        if (state == JobState::Ready) != was_ready {
+            rates.count_ready(job, !was_ready);
         }
     }
 
@@ -931,9 +951,7 @@ impl ServerState {
             self.total_job_bytes = self
                 .total_job_bytes
                 .saturating_add(Self::job_memory_cost(job));
-            if Self::counts_con_limit(job.state) {
-                self.cons.count_declared(job, true);
-            }
+            Self::count_keys(&mut self.cons, &mut self.rates, job, true);
         }
         self.jobs = jobs;
         ids
@@ -1144,7 +1162,7 @@ impl ServerState {
                 self.release_concurrency_key(job_id);
                 let mut requeue = None;
                 if let Some(job) = self.jobs.get_mut(&job_id) {
-                    Self::set_job_state(&mut self.cons, job, JobState::Ready);
+                    Self::set_job_state(&mut self.cons, &mut self.rates, job, JobState::Ready);
                     job.reserver_id = None;
                     job.deadline_at = None;
                     job.disconnect_ct = job.disconnect_ct.saturating_add(1);
@@ -1360,6 +1378,20 @@ impl ServerState {
             .is_some_and(|(key, own)| self.cons.blocked(key, *own, now))
     }
 
+    /// Whether a job's `rate:` key is waiting out its interval at `now`,
+    /// which depends only on the key. See [`RateKeys::blocked`].
+    fn is_rate_blocked(&self, job_id: u64, now: Instant) -> bool {
+        self.jobs
+            .get(&job_id)
+            .and_then(|j| j.rate_key())
+            .is_some_and(|key| self.rates.blocked(key, now))
+    }
+
+    /// Whether either of a job's keys keeps it from being reserved at `now`.
+    fn is_key_blocked(&self, job_id: u64, now: Instant) -> bool {
+        self.is_concurrency_blocked(job_id, now) || self.is_rate_blocked(job_id, now)
+    }
+
     /// Count a reservation, made at `now`, of a job's `con:` key.
     fn acquire_concurrency_key(&mut self, job_id: u64, now: Instant) {
         if let Some((key, _)) = self.jobs.get(&job_id).and_then(|j| j.concurrency_key()) {
@@ -1396,8 +1428,10 @@ impl ServerState {
         #[cfg(test)]
         TUBES_LOOKED_AT.with(|n| n.set(n.get() + 1));
         let now = Instant::now();
-        tube.ready
-            .best_unblocked(|id| self.is_concurrency_blocked(id, now))
+        tube.ready.best_unblocked(
+            |id| self.is_concurrency_blocked(id, now),
+            |id| self.is_rate_blocked(id, now),
+        )
     }
 
     fn handle_command(&mut self, conn_id: u64, cmd: Command, body: Option<Vec<u8>>) -> Response {
@@ -1422,6 +1456,7 @@ impl ServerState {
                 group,
                 after_group,
                 concurrency_key,
+                rate_key,
             } => {
                 self.stats.op_ct[OP_PUT] += 1;
                 self.cmd_put(
@@ -1435,6 +1470,7 @@ impl ServerState {
                     group,
                     after_group,
                     concurrency_key,
+                    rate_key,
                 )
             }
             // Its jobs count as puts, each as it's tried, in cmd_put_batch.
@@ -1554,6 +1590,9 @@ impl ServerState {
             Command::ConSet(cs) => self.cmd_con_set(&cs),
             Command::StatsCon { key } => self.cmd_stats_con(&key),
             Command::ListCons => self.cmd_list_cons(),
+            Command::RateSet(rs) => self.cmd_rate_set(&rs),
+            Command::StatsRate { key } => self.cmd_stats_rate(&key),
+            Command::ListRates => self.cmd_list_rates(),
             Command::Stats => {
                 self.stats.op_ct[OP_STATS] += 1;
                 self.cmd_stats()
@@ -1611,6 +1650,7 @@ impl ServerState {
         group: Option<String>,
         after_group: Option<String>,
         concurrency_key: Option<(String, u32)>,
+        rate_key: Option<String>,
     ) -> Response {
         let tube_name = self
             .conns
@@ -1622,6 +1662,7 @@ impl ServerState {
             group,
             after_group,
             concurrency_key,
+            rate_key,
         };
         self.put_job(Some(conn_id), tube_name, pri, delay, ttr, body, ext)
     }
@@ -1743,14 +1784,14 @@ impl ServerState {
         resp
     }
 
-    /// Whether a parked reserve could take job `id` now: it's ready, and its
-    /// `con:` key, if it has one, isn't blocked. A put adds only its own job,
-    /// and a job's `:N` can only lower its key's limit (a limit setting
+    /// Whether a parked reserve could take job `id` now: it's ready, and
+    /// neither of its keys is blocked. A put adds only its own job, and a
+    /// job's `:N` can only lower its `con:` key's limit (a limit setting
     /// ignores it), so when this is false a put has given a parked reserve
     /// nothing new, and needn't walk the blocked keys to find that out.
     fn reservable_now(&self, id: u64) -> bool {
         self.jobs.get(&id).is_some_and(|j| j.state == JobState::Ready)
-            && !self.is_concurrency_blocked(id, Instant::now())
+            && !self.is_key_blocked(id, Instant::now())
     }
 
     /// `put-batch`: each job through [`ServerState::add_job`] in order,
@@ -1928,10 +1969,7 @@ impl ServerState {
                 crate::job::should_externalize(body.len(), self.body_store.is_some());
             let est_size = crate::wal::estimate_full_job_size_raw(
                 tube_name,
-                ext.idempotency_key.as_ref().map(|(k, _)| k.as_str()),
-                ext.group.as_deref(),
-                ext.after_group.as_deref(),
-                ext.concurrency_key.as_ref().map(|(k, _)| k.as_str()),
+                &ext,
                 body.len(),
                 will_externalize,
             );
@@ -2145,8 +2183,8 @@ impl ServerState {
             return Response::NotFound;
         }
 
-        // Check concurrency constraint
-        if self.is_concurrency_blocked(id, Instant::now()) {
+        // Check its con: and rate: keys
+        if self.is_key_blocked(id, Instant::now()) {
             return Response::NotFound;
         }
 
@@ -2232,7 +2270,7 @@ impl ServerState {
 
         // Move to buried.
         if let Some(job) = self.jobs.get_mut(&job_id) {
-            Self::set_job_state(&mut self.cons, job, JobState::Buried);
+            Self::set_job_state(&mut self.cons, &mut self.rates, job, JobState::Buried);
             job.reserver_id = None;
             job.reserved_at = None;
             job.deadline_at = None;
@@ -2310,7 +2348,7 @@ impl ServerState {
             Some(job) => {
                 let tube_name = job.tube_name.clone();
                 let created_at = job.created_at;
-                Self::set_job_state(&mut self.cons, job, JobState::Reserved);
+                Self::set_job_state(&mut self.cons, &mut self.rates, job, JobState::Reserved);
                 job.reserver_id = Some(conn_id);
                 job.reserved_at = Some(now);
                 job.deadline_at = Some(now + job.ttr);
@@ -2320,6 +2358,9 @@ impl ServerState {
             None => return Response::NotFound,
         };
         self.acquire_concurrency_key(job_id, now);
+        if let Some(key) = self.jobs.get(&job_id).and_then(|j| j.rate_key()) {
+            self.rates.start(key, now);
+        }
         if let Some(tube) = self.tubes.get_mut(&*tube_name) {
             tube.stat.reserved_ct += 1;
             tube.stat.total_reserve_ct += 1;
@@ -2359,7 +2400,7 @@ impl ServerState {
         let meta = if wants_meta {
             self.jobs
                 .get(&job_id)
-                .map(|job| job.reserve_meta(now, self.con_in_force(job)))
+                .map(|job| job.reserve_meta(now, self.con_in_force(job), self.rate_in_force(job)))
         } else {
             None
         };
@@ -2874,7 +2915,7 @@ impl ServerState {
         if delay > 0 {
             let deadline = Instant::now() + Duration::from_secs(delay as u64);
             if let Some(job) = self.jobs.get_mut(&id) {
-                Self::set_job_state(&mut self.cons, job, JobState::Delayed);
+                Self::set_job_state(&mut self.cons, &mut self.rates, job, JobState::Delayed);
                 job.deadline_at = Some(deadline);
             }
             if let Some(tube) = self.tubes.get_mut(&*tube_name) {
@@ -2882,7 +2923,7 @@ impl ServerState {
             }
         } else {
             if let Some(job) = self.jobs.get_mut(&id) {
-                Self::set_job_state(&mut self.cons, job, JobState::Ready);
+                Self::set_job_state(&mut self.cons, &mut self.rates, job, JobState::Ready);
                 job.deadline_at = None;
                 if let Some(tube) = self.tubes.get_mut(&*tube_name) {
                     tube.ready.insert(job);
@@ -2941,7 +2982,7 @@ impl ServerState {
 
         if let Some(job) = self.jobs.get_mut(&id) {
             job.priority = pri;
-            Self::set_job_state(&mut self.cons, job, JobState::Buried);
+            Self::set_job_state(&mut self.cons, &mut self.rates, job, JobState::Buried);
             job.reserver_id = None;
             job.reserved_at = None;
             job.deadline_at = None;
@@ -3195,7 +3236,7 @@ impl ServerState {
 
             // Re-enqueue as ready
             if let Some(job) = self.jobs.get_mut(&job_id) {
-                Self::set_job_state(&mut self.cons, job, JobState::Ready);
+                Self::set_job_state(&mut self.cons, &mut self.rates, job, JobState::Ready);
                 job.deadline_at = None;
                 job.kick_ct += 1;
                 let key = job.ready_key();
@@ -3247,7 +3288,7 @@ impl ServerState {
                 }
 
                 if let Some(job) = self.jobs.get_mut(&job_id) {
-                    Self::set_job_state(&mut self.cons, job, JobState::Ready);
+                    Self::set_job_state(&mut self.cons, &mut self.rates, job, JobState::Ready);
                     job.deadline_at = None;
                     job.kick_ct += 1;
                     let key = job.ready_key();
@@ -3323,7 +3364,7 @@ impl ServerState {
         }
 
         if let Some(job) = self.jobs.get_mut(&id) {
-            Self::set_job_state(&mut self.cons, job, JobState::Ready);
+            Self::set_job_state(&mut self.cons, &mut self.rates, job, JobState::Ready);
             job.deadline_at = None;
             job.kick_ct += 1;
             let key = job.ready_key();
@@ -3468,7 +3509,9 @@ impl ServerState {
              after-group: {}\n\
              concurrency-key: {}\n\
              concurrency-limit: {}\n\
-             concurrency-interval: {}\n",
+             concurrency-interval: {}\n\
+             rate-key: {}\n\
+             rate-interval: {}\n",
             job.id,
             Quoted(&job.tube_name),
             job.state.as_str(),
@@ -3494,6 +3537,8 @@ impl ServerState {
             Quoted(job.concurrency_key().map(|(k, _)| k.as_str()).unwrap_or("")),
             con_limit,
             con_interval.as_millis(),
+            Quoted(job.rate_key().map(String::as_str).unwrap_or("")),
+            self.rate_in_force(job).as_millis(),
         );
         Response::Ok(yaml.into_bytes())
     }
@@ -4215,7 +4260,7 @@ impl ServerState {
                 && job.state == JobState::Delayed
                 && job.deadline_at.is_none()
             {
-                Self::set_job_state(&mut self.cons, job, JobState::Ready);
+                Self::set_job_state(&mut self.cons, &mut self.rates, job, JobState::Ready);
                 promoted = Some((job.tube_name.clone(), job.ready_key()));
             }
             if let Some((tn, key)) = promoted {
@@ -5840,12 +5885,12 @@ async fn serve(listener: TcpListener, mut state: ServerState, max_job_size: u32)
     //     contract as pre-Phase-8.
     let engine_handle = tokio::spawn(async move {
         let mut tick_interval = tokio::time::interval(tick_period);
-        // Wakes the engine when a `con:` key's interval ends while a reserve
-        // is parked (`next_con_wake`). One timer, moved only when the soonest
-        // wake changes, not a new one per message.
-        let con_timer = tokio::time::sleep(Duration::ZERO);
-        tokio::pin!(con_timer);
-        let mut con_timer_at: Option<Instant> = None;
+        // Wakes the engine when a `con:` or `rate:` key's interval ends while
+        // a reserve is parked (`next_key_wake`). One timer, moved only when
+        // the soonest wake changes, not a new one per message.
+        let key_timer = tokio::time::sleep(Duration::ZERO);
+        tokio::pin!(key_timer);
+        let mut key_timer_at: Option<Instant> = None;
         let mut sigusr1 =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())
                 .expect("failed to register SIGUSR1 handler");
@@ -5853,12 +5898,12 @@ async fn serve(listener: TcpListener, mut state: ServerState, max_job_size: u32)
             Vec::with_capacity(MAX_BATCH);
 
         loop {
-            let wake = state.next_con_wake();
-            if wake != con_timer_at {
+            let wake = state.next_key_wake();
+            if wake != key_timer_at {
                 if let Some(at) = wake {
-                    con_timer.as_mut().reset(tokio::time::Instant::from_std(at));
+                    key_timer.as_mut().reset(tokio::time::Instant::from_std(at));
                 }
-                con_timer_at = wake;
+                key_timer_at = wake;
             }
             tokio::select! {
                 msg = engine_rx.recv() => {
@@ -5937,11 +5982,11 @@ async fn serve(listener: TcpListener, mut state: ServerState, max_job_size: u32)
                         let _ = state.sync_wal();
                     }
                 }
-                _ = &mut con_timer, if con_timer_at.is_some() => {
+                _ = &mut key_timer, if key_timer_at.is_some() => {
                     // A finished timer stays ready: disarm it until the loop
                     // sets the next wake.
-                    con_timer_at = None;
-                    state.con_wake();
+                    key_timer_at = None;
+                    state.key_wake();
                     send_deferred_replies(&mut state);
                 }
                 _ = sigusr1.recv() => {
@@ -6781,6 +6826,7 @@ async fn handle_connection(
 }
 
 mod cons;
+mod rates;
 mod schedules;
 mod tick;
 

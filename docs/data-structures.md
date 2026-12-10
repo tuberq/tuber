@@ -57,16 +57,25 @@ HashMap instead, which is cleaner.
 
 ## ReadyQueue
 
-A tube's ready jobs. Untagged jobs sit in one `IndexHeap`. Jobs with a `con:`
-key sit in a `BTreeSet` ordered by key and then `(priority, job_id)`, and each
-key's best job also sits in a second `IndexHeap`, `heads`. Whether a key is
-blocked depends only on the key (its reservations against its limit, and its
-interval), so a reserve walks `heads` best-first and passes one entry per
-blocked key, never a key's whole backlog. `heads` keeps blocked keys too: a
-key's slots are shared by every tube, so checking at reserve time spares each
-tube from tracking them. A key paused with `limit=0`, or waiting out an
-interval, is blocked with nothing running, so those can outnumber the jobs in
-flight; each costs a reserve about 90 ns.
+A tube's ready jobs. Those with neither a `con:` nor a `rate:` key sit in one
+`IndexHeap`. The rest sit in a `BTreeSet`, `keyed`, ordered by `rate:` key (or
+none), then `con:` key (or none), then `(priority, job_id)`, so each pair of
+keys' jobs are one range. Two more `BTreeSet`s hold the best jobs: `con_heads`
+each pair's, ordered by `rate:` key and then `(priority, job_id)`, and
+`rate_heads` each `rate:` key's, and that of the jobs without one.
+
+Whether a key is blocked depends only on the key (a `con:` key's reservations
+against its limit, and either's interval). So a reserve walks `rate_heads`
+best-first, passing a blocked `rate:` key in one step; walks the `con_heads`
+of one that isn't, passing a blocked `con:` key in one step; and stops when
+the next head is behind the best job found. It never walks a key's backlog.
+`rate:` comes first because there may be a `con:` key per order: the other way
+round, one blocked `rate:` key would be met once per order.
+
+The heads include blocked keys': a key is shared by every tube, so checking at
+reserve time spares each tube from tracking it. A key paused with `limit=0`,
+or waiting out an interval, is blocked with nothing running, so those can
+outnumber the jobs in flight; each costs a reserve about 70 ns.
 
 ## ConKeys
 
@@ -82,6 +91,13 @@ engine's timer. A reserve on a key with an interval pushes its next start, and
 a `con-set` pushes the key's moved one; an entry left stale costs one pass over
 the parked reserves when it comes due. Once the heap holds more than twice the
 keys with settings, it's rebuilt from the keys' next starts.
+
+## RateKeys
+
+Every `rate:` key with a ready job or an interval, one `RateKey` each in a
+`HashMap`, as `ConKeys` is for `con:` keys, with its own `BinaryHeap` of
+interval ends. An entry holds the key's count of ready jobs, its `rate-set`
+interval, and while it has one, the time of its last reserve.
 
 ## Tube
 

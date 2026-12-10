@@ -40,7 +40,7 @@ impl ServerState {
                         }
                     } else if let Some(job) = self.jobs.get_mut(&job_id) {
                         let released_by_group = job.after_group().is_some() && job.reserve_ct == 0;
-                        Self::set_job_state(&mut self.cons, job, JobState::Ready);
+                        Self::set_job_state(&mut self.cons, &mut self.rates, job, JobState::Ready);
                         job.deadline_at = None;
                         let key = job.ready_key();
                         if let Some(tube) = self.tubes.get_mut(tube_name) {
@@ -119,7 +119,7 @@ impl ServerState {
                 let mut requeue = None;
                 if let Some(job) = self.jobs.get_mut(&job_id) {
                     job.timeout_ct += 1;
-                    Self::set_job_state(&mut self.cons, job, JobState::Ready);
+                    Self::set_job_state(&mut self.cons, &mut self.rates, job, JobState::Ready);
                     job.reserver_id = None;
                     job.reserved_at = None;
                     job.deadline_at = None;
@@ -195,6 +195,7 @@ impl ServerState {
         // Drop the interval wakes that came due with no reserve parked to
         // take them; this pass serves any that are.
         self.cons.take_due(now);
+        self.rates.take_due(now);
 
         // Try to fulfill remaining waiters with newly ready jobs
         self.process_queue();
@@ -315,13 +316,20 @@ impl ServerState {
                 }
             }
 
-            // And settings: con: limits and tube pauses.
+            // And settings: con: limits, rate: intervals and tube pauses.
             let in_target = |r: Option<RecordRef>| r.is_some_and(|r| r.seq == target_seq);
             let limits: Vec<(String, Option<RecordRef>)> = self
                 .cons
                 .iter()
                 .filter(|(_, k)| in_target(k.limit_record))
                 .map(|(key, k)| (key.clone(), k.limit_record))
+                .take(count)
+                .collect();
+            let intervals: Vec<(String, Option<RecordRef>)> = self
+                .rates
+                .iter()
+                .filter(|(_, k)| in_target(k.record))
+                .map(|(key, k)| (key.clone(), k.record))
                 .take(count)
                 .collect();
             let pauses: Vec<String> = self
@@ -334,6 +342,11 @@ impl ServerState {
             let op = "compaction setting write";
             for (key, record) in limits {
                 self.record_con_limit(op, &key, record);
+                let Some(wal) = self.wal.as_mut() else { break };
+                wal.record_migration();
+            }
+            for (key, record) in intervals {
+                self.record_rate_interval(op, &key, record);
                 let Some(wal) = self.wal.as_mut() else { break };
                 wal.record_migration();
             }
@@ -365,7 +378,8 @@ impl ServerState {
         }
     }
 
-    /// Restore the settings a WAL replay found: `con:` limits and pauses.
+    /// Restore the settings a WAL replay found: `con:` limits, `rate:`
+    /// intervals and pauses.
     pub(super) fn restore_settings(&mut self, settings: Vec<(StoredSetting, RecordRef)>) {
         for (setting, record) in settings {
             match setting {
@@ -373,6 +387,10 @@ impl ServerState {
                     key,
                     limit: Some(limit),
                 } => self.cons.restore_limit(key, limit, record),
+                StoredSetting::RateInterval {
+                    key,
+                    interval: Some(interval),
+                } => self.rates.restore(key, interval, record),
                 StoredSetting::TubePause {
                     tube: tube_name,
                     pause: Some(pause),
@@ -388,6 +406,7 @@ impl ServerState {
                 }
                 // Replay returns none of these.
                 StoredSetting::ConLimit { limit: None, .. }
+                | StoredSetting::RateInterval { interval: None, .. }
                 | StoredSetting::TubePause { pause: None, .. }
                 | StoredSetting::Unknown => {}
             }

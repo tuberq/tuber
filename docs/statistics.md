@@ -241,6 +241,8 @@ Returns per-job statistics in YAML format.
 | `concurrency-key` | Concurrency key (empty if none) |
 | `concurrency-limit` | The key's limit in force: its `con-set` limit, or else the smallest `:N` declared by its ready and reserved jobs and this one (0 if no key) |
 | `concurrency-interval` | The key's `con-set` interval in ms (0 if none, or no key) |
+| `rate-key` | Rate key (empty if none) |
+| `rate-interval` | The rate key's `rate-set` interval in ms (0 if none, or no key) |
 | `file` | WAL file sequence number (0 if no WAL) |
 
 ## Group Stats (`stats-group <name>`)
@@ -292,6 +294,18 @@ or reserved jobs. Times are in milliseconds, as `con-set` takes them.
 | `running` | The key's reserved jobs |
 | `ready` | The key's ready jobs, in any tube |
 
+## Rate Key Stats (`stats-rate <key>`)
+
+One `rate:` key, in YAML. `NOT_FOUND` for a key with no interval and no ready
+jobs. Times are in milliseconds, as `rate-set` takes them.
+
+| Field | Description |
+|---|---|
+| `key` | The key |
+| `interval` | The `rate-set` interval (0 if none) |
+| `interval-left` | Until the interval lets another job start (0 if it can now) |
+| `ready` | The key's ready jobs, in any tube |
+
 ## Schedule Stats (`stats-schedule <owner> <name>`)
 
 One recurring schedule entry, in YAML. `NOT_FOUND` if the owner has no
@@ -305,7 +319,7 @@ none yet. Counters live in memory and restart from 0 with the server;
 | `owner`, `name` | The entry's identity |
 | `spec` | The schedule as the app wrote it |
 | `tube`, `pri`, `delay`, `ttr` | What each fire puts |
-| `tags` | `idp:`/`grp:`/`aft:`/`con:` tags each fire carries |
+| `tags` | `idp:`/`grp:`/`aft:`/`con:`/`rate:` tags each fire carries |
 | `catchup` | What a missed tick does: `once`, `once within <n>s` (`catchup:<n>`), or `never` (`catchup:0`) |
 | `synced-at` | When this definition took effect: added, or last changed |
 | `next-fire`, `next-fire-2`, `next-fire-3` | The next three fires. The quickest way to check tuber read a zone the way it was meant |
@@ -388,6 +402,13 @@ named only by jobs are left out, since there may be one per user:
 | `tuber_con_interval_seconds{key="..."}` | The interval between starts (0 for none) |
 | `tuber_con_running_jobs{key="..."}` | Reserved jobs |
 | `tuber_con_ready_jobs{key="..."}` | Ready jobs |
+
+For each `rate:` key with an interval (`list-rates`), likewise:
+
+| Metric | Description |
+|---|---|
+| `tuber_rate_interval_seconds{key="..."}` | The interval between starts |
+| `tuber_rate_ready_jobs{key="..."}` | Ready jobs |
 
 ### Per-schedule metrics
 

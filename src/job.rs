@@ -173,7 +173,7 @@ impl JobState {
     }
 }
 
-/// Extension keys carried by `idp:`/`grp:`/`aft:`/`con:` put tags. Most
+/// Extension keys carried by `idp:`/`grp:`/`aft:`/`con:`/`rate:` put tags. Most
 /// jobs have none, so `Job` holds these behind `Option<Box<JobExt>>` —
 /// see the field comment there. Allocate only when a tag is present.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -182,6 +182,7 @@ pub struct JobExt {
     pub group: Option<String>,
     pub after_group: Option<String>,
     pub concurrency_key: Option<(String, u32)>,
+    pub rate_key: Option<String>,
 }
 
 /// The tags as a put line would carry them, defaults left out.
@@ -209,6 +210,9 @@ impl std::fmt::Display for JobExt {
             Some((key, limit)) => tag(f, format_args!("con:{key}:{limit}"))?,
             None => {}
         }
+        if let Some(key) = &self.rate_key {
+            tag(f, format_args!("rate:{key}"))?;
+        }
         Ok(())
     }
 }
@@ -220,6 +224,7 @@ impl JobExt {
             && self.group.is_none()
             && self.after_group.is_none()
             && self.concurrency_key.is_none()
+            && self.rate_key.is_none()
     }
 }
 
@@ -238,7 +243,7 @@ pub struct Job {
     pub tube_name: Arc<str>,
 
     // Future feature extension fields
-    /// Rarely-used extension keys (`idp:`/`grp:`/`aft:`/`con:` put tags),
+    /// Rarely-used extension keys (`idp:`/`grp:`/`aft:`/`con:`/`rate:` put tags),
     /// boxed so the common untagged job pays 8 bytes instead of 112.
     /// `Job` lives by value in the server's job table, so its inline size
     /// multiplies across every slot (including empty ones); keep cold,
@@ -339,7 +344,7 @@ impl Job {
     /// added here must keep to that. `con` is the job's `con:` limit and
     /// interval in force (`ServerState::con_in_force`), which the key's
     /// settings decide, not the job.
-    pub fn reserve_meta(&self, now: Instant, con: (u32, Duration)) -> String {
+    pub fn reserve_meta(&self, now: Instant, con: (u32, Duration), rate: Duration) -> String {
         use std::fmt::Write;
         let mut meta = String::with_capacity(128);
         let _ = write!(
@@ -375,6 +380,9 @@ impl Job {
                 interval.as_millis()
             );
         }
+        if let Some(key) = self.rate_key() {
+            let _ = write!(meta, " rate-key={key} rate-interval={}", rate.as_millis());
+        }
         meta
     }
 
@@ -394,6 +402,10 @@ impl Job {
 
     pub fn concurrency_key(&self) -> Option<&(String, u32)> {
         self.ext.as_ref().and_then(|e| e.concurrency_key.as_ref())
+    }
+
+    pub fn rate_key(&self) -> Option<&String> {
+        self.ext.as_ref().and_then(|e| e.rate_key.as_ref())
     }
 
     /// Mutable access to the extension keys, allocating the box on first

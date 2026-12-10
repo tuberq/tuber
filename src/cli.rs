@@ -295,6 +295,10 @@ enum Commands {
         #[arg(short = 'c', long)]
         con: Option<String>,
 
+        /// Rate key (its jobs start no more often than its rate-set interval)
+        #[arg(long)]
+        rate: Option<String>,
+
         /// Server address [host][:port] [default: $TUBER_URL, $TUBER_ADDR,
         /// $BEANSTALKD_URL, then localhost:11300]
         #[arg(short = 'a', long)]
@@ -552,13 +556,14 @@ where
             grp,
             aft,
             con,
+            rate,
             addr,
         } => {
             let addr = server_addr(addr);
-            if let Err(e) =
-                crate::cmd_put::run(&addr, &tube, priority, delay, ttr, body, idp, grp, aft, con)
-                    .await
-            {
+            let put = crate::cmd_put::run(
+                &addr, &tube, priority, delay, ttr, body, idp, grp, aft, con, rate,
+            );
+            if let Err(e) = put.await {
                 crate::errln!("error: {e}");
                 std::process::exit(1);
             }

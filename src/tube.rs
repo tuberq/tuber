@@ -1,5 +1,4 @@
-use std::cmp::Reverse;
-use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -154,135 +153,128 @@ impl TubeStats {
     }
 }
 
-/// A tube's ready jobs, filed so a reserve can step past a blocked `con:` key
-/// in one move instead of one job at a time.
+/// A ready job's keys: its `rate:` key, and its `con:` key.
+type KeyPair = (Option<Arc<str>>, Option<Arc<str>>);
+
+/// A tube's ready jobs, filed so a reserve can step past a blocked `con:` or
+/// `rate:` key in one move instead of one job at a time.
 ///
-/// Jobs without a key sit in `free`. Jobs with one sit in `keyed`, grouped by
-/// key, and each key's best job also sits in `heads`. Whether a key is blocked
-/// depends only on the key (its reservations against its limit, and its
-/// interval), so when a key's head is blocked, every job behind it is too. A
-/// reserve walks `heads` rather than jobs, and so passes at most one entry per
-/// blocked key, however deep any one key's backlog grows.
+/// Jobs with neither key sit in `free`. The rest sit in `keyed`, grouped by
+/// `rate:` key and within that by `con:` key, jobs with no `rate:` key being
+/// one more group. Each pair of keys' best job also sits in `con_heads`, and
+/// each group's in `rate_heads`.
 ///
-/// A key is blocked while it holds as many reservations as its limit allows,
-/// which is bounded by the jobs in flight, except for a key paused with
-/// `limit=0`, or while it waits out an interval (`con-set`). A paused key, or
-/// one with an interval, is blocked with nothing running: an interval key
-/// most of the time. Those are bounded by the keys with settings
-/// (`con::MAX_SETTINGS`).
+/// Whether a key is blocked depends only on the key (a `con:` key's
+/// reservations against its limit, and either's interval), so when its best
+/// job is blocked, every job behind it is too. A reserve walks the heads
+/// rather than jobs: it passes one entry per blocked `rate:` key, whatever
+/// `con:` keys its jobs have, and one per blocked `con:` key in each group
+/// that isn't blocked, however deep any backlog grows.
 ///
-/// `heads` keeps blocked keys as well as unblocked ones. A key's slots are
+/// Not the other way round, `con:` first, nor by the pair alone: there may be
+/// a `con:` key per order, so a blocked `rate:` key would be met once per
+/// order, and a key with an interval is blocked most of the time.
+///
+/// A `con:` key is blocked while it holds as many reservations as its limit
+/// allows, which is bounded by the jobs in flight, except for a key paused
+/// with `limit=0`, or while it waits out an interval (`con-set`). Those, and
+/// `rate:` keys waiting out theirs, are blocked with nothing running, and
+/// bounded by the keys with settings (`con::MAX_SETTINGS`).
+///
+/// The heads include blocked keys' as well as unblocked ones'. A key is
 /// shared by every tube, so holding only unblocked heads would mean updating
-/// each tube with that key's jobs whenever a slot filled or freed; checking at
+/// each tube with that key's jobs whenever it blocked or freed; checking at
 /// reserve time keeps the queue self-contained.
 #[derive(Debug, Default)]
 pub struct ReadyQueue {
-    /// Ready jobs without a `con:` key.
+    /// Ready jobs with neither key.
     free: IndexHeap<ReadyKey>,
-    /// Ready jobs with a `con:` key, ordered by key and then ready key, so
-    /// each key's jobs are one range with its best job first.
-    keyed: BTreeSet<(Arc<str>, ReadyKey)>,
+    /// Ready jobs with a key, ordered by their keys and then ready key, so
+    /// each pair of keys' jobs are one range with its best job first. A
+    /// pair's jobs share one allocation of each key's name.
+    keyed: BTreeSet<(KeyPair, ReadyKey)>,
     /// Each keyed job's entry in `keyed`, so a job can be removed by id.
-    key_of: HashMap<u64, (Arc<str>, ReadyKey)>,
-    /// One allocation per key in `keyed`, shared by all of that key's jobs.
-    keys: HashSet<Arc<str>>,
-    /// The best job of each key in `keyed`, whether the key is blocked or not.
-    heads: IndexHeap<ReadyKey>,
+    entry_of: HashMap<u64, (KeyPair, ReadyKey)>,
+    /// The best job of each pair of keys, ordered by its `rate:` key, or none,
+    /// and then ready key.
+    con_heads: BTreeSet<(Option<Arc<str>>, ReadyKey)>,
+    /// The best job of each `rate:` key, and of the jobs without one.
+    rate_heads: BTreeSet<ReadyKey>,
 }
 
 impl ReadyQueue {
     pub fn len(&self) -> usize {
-        self.free.len() + self.key_of.len()
+        self.free.len() + self.entry_of.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.free.is_empty() && self.key_of.is_empty()
+        self.free.is_empty() && self.entry_of.is_empty()
     }
 
-    /// Give back the room a burst left behind ([`crate::shrink`]).
+    /// Give back the room a burst left behind ([`crate::shrink`]). The sets
+    /// free theirs as they empty.
     pub fn shrink_if_sparse(&mut self) {
         self.free.shrink_if_sparse();
-        self.heads.shrink_if_sparse();
-        crate::shrink::shrink_if_sparse(&mut self.key_of);
-        crate::shrink::shrink_if_sparse(&mut self.keys);
+        crate::shrink::shrink_if_sparse(&mut self.entry_of);
     }
 
     /// Entries the queue's largest part has room for without growing.
     #[cfg(test)]
     pub fn capacity(&self) -> usize {
-        [self.free.capacity(), self.heads.capacity(), self.key_of.capacity(), self.keys.capacity()]
-            .into_iter()
-            .max()
-            .unwrap()
+        self.free.capacity().max(self.entry_of.capacity())
     }
 
     /// Every job in the queue, in no particular order.
     pub fn ids(&self) -> Vec<u64> {
         let mut ids = self.free.ids();
-        ids.extend(self.key_of.keys());
+        ids.extend(self.entry_of.keys());
         ids
     }
 
     /// The best ready job, blocked or not: what `peek-ready` shows.
     pub fn peek(&self) -> Option<(ReadyKey, u64)> {
-        self.free
-            .peek()
-            .into_iter()
-            .chain(self.heads.peek())
-            .copied()
-            .min()
+        let keyed = self.rate_heads.first().map(|&rk| (rk, rk.1));
+        self.free.peek().copied().into_iter().chain(keyed).min()
     }
 
-    /// Queue `job` under its ready key, filed by its `con:` key if it has
-    /// one. A job already queued is left where it is.
+    /// Queue `job` under its ready key, filed by its `con:` and `rate:` keys
+    /// if it has any. A job already queued is left where it is.
     pub fn insert(&mut self, job: &Job) {
         let (rk, id) = (job.ready_key(), job.id);
-        let Some((con, _)) = job.concurrency_key() else {
-            if !self.key_of.contains_key(&id) {
-                self.free.insert(rk, id);
-            }
-            return;
-        };
-        if self.free.contains(id) || self.key_of.contains_key(&id) {
+        let con = job.concurrency_key().map(|(key, _)| key.as_str());
+        let rate = job.rate_key().map(String::as_str);
+        if self.entry_of.contains_key(&id) {
             return;
         }
-        let key = match self.keys.get(con.as_str()) {
-            Some(key) => key.clone(),
-            None => {
-                let key: Arc<str> = Arc::from(con.as_str());
-                self.keys.insert(key.clone());
-                key
-            }
-        };
-        match self.head_of(&key) {
-            Some(head) if head < rk => {}
-            Some(head) => {
-                self.heads.remove_by_id(head.1);
-                self.heads.insert(rk, id);
-            }
-            None => {
-                self.heads.insert(rk, id);
-            }
+        if con.is_none() && rate.is_none() {
+            self.free.insert(rk, id);
+            return;
         }
-        self.keyed.insert((key.clone(), rk));
-        self.key_of.insert(id, (key, rk));
+        if self.free.contains(id) {
+            return;
+        }
+        let pair: KeyPair = (rate.map(Arc::from), con.map(Arc::from));
+        let (pair, head) = match self.head_of(&pair) {
+            Some((shared, head)) => (shared.clone(), Some(*head)),
+            None => (pair, None),
+        };
+        if head.is_none_or(|head| rk < head) {
+            self.move_head(&pair.0, head, Some(rk));
+        }
+        self.keyed.insert((pair.clone(), rk));
+        self.entry_of.insert(id, (pair, rk));
     }
 
     pub fn remove_by_id(&mut self, id: u64) -> Option<(ReadyKey, u64)> {
         if let Some(entry) = self.free.remove_by_id(id) {
             return Some(entry);
         }
-        let (key, rk) = self.key_of.remove(&id)?;
-        self.keyed.remove(&(key.clone(), rk));
-        if self.heads.remove_by_id(id).is_some() {
-            match self.head_of(&key) {
-                Some(next) => {
-                    self.heads.insert(next, next.1);
-                }
-                None => {
-                    self.keys.remove(&key);
-                }
-            }
+        let entry = self.entry_of.remove(&id)?;
+        self.keyed.remove(&entry);
+        let (pair, rk) = entry;
+        if self.con_heads.contains(&(pair.0.clone(), rk)) {
+            let next = self.head_of(&pair).map(|&(_, rk)| rk);
+            self.move_head(&pair.0, Some(rk), next);
         }
         Some((rk, id))
     }
@@ -291,82 +283,98 @@ impl ReadyQueue {
         *self = Self::default();
     }
 
-    /// The best job whose `con:` key, if any, isn't blocked. `is_blocked` is
-    /// asked about the head of each key in turn, best first, until one is
-    /// free or the best untagged job comes ahead of the rest.
-    pub fn best_unblocked(&self, is_blocked: impl Fn(u64) -> bool) -> Option<(ReadyKey, u64)> {
-        let free = self.free.peek().copied();
-        let heads = self.heads.entries();
-        let Some(&top) = heads.first() else {
-            return free;
-        };
-        if free.is_some_and(|f| f < top) {
-            return free;
-        }
-        if !is_blocked(top.1) {
-            return Some(top);
-        }
-
-        // Best-first walk of the heads heap: an entry's children are the only
-        // candidates for next best that aren't already pending.
-        let mut pending: BinaryHeap<Reverse<((ReadyKey, u64), usize)>> = BinaryHeap::new();
-        let push_children = |pending: &mut BinaryHeap<_>, idx: usize| {
-            for child in [idx * 2 + 1, idx * 2 + 2] {
-                if let Some(&entry) = heads.get(child) {
-                    pending.push(Reverse((entry, child)));
-                }
-            }
-        };
-        push_children(&mut pending, 0);
-        while let Some(Reverse((entry, idx))) = pending.pop() {
-            if free.is_some_and(|f| f < entry) {
+    /// The best job that neither of its keys blocks. `con_blocked` and
+    /// `rate_blocked` are asked about the key of the job given, and only
+    /// about the heads ahead of the best job found so far.
+    pub fn best_unblocked(
+        &self,
+        con_blocked: impl Fn(u64) -> bool,
+        rate_blocked: impl Fn(u64) -> bool,
+    ) -> Option<(ReadyKey, u64)> {
+        let mut best = self.free.peek().map(|&(rk, _)| rk);
+        let ahead = |rk: ReadyKey, best: Option<ReadyKey>| best.is_none_or(|b| rk < b);
+        for &head in &self.rate_heads {
+            if !ahead(head, best) {
                 break;
             }
-            if !is_blocked(entry.1) {
-                return Some(entry);
+            if rate_blocked(head.1) {
+                continue;
             }
-            push_children(&mut pending, idx);
+            // The group's pairs of keys, the one with the best job first.
+            let rate = &self.entry_of[&head.1].0.0;
+            let unblocked = self
+                .con_heads
+                .range((rate.clone(), head)..)
+                .take_while(|(r, rk)| r == rate && ahead(*rk, best))
+                .find(|(_, rk)| !con_blocked(rk.1));
+            if let Some(&(_, rk)) = unblocked {
+                best = Some(rk);
+            }
         }
-        free
+        best.map(|rk| (rk, rk.1))
     }
 
-    /// The best job filed under `key`.
-    fn head_of(&self, key: &Arc<str>) -> Option<ReadyKey> {
+    /// The entry in `keyed` of the best job with `pair`'s keys.
+    fn head_of(&self, pair: &KeyPair) -> Option<&(KeyPair, ReadyKey)> {
         self.keyed
-            .range((key.clone(), (0, 0))..)
+            .range((pair.clone(), (0, 0))..)
             .next()
-            .filter(|(k, _)| k == key)
+            .filter(|(p, _)| p == pair)
+    }
+
+    /// The best job with `rate:` key `rate`, or without one.
+    fn rate_head(&self, rate: &Option<Arc<str>>) -> Option<ReadyKey> {
+        self.con_heads
+            .range((rate.clone(), (0, 0))..)
+            .next()
+            .filter(|(r, _)| r == rate)
             .map(|&(_, rk)| rk)
     }
 
-    /// Panic unless the indexes agree: `key_of` and `keyed` hold the same
-    /// jobs, `heads` holds exactly each key's best job, and `keys` exactly
-    /// the keys present.
+    /// The best job of one of the pairs of keys with `rate:` key `rate` was
+    /// `old`, and is now `new`.
+    fn move_head(&mut self, rate: &Option<Arc<str>>, old: Option<ReadyKey>, new: Option<ReadyKey>) {
+        let was = self.rate_head(rate);
+        if let Some(old) = old {
+            self.con_heads.remove(&(rate.clone(), old));
+        }
+        if let Some(new) = new {
+            self.con_heads.insert((rate.clone(), new));
+        }
+        let is = self.rate_head(rate);
+        if is != was {
+            if let Some(was) = was {
+                self.rate_heads.remove(&was);
+            }
+            if let Some(is) = is {
+                self.rate_heads.insert(is);
+            }
+        }
+    }
+
+    /// Panic unless the indexes agree: `entry_of` and `keyed` hold the same
+    /// jobs, none of them in `free`, and the heads are exactly the best jobs.
     #[cfg(test)]
     pub fn assert_consistent(&self) {
-        let mut from_key_of: Vec<_> = self.key_of.values().cloned().collect();
-        from_key_of.sort();
-        let from_keyed: Vec<_> = self.keyed.iter().cloned().collect();
-        assert_eq!(from_key_of, from_keyed, "key_of and keyed disagree");
-        assert!(self.key_of.iter().all(|(&id, (_, rk))| rk.1 == id));
-        assert!(
-            self.free
-                .ids()
-                .iter()
-                .all(|id| !self.key_of.contains_key(id))
-        );
+        let mut entries: Vec<_> = self.entry_of.values().cloned().collect();
+        entries.sort();
+        let keyed: Vec<_> = self.keyed.iter().cloned().collect();
+        assert_eq!(entries, keyed, "entry_of and keyed disagree");
+        assert!(self.entry_of.iter().all(|(&id, (_, rk))| rk.1 == id));
+        let free = self.free.ids();
+        assert!(free.iter().all(|id| !self.entry_of.contains_key(id)));
 
-        let mut best: HashMap<&Arc<str>, ReadyKey> = HashMap::new();
-        for (key, rk) in &self.keyed {
-            best.entry(key).or_insert(*rk);
+        let mut pairs: HashMap<&KeyPair, ReadyKey> = HashMap::new();
+        let mut rates: HashMap<&Option<Arc<str>>, ReadyKey> = HashMap::new();
+        for (pair, rk) in &self.keyed {
+            pairs.entry(pair).or_insert(*rk);
+            let best = rates.entry(&pair.0).or_insert(*rk);
+            *best = (*best).min(*rk);
         }
-        let mut want: Vec<_> = best.values().copied().collect();
-        want.sort();
-        let mut got: Vec<_> = self.heads.entries().iter().map(|&(rk, _)| rk).collect();
-        got.sort();
-        assert_eq!(got, want, "heads are not each key's best job");
-        assert_eq!(self.keys.len(), best.len(), "keys holds a key with no jobs");
-        assert!(best.keys().all(|k| self.keys.contains(*k)));
+        let want: BTreeSet<_> = pairs.iter().map(|(p, rk)| (p.0.clone(), *rk)).collect();
+        assert_eq!(self.con_heads, want, "con_heads are not each pair's best");
+        let want: BTreeSet<_> = rates.values().copied().collect();
+        assert_eq!(self.rate_heads, want, "rate_heads are not each key's best");
     }
 }
 
@@ -619,6 +627,10 @@ mod tests {
     }
 
     fn job(id: u64, pri: u32, con: Option<&str>) -> Job {
+        keyed_job(id, pri, con, None)
+    }
+
+    fn keyed_job(id: u64, pri: u32, con: Option<&str>, rate: Option<&str>) -> Job {
         let mut job = Job::new(
             id,
             pri,
@@ -627,12 +639,11 @@ mod tests {
             Vec::new(),
             "test",
         );
-        if let Some(key) = con {
-            job.set_ext(JobExt {
-                concurrency_key: Some((key.to_string(), 1)),
-                ..Default::default()
-            });
-        }
+        job.set_ext(JobExt {
+            concurrency_key: con.map(|key| (key.to_string(), 1)),
+            rate_key: rate.map(str::to_string),
+            ..Default::default()
+        });
         job
     }
 
@@ -666,7 +677,7 @@ mod tests {
         assert_eq!(q.remove_by_id(2), Some(((3, 2), 2)));
         q.assert_consistent();
         assert_eq!(q.peek(), Some(((4, 4), 4)));
-        assert_eq!(q.best_unblocked(|_| false), Some(((4, 4), 4)));
+        assert_eq!(q.best_unblocked(|_| false, |_| false), Some(((4, 4), 4)));
 
         // Removing a job behind the head leaves the head alone.
         assert_eq!(q.remove_by_id(3), Some(((9, 3), 3)));
@@ -676,7 +687,7 @@ mod tests {
         // The key's last job frees the key.
         q.remove_by_id(1);
         q.assert_consistent();
-        assert!(q.keys.is_empty());
+        assert!(q.rate_heads.is_empty());
         assert_eq!(q.ids(), vec![4]);
 
         // A job already queued is not queued twice.
@@ -704,16 +715,67 @@ mod tests {
             asked.set(asked.get() + 1);
             id <= 1000
         };
-        assert_eq!(q.best_unblocked(blocked), Some(((0, 1001), 1001)));
+        let free = |_| false;
+        assert_eq!(q.best_unblocked(blocked, free), Some(((0, 1001), 1001)));
         assert_eq!(asked.get(), 2, "a's head, then b's head: not a's backlog");
 
         // peek-ready still shows the blocked job at the top.
         assert_eq!(q.peek(), Some(((0, 1), 1)));
         // With every key blocked, the untagged job is next.
-        assert_eq!(q.best_unblocked(|id| id <= 1001), Some(((0, 1002), 1002)));
+        let both = |id| id <= 1001;
+        assert_eq!(q.best_unblocked(both, free), Some(((0, 1002), 1002)));
         // And with nothing unblocked at all, there is nothing to reserve.
         q.remove_by_id(1002);
-        assert_eq!(q.best_unblocked(|_| true), None);
+        assert_eq!(q.best_unblocked(|_| true, free), None);
+    }
+
+    /// A blocked `rate:` key is passed in one step, though each of its jobs
+    /// has a `con:` key of its own, and a blocked `con:` key in one step for
+    /// each group it's in.
+    #[test]
+    fn test_best_unblocked_skips_a_blocked_rate_key_in_one_step() {
+        let mut q = ReadyQueue::default();
+        for id in 1..=1000 {
+            let order = format!("order-{id}");
+            q.insert(&keyed_job(id, 0, Some(&order), Some("shopify")));
+        }
+        q.insert(&keyed_job(1001, 1, Some("busy"), Some("stripe")));
+        q.insert(&keyed_job(1002, 1, Some("busy"), None));
+        q.insert(&keyed_job(1003, 2, Some("order-1"), Some("stripe")));
+        q.insert(&keyed_job(1004, 2, None, Some("stripe")));
+        q.assert_consistent();
+
+        let asked = std::cell::RefCell::new(Vec::new());
+        let con_blocked = |id: u64| {
+            asked.borrow_mut().push(id);
+            [1001, 1002].contains(&id)
+        };
+        let rate_blocked = |id: u64| {
+            asked.borrow_mut().push(id);
+            id <= 1000
+        };
+        let best = q.best_unblocked(con_blocked, rate_blocked);
+        assert_eq!(best, Some(((2, 1003), 1003)));
+        // shopify's head; stripe's, then its con: keys' heads; and the head
+        // of the jobs with no rate: key.
+        assert_eq!(asked.take(), [1, 1001, 1001, 1003, 1002, 1002]);
+
+        // The groups' heads follow their best job as it comes and goes.
+        assert_eq!(q.peek(), Some(((0, 1), 1)));
+        for id in (1..=1000).chain([1001, 1003]) {
+            q.remove_by_id(id);
+            q.assert_consistent();
+        }
+        assert_eq!(q.peek(), Some(((1, 1002), 1002)));
+        assert_eq!(
+            q.best_unblocked(|_| true, |_| false),
+            None,
+            "asked of a job with no con: key too: the caller says it's free"
+        );
+        assert_eq!(
+            q.best_unblocked(|id| id == 1002, |_| false),
+            Some(((2, 1004), 1004))
+        );
     }
 
     #[test]
@@ -723,7 +785,7 @@ mod tests {
         q.insert(&job(2, 1, None));
         // The untagged job wins without consulting the key at all.
         assert_eq!(
-            q.best_unblocked(|_| panic!("no key needed")),
+            q.best_unblocked(|_| panic!("no key needed"), |_| panic!("no key needed")),
             Some(((1, 2), 2))
         );
     }

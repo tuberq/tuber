@@ -674,6 +674,7 @@ async fn gather_metrics(beanstalk_addr: &str) -> io::Result<String> {
 
     schedule_metrics(&mut client, &mut out).await?;
     con_metrics(&mut client, &mut out).await?;
+    rate_metrics(&mut client, &mut out).await?;
 
     Ok(out)
 }
@@ -682,11 +683,14 @@ async fn gather_metrics(beanstalk_addr: &str) -> io::Result<String> {
 /// `stats-con`. Only those: a key named by jobs alone may be one of many
 /// (`con:user-<id>`), and a series each would swamp the scrape.
 async fn con_metrics(client: &mut TuberClient, out: &mut String) -> io::Result<()> {
-    let keys = client.list_cons().await?;
-    if keys.is_empty() {
-        return Ok(());
+    let mut stats = Vec::new();
+    for key in client.list_cons().await? {
+        // Gone since list-cons: skip it.
+        if let Ok(yaml) = client.stats_con(&key).await {
+            stats.push((key, yaml));
+        }
     }
-    const FAMILIES: [(&str, &str, &str); 4] = [
+    let families = [
         ("tuber_con_limit", "limit", "The con: key's limit in force"),
         (
             "tuber_con_interval_seconds",
@@ -696,33 +700,56 @@ async fn con_metrics(client: &mut TuberClient, out: &mut String) -> io::Result<(
         ("tuber_con_running_jobs", "running", "The con: key's reserved jobs"),
         ("tuber_con_ready_jobs", "ready", "The con: key's ready jobs"),
     ];
-    let mut samples: [String; 4] = Default::default();
-    for key in &keys {
-        // Gone since list-cons: skip it.
-        let Ok(yaml) = client.stats_con(key).await else {
-            continue;
-        };
-        let cs = parse_yaml_map(&yaml);
-        let label = format!("key=\"{}\"", escape_label(key));
-        for ((metric, field, _), buf) in FAMILIES.iter().zip(&mut samples) {
-            let Some(val) = cs.get(field) else {
+    key_metrics(&families, &stats, out);
+    Ok(())
+}
+
+/// And for the `rate:` keys with an interval.
+async fn rate_metrics(client: &mut TuberClient, out: &mut String) -> io::Result<()> {
+    let mut stats = Vec::new();
+    for key in client.list_rates().await? {
+        if let Ok(yaml) = client.stats_rate(&key).await {
+            stats.push((key, yaml));
+        }
+    }
+    let families = [
+        (
+            "tuber_rate_interval_seconds",
+            "interval",
+            "The rate: key's interval between starts",
+        ),
+        ("tuber_rate_ready_jobs", "ready", "The rate: key's ready jobs"),
+    ];
+    key_metrics(&families, &stats, out);
+    Ok(())
+}
+
+/// Each of `families`, as (metric, stats field, help), for each key and its
+/// stats reply: none if there are no keys.
+fn key_metrics(families: &[(&str, &str, &str)], stats: &[(String, String)], out: &mut String) {
+    if stats.is_empty() {
+        return;
+    }
+    let stats: Vec<_> = stats
+        .iter()
+        .map(|(key, yaml)| (escape_label(key), parse_yaml_map(yaml)))
+        .collect();
+    for (metric, field, help) in families {
+        out.push_str(&format!("# HELP {metric} {help}\n# TYPE {metric} gauge\n"));
+        for (key, stats) in &stats {
+            let Some(val) = stats.get(field) else {
                 continue;
             };
             if *field == "interval" {
                 let ms: u64 = val.parse().unwrap_or(0);
                 let secs = ms as f64 / 1000.0;
-                buf.push_str(&format!("{metric}{{{label}}} {secs}\n"));
+                out.push_str(&format!("{metric}{{key=\"{key}\"}} {secs}\n"));
             } else {
-                buf.push_str(&format!("{metric}{{{label}}} {val}\n"));
+                out.push_str(&format!("{metric}{{key=\"{key}\"}} {val}\n"));
             }
         }
-    }
-    for ((metric, _, help), buf) in FAMILIES.iter().zip(&samples) {
-        out.push_str(&format!("# HELP {metric} {help}\n# TYPE {metric} gauge\n"));
-        out.push_str(buf);
         out.push('\n');
     }
-    Ok(())
 }
 
 /// Per-entry schedule metrics, from `list-schedules` and `stats-schedule`.

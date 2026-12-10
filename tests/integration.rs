@@ -7824,7 +7824,7 @@ async fn test_put_batch_limit_follows_a_large_max_job_size() {
     assert!(
         body.contains(&format!(
             "max-put-batch-bytes: {}\n",
-            32 * 1024 * 1024 + 1024
+            32 * 1024 * 1024 + 1280
         )),
         "{body}"
     );

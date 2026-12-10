@@ -80,20 +80,24 @@ impl ServerState {
         Response::Ok(yaml.into_bytes())
     }
 
-    /// When the engine should wake to start a parked reserve whose job's key
-    /// is waiting out an interval: the soonest interval end, while a reserve
-    /// is parked. Between ticks nothing else would wake it, so without this
-    /// a 500 ms interval would run up to 100 ms long.
-    pub(crate) fn next_con_wake(&self) -> Option<Instant> {
+    /// When the engine should wake to start a parked reserve whose job's key,
+    /// `con:` or `rate:`, is waiting out an interval: the soonest interval
+    /// end, while a reserve is parked. Between ticks nothing else would wake
+    /// it, so without this a 500 ms interval would run up to 100 ms long.
+    pub(crate) fn next_key_wake(&self) -> Option<Instant> {
         if self.waiters.is_empty() {
             return None;
         }
-        self.cons.next_wake()
+        let wakes = [self.cons.next_wake(), self.rates.next_wake()];
+        wakes.into_iter().flatten().min()
     }
 
     /// The engine's timer fired: serve parked reserves if an interval ended.
-    pub(crate) fn con_wake(&mut self) {
-        if self.cons.take_due(Instant::now()) {
+    pub(crate) fn key_wake(&mut self) {
+        let now = Instant::now();
+        let con_due = self.cons.take_due(now);
+        let rate_due = self.rates.take_due(now);
+        if con_due || rate_due {
             self.process_queue();
         }
     }

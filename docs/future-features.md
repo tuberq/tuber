@@ -195,7 +195,7 @@ $ tuber job-history 48213
 
 ### `rate:` keys
 
-Planned for WAL v10. `con:` has done two jobs since 0.22.0: how many run at once, and how often they start. This splits them, so a job can have a lock of its own and a shared pace: `con:order-9 rate:shopify`, with `rate-set shopify interval=500` on the server. The design, and why not several `con:` keys or one general `tag:`, are in [`docs/future/rate-keys.md`](future/rate-keys.md).
+Done, for the WAL v10 release. `con:` did two jobs in 0.22.0: how many run at once, and how often they start. This splits them, so a job can have a lock of its own and a shared pace: `con:order-9 rate:shopify`, with `rate-set shopify interval=500` on the server. Left to do by 1.0: take `interval` out of `con-set`. The design, and why not several `con:` keys or one general `tag:`, are in [`docs/future/rate-keys.md`](future/rate-keys.md).
 
 ### Several `grp:` groups on one job
 

@@ -39,6 +39,12 @@ pub enum Expect<T> {
     Is(T),
 }
 
+impl<T> From<Option<T>> for Expect<T> {
+    fn from(v: Option<T>) -> Self {
+        v.map_or(Expect::Unset, Expect::Is)
+    }
+}
+
 /// A parsed `con-set`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConSet {

@@ -34,7 +34,7 @@ pub enum PutBatchReply {
     Refused(String),
 }
 
-/// A put's tags, checked once: `idp:`, `grp:`, `aft:` and `con:`.
+/// A put's tags, checked once: `idp:`, `grp:`, `aft:`, `con:` and `rate:`.
 #[derive(Debug, Default)]
 pub struct PutTags {
     suffix: String,
@@ -48,6 +48,7 @@ impl PutTags {
         group: Option<&str>,
         after_group: Option<&str>,
         concurrency_key: Option<&str>,
+        rate_key: Option<&str>,
     ) -> io::Result<Self> {
         let mut suffix = String::new();
         for (tag, value) in [
@@ -55,6 +56,7 @@ impl PutTags {
             ("grp", group),
             ("aft", after_group),
             ("con", concurrency_key),
+            ("rate", rate_key),
         ] {
             if let Some(value) = value {
                 validate_token(&format!("{tag}: value"), value)?;
@@ -133,8 +135,9 @@ impl TuberClient {
     }
 
     // One parameter per field of the wire command: `put <pri> <delay> <ttr>
-    // <bytes>` plus the four optional tuber tags. Grouping them would only
-    // move the same list behind a struct the protocol doesn't have.
+    // <bytes>` plus four of tuber's optional tags ([`PutTags`] has them all).
+    // Grouping them would only move the same list behind a struct the
+    // protocol doesn't have.
     #[allow(clippy::too_many_arguments)]
     pub async fn put(
         &mut self,
@@ -147,7 +150,7 @@ impl TuberClient {
         after_group: Option<&str>,
         concurrency_key: Option<&str>,
     ) -> io::Result<String> {
-        let tags = PutTags::new(idempotency_key, group, after_group, concurrency_key)?;
+        let tags = PutTags::new(idempotency_key, group, after_group, concurrency_key, None)?;
         self.put_tagged(pri, delay, ttr, body, &tags).await
     }
 
@@ -358,6 +361,18 @@ impl TuberClient {
     pub async fn stats_con(&mut self, key: &str) -> io::Result<String> {
         validate_token("con: key", key)?;
         self.send_line(&format!("stats-con {key}")).await?;
+        self.read_ok_body().await
+    }
+
+    /// `list-rates`: the `rate:` keys with an interval.
+    pub async fn list_rates(&mut self) -> io::Result<Vec<String>> {
+        self.send_line("list-rates").await?;
+        Ok(parse_yaml_list(&self.read_ok_body().await?))
+    }
+
+    pub async fn stats_rate(&mut self, key: &str) -> io::Result<String> {
+        validate_token("rate: key", key)?;
+        self.send_line(&format!("stats-rate {key}")).await?;
         self.read_ok_body().await
     }
 

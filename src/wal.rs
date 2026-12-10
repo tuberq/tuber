@@ -14,7 +14,7 @@ use jiff::Timestamp;
 
 use crate::body_store::BodyStore;
 use crate::body_store::DurablePoint;
-use crate::job::{BodyId, BodyRef, Job, JobState};
+use crate::job::{BodyId, BodyRef, Job, JobExt, JobState};
 
 // --- Constants ---
 
@@ -86,6 +86,10 @@ const WAL_VERSION_SETTINGS: u32 = 10;
 const SETTING_UNKNOWN: u8 = 0;
 const SETTING_CON_LIMIT: u8 = 1;
 const SETTING_TUBE_PAUSE: u8 = 2;
+const SETTING_RATE_INTERVAL: u8 = 3;
+
+// A FullJob's extension fields
+const EXT_RATE_KEY: u8 = 1;
 /// Size of an id-mark record: type(1) + high_water(8) + payload_len(4) + crc(4).
 #[cfg(test)]
 const ID_MARK_RECORD_SIZE: usize = 1 + 8 + 4 + 4;
@@ -432,6 +436,11 @@ pub struct ReplayedSchedules {
 pub enum StoredSetting {
     /// `con-set`'s limit on a `con:` key.
     ConLimit { key: String, limit: Option<u32> },
+    /// `rate-set`'s interval on a `rate:` key.
+    RateInterval {
+        key: String,
+        interval: Option<Duration>,
+    },
     /// A tube's pause.
     TubePause {
         tube: String,
@@ -453,6 +462,7 @@ impl StoredSetting {
     fn slot(&self) -> Option<(u8, String)> {
         match self {
             StoredSetting::ConLimit { key, .. } => Some((SETTING_CON_LIMIT, key.clone())),
+            StoredSetting::RateInterval { key, .. } => Some((SETTING_RATE_INTERVAL, key.clone())),
             StoredSetting::TubePause { tube, .. } => Some((SETTING_TUBE_PAUSE, tube.clone())),
             StoredSetting::Unknown => None,
         }
@@ -463,6 +473,7 @@ impl StoredSetting {
     fn holds_at(&self, now: Timestamp) -> bool {
         match self {
             StoredSetting::ConLimit { limit, .. } => limit.is_some(),
+            StoredSetting::RateInterval { interval, .. } => interval.is_some(),
             StoredSetting::TubePause { pause, .. } => pause.is_some_and(|p| p.ends_at > now),
             StoredSetting::Unknown => false,
         }
@@ -928,6 +939,11 @@ pub fn serialize_full_job(job: &Job) -> Vec<u8> {
         }
     }
 
+    // extension fields (v10)
+    if let Some(key) = job.rate_key() {
+        p.ext_field(EXT_RATE_KEY, key.as_bytes());
+    }
+
     p.frame(RECORD_TYPE_FULL_JOB, job.id)
 }
 
@@ -1029,6 +1045,15 @@ pub fn serialize_setting(setting: &StoredSetting) -> Vec<u8> {
                 p.0.extend_from_slice(&limit.to_le_bytes());
             }
         }
+        StoredSetting::RateInterval { key, interval } => {
+            p.0.push(SETTING_RATE_INTERVAL);
+            p.str16(key);
+            p.0.push(interval.is_some().into());
+            if let Some(interval) = interval {
+                // At most a day.
+                p.0.extend_from_slice(&(interval.as_millis() as u32).to_le_bytes());
+            }
+        }
         StoredSetting::TubePause { tube, pause } => {
             p.0.push(SETTING_TUBE_PAUSE);
             p.str16(tube);
@@ -1082,6 +1107,13 @@ impl Payload {
     fn str16(&mut self, s: &str) {
         self.0.extend_from_slice(&(s.len() as u16).to_le_bytes());
         self.0.extend_from_slice(s.as_bytes());
+    }
+
+    /// One of the extension fields (v10) a payload ends in.
+    fn ext_field(&mut self, id: u8, value: &[u8]) {
+        self.0.push(id);
+        self.0.extend_from_slice(&(value.len() as u16).to_le_bytes());
+        self.0.extend_from_slice(value);
     }
 
     fn time(&mut self, t: Timestamp) {
@@ -1199,15 +1231,9 @@ fn body_section_bytes(body_len: usize, body_external: bool) -> usize {
 
 pub fn estimate_full_job_size(job: &Job) -> usize {
     let body_external = matches!(job.body, BodyRef::External(..));
-    estimate_full_job_size_raw(
-        &job.tube_name,
-        job.idempotency_key().map(|(k, _)| k.as_str()),
-        job.group().map(|s| s.as_str()),
-        job.after_group().map(|s| s.as_str()),
-        job.concurrency_key().map(|(k, _)| k.as_str()),
-        job.body.len(),
-        body_external,
-    )
+    let no_tags = JobExt::default();
+    let tags = job.ext.as_deref().unwrap_or(&no_tags);
+    estimate_full_job_size_raw(&job.tube_name, tags, job.body.len(), body_external)
 }
 
 /// Estimate full job record size without needing a Job struct.
@@ -1216,10 +1242,7 @@ pub fn estimate_full_job_size(job: &Job) -> usize {
 /// body lives in the body store (BodyId reference) rather than inline.
 pub fn estimate_full_job_size_raw(
     tube_name: &str,
-    idempotency_key: Option<&str>,
-    group: Option<&str>,
-    after_group: Option<&str>,
-    concurrency_key: Option<&str>,
+    tags: &JobExt,
     body_len: usize,
     body_external: bool,
 ) -> usize {
@@ -1231,10 +1254,12 @@ pub fn estimate_full_job_size_raw(
     //          + concurrency_limit(4)
     let fixed = 17 + 4 + 8 + 8 + 8 + 1 + 20 + 2 + 8 + 4 + 4;
     let variable = tube_name.len()
-        + idempotency_key.map_or(0, str::len)
-        + group.map_or(0, str::len)
-        + after_group.map_or(0, str::len)
-        + concurrency_key.map_or(0, str::len);
+        + tags.idempotency_key.as_ref().map_or(0, |(key, _)| key.len())
+        + tags.group.as_ref().map_or(0, String::len)
+        + tags.after_group.as_ref().map_or(0, String::len)
+        + tags.concurrency_key.as_ref().map_or(0, |(key, _)| key.len())
+        // an extension field: id(1) + len(2) + key
+        + tags.rate_key.as_ref().map_or(0, |key| 3 + key.len());
     fixed + variable + body_section_bytes(body_len, body_external)
 }
 
@@ -1363,6 +1388,10 @@ fn deserialize_setting(data: &[u8]) -> Result<(WalRecord, usize), WalError> {
         SETTING_CON_LIMIT => StoredSetting::ConLimit {
             key: r.str16()?,
             limit: r.opt(PayloadReader::u32)?,
+        },
+        SETTING_RATE_INTERVAL => StoredSetting::RateInterval {
+            key: r.str16()?,
+            interval: r.opt(|r| Ok(Duration::from_millis(r.u32()?.into())))?,
         },
         SETTING_TUBE_PAUSE => StoredSetting::TubePause {
             tube: r.str16()?,
@@ -1511,12 +1540,18 @@ fn deserialize_full_job(data: &[u8], version: u32) -> Result<(WalRecord, usize),
         BodyRef::new_inline(body)
     };
 
-    // Extension fields (v10). None are defined yet, so each is skipped, but
-    // one that doesn't fit is damage. Earlier versions wrote none, and
-    // ignored anything here.
+    // Extension fields (v10). One it doesn't know is skipped, but one that
+    // doesn't fit is damage. Earlier versions wrote none, and ignored
+    // anything here.
+    let mut rate_key = None;
     if version >= WAL_VERSION_EXT_FIELDS {
         let mut ext = PayloadReader(&payload[off..]);
-        while ext.ext_field()?.is_some() {}
+        while let Some((id, value)) = ext.ext_field()? {
+            if id == EXT_RATE_KEY {
+                let key = std::str::from_utf8(value).map_err(|_| WalError::InvalidData)?;
+                rate_key = Some(key.to_owned());
+            }
+        }
     }
 
     let delay = Duration::from_nanos(delay_nanos);
@@ -1576,6 +1611,7 @@ fn deserialize_full_job(data: &[u8], version: u32) -> Result<(WalRecord, usize),
         group,
         after_group,
         concurrency_key,
+        rate_key,
     });
     job.reserver_id = None;
 
@@ -3570,6 +3606,7 @@ mod tests {
         job.ext_mut().idempotency_key = Some(("idem-key".to_string(), 60));
         job.ext_mut().group = Some("group1".to_string());
         job.ext_mut().concurrency_key = Some(("conc".to_string(), 3));
+        job.ext_mut().rate_key = Some("rate".to_string());
         external_body(&mut job);
         job
     }
@@ -3600,6 +3637,7 @@ mod tests {
             assert_eq!(j.group().map(|s| s.as_str()), Some("group1"));
             assert!(j.after_group().is_none());
             assert_eq!(j.concurrency_key().cloned(), Some(("conc".to_string(), 3)));
+            assert_eq!(j.rate_key().map(String::as_str), Some("rate"));
             // Reserved replays as Ready
             assert_eq!(j.state, JobState::Delayed); // original was delayed (delay > 0)
             // The round-trip preserves the BodyId reference and the body's
@@ -3885,6 +3923,7 @@ mod tests {
             group: Some("batch-7".into()),
             after_group: Some("batch-6".into()),
             concurrency_key: Some(("customer-42".into(), 2)),
+            rate_key: Some("shopify".into()),
         });
         assert_eq!(estimate_full_job_size(&job), serialize_full_job(&job).len());
     }
@@ -3940,17 +3979,20 @@ mod tests {
         let inline = make_test_job(7, b"data");
         let mut external = make_test_job(8, b"data");
         external_body(&mut external);
-        for job in [inline, external] {
+        for mut job in [inline, external] {
             let plain = serialize_full_job(&job);
             let record = with_fields(&plain, UNKNOWN_FIELDS);
-            for version in [WAL_VERSION, 9] {
-                let (rec, consumed) = deserialize_record(&record, version).unwrap();
-                assert_eq!(consumed, record.len());
-                let WalRecord::FullJob(job) = rec else {
-                    panic!("expected FullJob");
-                };
-                assert_eq!(serialize_full_job(&job), plain);
-            }
+            let read = |version| match deserialize_record(&record, version).unwrap() {
+                (WalRecord::FullJob(job), consumed) => {
+                    assert_eq!(consumed, record.len());
+                    serialize_full_job(&job)
+                }
+                other => panic!("expected FullJob, got {other:?}"),
+            };
+            assert_eq!(read(WAL_VERSION), plain);
+            // Before v10 there were none to read, known or not.
+            job.ext_mut().rate_key = None;
+            assert_eq!(read(9), serialize_full_job(&job));
         }
     }
 
@@ -4655,6 +4697,13 @@ mod tests {
         }
     }
 
+    fn rate_interval(key: &str, ms: Option<u64>) -> StoredSetting {
+        StoredSetting::RateInterval {
+            key: key.into(),
+            interval: ms.map(Duration::from_millis),
+        }
+    }
+
     /// A pause of `tube` for an hour, ending `ends_in` from now.
     fn pause(tube: &str, ends_in: jiff::SignedDuration) -> StoredSetting {
         StoredSetting::TubePause {
@@ -4672,6 +4721,9 @@ mod tests {
             con_limit("shopify", Some(4)),
             con_limit("shopify", Some(0)),
             con_limit("shopify", None),
+            rate_interval("shopify", Some(1)),
+            rate_interval("shopify", Some(86_400_000)),
+            rate_interval("shopify", None),
             pause("emails", jiff::SignedDuration::from_secs(60)),
             StoredSetting::TubePause {
                 tube: "emails".into(),
@@ -4706,7 +4758,10 @@ mod tests {
                 con_limit("shopify", Some(2)),
                 con_limit("cleared", Some(2)),
                 con_limit("cleared", None),
-                // A tube of the same name is another setting.
+                // A rate: key or tube of the same name is another setting.
+                rate_interval("shopify", Some(500)),
+                rate_interval("cleared", Some(500)),
+                rate_interval("cleared", None),
                 pause("shopify", -hour),
                 paused.clone(),
             ] {
@@ -4727,7 +4782,8 @@ mod tests {
         let mut found: Vec<StoredSetting> =
             wal.take_replayed_settings().into_iter().map(|(s, _)| s).collect();
         found.sort_by_key(StoredSetting::slot);
-        assert_eq!(found, [con_limit("shopify", Some(2)), paused]);
+        let rate = rate_interval("shopify", Some(500));
+        assert_eq!(found, [con_limit("shopify", Some(2)), paused, rate]);
     }
 
     #[test]

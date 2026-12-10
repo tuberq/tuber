@@ -3664,7 +3664,7 @@ async fn test_a_v9_wal_survives_the_upgrade() {
 }
 
 // ---------------------------------------------------------------------------
-// Settings in the WAL (v10): con: limits and tube pauses
+// Settings in the WAL (v10): con: limits, rate: intervals and tube pauses
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -3700,6 +3700,54 @@ async fn test_a_con_limit_survives_a_restart() {
         c.mustsend("reserve-with-timeout 0\r\n").await;
         c.ckresp("RESERVED 1 1\r\n").await;
         c.ckresp("a\r\n").await;
+    })
+    .await;
+}
+
+/// And so does the key on its jobs, as they were put and once compacted.
+#[tokio::test]
+async fn test_a_rate_key_and_its_interval_survive_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    with_wal_server(dir.path(), |mut c| async move {
+        c.mustsend("rate-set k interval=86400000\r\n").await;
+        c.ckresp("RATE_SET interval=86400000\r\n").await;
+        c.mustsend("rate-set cleared interval=500\r\n").await;
+        c.ckresp("RATE_SET interval=500\r\n").await;
+        c.mustsend("rate-set cleared interval=-\r\n").await;
+        c.ckresp("RATE_SET interval=0\r\n").await;
+        for id in 1..=2 {
+            c.mustsend("put 0 0 60 1 con:lock:2 rate:k\r\na\r\n").await;
+            c.ckresp(&format!("INSERTED {id}\r\n")).await;
+        }
+    })
+    .await;
+
+    let d = dir.path().to_path_buf();
+    with_wal_server(dir.path(), |mut c| async move {
+        c.mustsend("list-rates\r\n").await;
+        assert_eq!(c.read_ok_body().await, "---\n- k\n");
+        ck_stats(&mut c, "stats-rate k", &["interval: 86400000", "ready: 2"]).await;
+        assert!(
+            wal_segment_collected(&d, 1).await,
+            "the first segment was never collected"
+        );
+    })
+    .await;
+
+    with_wal_server(dir.path(), |mut c| async move {
+        ck_stats(&mut c, "stats-rate k", &["interval: 86400000", "ready: 2"]).await;
+        let tags = [
+            "concurrency-key: \"lock\"",
+            "rate-key: \"k\"",
+            "rate-interval: 86400000",
+        ];
+        ck_stats(&mut c, "stats-job 1", &tags).await;
+        // The interval isn't counted from a start before the restart.
+        c.mustsend("reserve-with-timeout 0\r\n").await;
+        c.ckresp("RESERVED 1 1\r\n").await;
+        c.ckresp("a\r\n").await;
+        c.mustsend("reserve-with-timeout 0\r\n").await;
+        c.ckresp("TIMED_OUT\r\n").await;
     })
     .await;
 }
