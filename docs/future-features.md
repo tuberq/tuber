@@ -189,6 +189,21 @@ $ tuber job-history 48213
 - **A cheaper first step** is an INFO line for each such event, giving job id, tube, event and connection address. Today a TTR timeout is only counted (`src/server/tick.rs`). These events are rare enough to log, the lines survive restarts in the log pipeline, and they can be grepped.
 - **The reply** is a YAML list like `list-tubes`. tuber-tui could show it beside a buried job.
 
+### `rate:` keys
+
+Planned for WAL v10. `con:` has done two jobs since 0.22.0: how many run at once, and how often they start. This splits them, so a job can have a lock of its own and a shared pace: `con:order-9 rate:shopify`, with `rate-set shopify interval=500` on the server. The design, and why not several `con:` keys or one general `tag:`, are in [`docs/future/rate-keys.md`](future/rate-keys.md).
+
+### Several `grp:` groups on one job
+
+Shelved. A duplicate `idp:` put drops its `grp:`, so a batch's `aft:` job can run before work the batch asked for, but nobody is known to hit it. WAL v10 leaves room to add it later. The design, and a repeated-tag `BAD_FORMAT` worth doing before it, are in [`docs/future/several-groups.md`](future/several-groups.md).
+
+### `list-groups` and `stats-idp <tube> <key>`
+
+Neither needs a WAL change.
+
+- **`list-groups`** lists the unfinished groups. `stats-group` helps only once you know the name, so "which `aft:` jobs are stuck, and on what?" can't be answered today. There's no `list-aft`, since `aft:` names a group and `stats-group` has its `waiting-jobs`.
+- **`stats-idp`** looks up one `idp:` key: the job's id and state, or what's left of its cooldown. Today the only way to ask whether a key is queued is to put it and see if it's a duplicate. There's no `list-idp`: with a key per job the list could run to millions.
+
 ## Known Pain Points (C version) That Rust Helps With
 
 - **Monotonic time** ([#166](https://github.com/beanstalkd/beanstalkd/issues/166)) — `tokio::time::Instant` avoids DST/clock-skew issues
