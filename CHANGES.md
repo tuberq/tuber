@@ -1,6 +1,6 @@
 # Changes
 
-## Unreleased
+## v0.25.0
 
 **Upgrading from 0.24.0 needs nothing.** The WAL (v10) and TOAST (v2) formats are unchanged.
 
