@@ -17,6 +17,7 @@ pub mod conn;
 #[path = "../ee/mod.rs"]
 pub mod ee;
 pub mod heap;
+pub mod histogram;
 pub mod job;
 pub mod metrics;
 pub mod net;
@@ -25,6 +26,7 @@ pub mod rate;
 pub mod schedule;
 pub mod server;
 pub mod shrink;
+pub mod state_times;
 pub mod telemetry;
 pub mod tube;
 pub mod wal;

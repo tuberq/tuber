@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::heap::IndexHeap;
+use crate::histogram::Histogram;
 use crate::job::{Job, JobState};
 
 /// Ready heap key: (priority, job_id). Lower priority = higher urgency.
@@ -41,14 +42,28 @@ pub struct TubeStats {
     pub processing_time_ewma_slow: f64,
     pub processing_time_samples_slow: u64,
 
-    pub processing_time_ring_fast: VecDeque<f64>,
-    pub processing_time_ring_slow: VecDeque<f64>,
+    /// The last `RING_CAPACITY` processing times.
+    pub processing_time_ring: VecDeque<f64>,
 
     // Queue time (put-to-reserve)
     pub queue_time_ewma: f64,
     pub queue_time_min: Option<f64>,
     pub queue_time_max: Option<f64>,
     pub queue_time_samples: u64,
+
+    /// How long jobs were ready before a worker reserved them.
+    pub time_ready: Histogram,
+    /// How long workers held jobs, however that ended: a delete, a release, a
+    /// bury, a timeout or a disconnect. `record_held` adds to it.
+    pub time_reserved: Histogram,
+    /// The moving average of those: what a reserve from the tube costs in
+    /// worker time just now, which `weighted-fair` goes by. The histogram's
+    /// recent mean is of too many jobs for that. A tube that slowed would go
+    /// on being picked as often, and once it was quick again, hardly be picked
+    /// to show it.
+    pub time_reserved_ewma: f64,
+    /// How long the jobs that workers finished took, put to delete.
+    pub time_total: Histogram,
 
     pub idp_dedups: IdpDedups,
 }
@@ -86,6 +101,10 @@ impl IdpDedups {
 
 const RING_CAPACITY: usize = 1000;
 
+/// EWMA smoothing factor for all timing stats: what the newest sample counts
+/// for.
+pub const EWMA_ALPHA: f64 = 0.1;
+
 impl TubeStats {
 
     pub fn update_ewma(ewma: &mut f64, samples: &mut u64, value: f64, alpha: f64) {
@@ -95,6 +114,14 @@ impl TubeStats {
         } else {
             *ewma = alpha * value + (1.0 - alpha) * *ewma;
         }
+    }
+
+    /// A worker has let go of a job it held for `held`, however that ended.
+    pub fn record_held(&mut self, held: Duration, now: Instant) {
+        let mut samples = self.time_reserved.samples();
+        let secs = held.as_secs_f64();
+        Self::update_ewma(&mut self.time_reserved_ewma, &mut samples, secs, EWMA_ALPHA);
+        self.time_reserved.record(held, now);
     }
 
     pub fn record_timing(
@@ -107,19 +134,11 @@ impl TubeStats {
         *max = Some(max.map_or(value, |m| m.max(value)));
     }
 
-    fn push_ring(ring: &mut VecDeque<f64>, value: f64) {
-        if ring.len() >= RING_CAPACITY {
-            ring.pop_front();
+    pub fn record_sample(&mut self, secs: f64) {
+        if self.processing_time_ring.len() >= RING_CAPACITY {
+            self.processing_time_ring.pop_front();
         }
-        ring.push_back(value);
-    }
-
-    pub fn record_fast_sample(&mut self, secs: f64) {
-        Self::push_ring(&mut self.processing_time_ring_fast, secs);
-    }
-
-    pub fn record_slow_sample(&mut self, secs: f64) {
-        Self::push_ring(&mut self.processing_time_ring_slow, secs);
+        self.processing_time_ring.push_back(secs);
     }
 
     pub fn bury_rate(&self) -> f64 {
@@ -130,20 +149,14 @@ impl TubeStats {
         }
     }
 
-    /// Compute p50/p95/p99 over all recent samples — the fast (<100ms) and slow
-    /// (>=100ms) rings combined. Using the slow ring alone whenever it held any
-    /// sample skewed every percentile toward the slow tail: a single 200ms job
-    /// among a thousand 10ms jobs would report p50=200ms. (Each ring keeps its
-    /// own recent window, so a heavily bimodal tube weights the two modes by
-    /// window occupancy rather than raw counts — an acceptable approximation.)
+    /// Compute p50/p95/p99 over the last `RING_CAPACITY` samples, in one ring:
+    /// one each for fast and slow samples made the slow ones half of what this
+    /// looked at once both were full, however few of the jobs were slow.
     pub fn percentiles(&self) -> (f64, f64, f64) {
-        let total = self.processing_time_ring_fast.len() + self.processing_time_ring_slow.len();
-        if total == 0 {
+        if self.processing_time_ring.is_empty() {
             return (0.0, 0.0, 0.0);
         }
-        let mut sorted: Vec<f64> = Vec::with_capacity(total);
-        sorted.extend(self.processing_time_ring_fast.iter().copied());
-        sorted.extend(self.processing_time_ring_slow.iter().copied());
+        let mut sorted: Vec<f64> = self.processing_time_ring.iter().copied().collect();
         sorted.sort_unstable_by(f64::total_cmp);
         let len = sorted.len();
         let p = |pct: f64| -> f64 {
@@ -520,22 +533,15 @@ mod tests {
         assert!(t.is_idle());
     }
 
+    /// A few slow jobs among many fast ones mustn't pass for half of them,
+    /// even once there have been a thousand.
     #[test]
-    fn test_percentiles_combine_fast_and_slow_rings() {
+    fn test_percentiles_of_mostly_fast_jobs_are_fast() {
         let mut s = TubeStats::default();
-        // Many fast samples and a single slow outlier. The median must reflect
-        // the fast bulk, not be dragged to the slow tail (the slow-ring-only bug).
-        for _ in 0..999 {
-            s.record_fast_sample(0.010);
+        for i in 0..100_000 {
+            s.record_sample(if i % 50 == 0 { 0.200 } else { 0.010 });
         }
-        s.record_slow_sample(0.200);
-
-        let (p50, _p95, p99) = s.percentiles();
-        assert!(
-            (p50 - 0.010).abs() < 1e-9,
-            "p50 should reflect the fast bulk, got {p50}"
-        );
-        assert!(p99 >= p50, "percentiles must stay ordered");
+        assert_eq!(s.percentiles(), (0.010, 0.010, 0.200));
     }
 
     #[test]

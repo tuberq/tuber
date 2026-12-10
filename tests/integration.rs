@@ -603,7 +603,7 @@ async fn test_reserve_meta() {
     c.ckresp("INSERTED 1\r\n").await;
     c.mustsend("reserve\r\n").await;
     c.ckresp(
-        "RESERVED 1 5 tube=fetch pri=100 delay=0 ttr=120 age=0 reserves=1 timeouts=0 \
+        "RESERVED 1 5 tube=fetch pri=100 delay=0 ttr=120 age=0 time-ready=0 reserves=1 timeouts=0 \
          disconnects=0 loss-streak=0 releases=0 buries=0 kicks=0 group=import\r\n",
     )
     .await;
@@ -629,7 +629,7 @@ async fn test_reserve_meta_on_reserve_batch() {
     c.ckresp("RESERVED_BATCH 2\r\n").await;
     for (id, body) in [(1, "a"), (2, "b")] {
         c.ckresp(&format!(
-            "RESERVED {id} 1 tube=default pri=0 delay=0 ttr=60 age=0 reserves=1 timeouts=0 \
+            "RESERVED {id} 1 tube=default pri=0 delay=0 ttr=60 age=0 time-ready=0 reserves=1 timeouts=0 \
              disconnects=0 loss-streak=0 releases=0 buries=0 kicks=0\r\n"
         ))
         .await;
@@ -6918,6 +6918,29 @@ async fn test_stats_tube_queue_time_delayed_reserve() {
     );
 }
 
+/// A put's delay isn't time in the queue, nor is a release's, or the time a
+/// worker held the job.
+#[tokio::test]
+async fn test_stats_tube_time_ready_leaves_out_delays() {
+    let srv = TestServer::start().await;
+    let mut c = srv.connect().await;
+
+    c.put_job(0, 1, 60, "x").await;
+    for _ in 0..2 {
+        c.mustsend("reserve-with-timeout 5\r\n").await;
+        c.ckresp("RESERVED 1 1\r\n").await;
+        c.ckresp("x\r\n").await;
+        c.mustsend("release 1 0 1\r\n").await;
+        c.ckresp("RELEASED\r\n").await;
+    }
+
+    c.mustsend("stats-tube default\r\n").await;
+    let body = c.read_ok_body().await;
+    assert_eq!(parse_stat_f64(&body, "time-ready-samples:"), 2.0, "{body}");
+    let sum = parse_stat_f64(&body, "time-ready-sum:");
+    assert!(sum < 0.5, "time-ready-sum {sum:.6} includes a delay: {body}");
+}
+
 #[tokio::test]
 async fn test_stats_tube_queue_time_no_reserves() {
     let srv = TestServer::start().await;
@@ -7270,6 +7293,14 @@ async fn test_metrics_exposition_format() {
         "per-tube gauge missing: {body}"
     );
     for series in [
+        "tuber_tube_longest_time_ready_seconds{tube=\"mtube\"} ",
+        "tuber_tube_longest_time_reserved_seconds{tube=\"mtube\"} 0",
+        "# TYPE tuber_tube_time_ready_seconds histogram",
+        "tuber_tube_time_ready_seconds_bucket{tube=\"mtube\",le=\"0.001\"} 0\n",
+        "tuber_tube_time_ready_seconds_bucket{tube=\"mtube\",le=\"86400\"} 0\n",
+        "tuber_tube_time_ready_seconds_bucket{tube=\"mtube\",le=\"+Inf\"} 0\n",
+        "tuber_tube_time_reserved_seconds_sum{tube=\"mtube\"} 0.000000\n",
+        "tuber_tube_time_total_seconds_count{tube=\"mtube\"} 0\n",
         "tuber_tube_idp_dedups_total{tube=\"mtube\",state=\"ready\"} 1",
         "tuber_tube_idp_dedups_total{tube=\"mtube\",state=\"buried\"} 0",
     ] {

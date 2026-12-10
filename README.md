@@ -34,8 +34,8 @@ Tuber is wire-compatible with [beanstalkd](https://github.com/beanstalkd/beansta
 | **Bulk enqueue** | Yes (`put-batch`) | — | Yes (`push_bulk`) | Yes (`addBulk`) | Yes (`perform_all_later`) | Yes (`perform_all_later`) | Async publishes ¹⁸ |
 | **Batch reserve / delete** | Yes | — | — | Pro (batches) | — | — | Prefetch |
 | **Memory backpressure** | Yes ¹⁰ | — | Redis `maxmemory` ¹¹ | Redis `maxmemory` ¹¹; DB limits on PostgreSQL | DB limits | DB limits | Memory and disk alarms ¹² |
-| **Processing time stats** | EWMA + p50/p95/p99 | — | Histogram ⁷ | Via OpenTelemetry ¹⁷ | Avg/min/max on the dashboard ⁸ | — | — |
-| **Queue latency stats** | EWMA + min/max | — | Oldest only ⁹ | — | On the dashboard (v4.21+) ⁸ | Oldest only (v1.1+) ⁹ | — |
+| **Processing time stats** | Histogram + p50/p95/p99 | — | Histogram ⁷ | Via OpenTelemetry ¹⁷ | Avg/min/max on the dashboard ⁸ | — | — |
+| **Queue latency stats** | Histogram + p50/p95/p99 | — | Oldest only ⁹ | — | On the dashboard (v4.21+) ⁸ | Oldest only (v1.1+) ⁹ | — |
 | **Persistence** | WAL; fsync every 100 ms, or before each reply | Optional binlog (`-b`), 50 ms fsync | Redis RDB/AOF | Redis RDB/AOF, or PostgreSQL | PostgreSQL | DB ⁶ | Durable queues |
 | **Infrastructure** | None (single binary) | None (single binary) | Redis 7+, Valkey or Dragonfly | Redis, Valkey or Dragonfly; PostgreSQL since v6 | PostgreSQL | DB ⁶ | Erlang runtime |
 | **High availability** | — (single node) | — (single node) | Via Redis Sentinel | Via Redis or PostgreSQL | Via PostgreSQL | Via the DB | Quorum queues (Raft) |
@@ -117,7 +117,7 @@ Tuber has two independent budgets — RAM and disk — and both gate **only `put
 
 - **Memory budget** — `--max-jobs-size` caps in-memory job footprint (metadata + idempotency tombstones with persistence on; full job bytes without). Defaults to 1 GiB, so backpressure is on out of the box; pass `0` to opt out. PUT returns `OUT_OF_MEMORY` when exhausted — explicit backpressure instead of a silent OOM kill. Workers can always reserve, release, bury, kick, and delete; state transitions never fail due to the budget. The cap also applies at startup, so tuber aborts with a diagnostic instead of OOMing mid-replay.
 - **Storage budget** — `--max-storage-bytes` (mandatory with `-b`) caps WAL + body-store disk usage. PUT returns `OUT_OF_STORAGE` once exceeded; state changes always succeed because tuber reserves one WAL segment's headroom for delete/release/bury/kick records. No silent disk-fill outages.
-- **Per-tube statistics** — processing-time and queue-time EWMAs, p50/p95/p99 percentiles, bury rate. See [Statistics](#statistics) below.
+- **Per-tube statistics** — histograms and percentiles of waits, run times and put-to-done times, bury rate. See [Statistics](#statistics) below.
 - **Prometheus metrics** — `/metrics` endpoint with gauges for queue depth, memory/storage budgets, and per-tube counters.
 - **Drain mode** — `drain` (or `SIGUSR1`) rejects new puts with `DRAINING` while letting workers finish in-flight jobs. `undrain` resumes.
 - **Check before switching versions** — `tuber check` runs a binary's startup on a copy of a WAL directory and reports whether it opens, what it would cut or set aside, and the jobs that come back, so an upgrade, or a rollback, is tried before production starts on it. See [Check](#check).
@@ -147,10 +147,10 @@ When persistence is on (`-b`), tuber binds the beanstalk TCP listener **only aft
 
 Most job queue systems treat performance monitoring as the application's problem. Tuber tracks it at the broker, per tube, with no external tooling required:
 
-- **Processing time** — EWMA, min, max, and sample count for how long workers take to complete jobs (reserve-to-delete).
-- **Dual EWMA** — jobs are automatically split at a 100ms threshold into fast and slow buckets, each with its own EWMA. This surfaces bimodal distributions (e.g. idempotent fast-exits vs real work) that a single average would hide.
-- **Percentiles** — p50, p95, p99 from the last 1000 samples. Uses slow-job samples when available, falls back to fast-job samples for tubes where all jobs are quick.
-- **Queue time (time-in-queue)** — EWMA, min, and max of how long jobs waited from `put` to `reserve`. Growing queue time means you need more workers — and you'll know before your users do.
+- **Wait for a worker** (`time-ready`) — mean, p50, p95, p99, and how many jobs started within 1 s, 5 s, 30 s and so on. Growing waits mean you need more workers — and you'll know before your users do.
+- **Run time** (`time-reserved`) — the same, for how long workers hold jobs, failures included. If a tube's jobs are of two or three kinds, such as quick ones with nothing to do and slow ones with real work, `time-reserved-groups` in `stats-tube` finds them: `{0.035: 0.689, 5.82: 0.311}`.
+- **Put to done** (`time-total`) — the same, for the whole of a job's life, delays and retries included.
+- **Right now** — `longest-time-ready`, how long the longest-waiting job has been waiting, and `longest-time-reserved`, how long the longest-running one has been running.
 - **Bury rate** — fraction of reserves that ended in a bury, for quick failure monitoring.
 
 All stats are available via `stats-tube`, the Prometheus `/metrics` endpoint, and [tuber-tui](https://github.com/tuberq/tuber-rs). See the full [Statistics Reference](docs/statistics.md) for field details, and [Connection & file-descriptor lifecycle](docs/connection-lifecycle.md) for the `fd-*` fields and what to alert on.
@@ -171,7 +171,7 @@ reserve
 
 Tubes default to weight 1. Here, `another-tube` is selected 3x as often as `notifications` and 6x as often as `email`.
 
-**`weighted-fair`** — like `weighted`, but adjusts for processing time so that **worker-time** (not job count) is allocated proportional to weights. Each tube's effective weight is `weight / processing_time_ewma`:
+**`weighted-fair`** — like `weighted`, but adjusts for processing time so that **worker-time** (not job count) is allocated proportional to weights. Each tube's effective weight is `weight / time-reserved-ewma`, a moving average of how long workers hold its jobs, whether those succeed or not:
 
 ```text
 reserve-mode weighted-fair

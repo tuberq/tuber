@@ -138,6 +138,10 @@ Returns per-tube statistics in YAML format.
 | `cmd-pause-tube` | Cumulative pause commands on this tube |
 | `pause` | Current pause duration in seconds |
 | `pause-time-left` | Seconds remaining in current pause |
+| `longest-time-ready` | Seconds the longest-ready job has been ready, whatever its priority, give or take one (0 if none is ready). The one to alert on for a tube that's fallen behind |
+| `longest-time-reserved` | Seconds the longest-reserved job has been reserved, give or take one (0 if none is). A worker that's stuck but still touching its job shows here |
+| `oldest-ready-id`, `oldest-ready-age` | The id of the ready job next out, and its age: seconds since its put. A more urgent job put since hides an older one |
+| `oldest-delayed-age`, `oldest-buried-age` | The same for the delayed job due next, and the buried job kicked next |
 
 ### Throughput and failure rates
 
@@ -162,7 +166,73 @@ A `put` whose `idp:` key matches a job already in the tube creates nothing and r
 | `total-idp-dedups-buried` | Dedups against a buried job |
 | `total-idp-dedups-deleted` | Dedups against a cooldown tombstone (`idp:<key>:<ttl>`, job already deleted) |
 
+### Times
+
+How long jobs spend in each state. All are in seconds, and each has the same
+seven fields, such as `time-ready-p95`. `time-reserved` has three more:
+`time-reserved-ewma`, the moving average that `weighted-fair` goes by, in which
+the newest job counts for 10%, and [two more](#groups-of-run-times).
+
+| Name | Times | Recorded when |
+|---|---|---|
+| `time-ready` | How long the job was ready: its wait for a worker. Starts again each time it becomes ready, so delays and earlier tries aren't in it. Time behind a `con:` or `rate:` key, or in a paused tube, is | It's reserved |
+| `time-reserved` | How long a worker held it, whether it deleted, released or buried it, ran out of TTR or disconnected | Its worker lets go |
+| `time-total` | How long it took from put to delete, delays and retries too | Its worker deletes it |
+
+| Field | Description |
+|---|---|
+| `*-mean` | Mean of the recent ones. For `time-reserved`, times the jobs a second you expect, it's the workers you need, if each takes one job at a time |
+| `*-p50`, `*-p95`, `*-p99` | Percentiles of the recent ones, to within an eighth |
+| `*-sum` | Total since the server started |
+| `*-samples` | How many since the server started |
+| `*-within` | How many since the server started took up to each of these seconds, as `{0.001: 2, 0.005: 9, ..., 86400: 40}`. Its `30` over `*-samples` is the share that started within 30 seconds |
+
+"Recent" is at least the last 5 minutes and at least the last 1000 times, and up
+to twice that or more: a quiet tube keeps its last times until it has new ones.
+
+These are recorded as things happen, so they stop moving if the workers stop.
+`longest-time-ready` doesn't: alert on that.
+
+To alert on a promise, such as 99% of jobs started within 30 seconds:
+
+```promql
+sum by (tube) (rate(tuber_tube_time_ready_seconds_bucket{le="30"}[10m]))
+  / sum by (tube) (rate(tuber_tube_time_ready_seconds_count[10m])) < 0.99
+```
+
+A worker that takes several jobs at once, with `reserve-batch`, holds them all
+from then. If it runs them one at a time, the last one's `time-reserved` has
+the wait for all the others in it, and if it deletes them all at the end, they
+all have the time the whole batch took. So it's how long workers held the jobs,
+but not how long the work took, and `time-ready` leaves out their wait in the
+worker.
+
+### Groups of run times
+
+One tube's jobs can be of two or three kinds, such as those with nothing to do
+and those with real work, and then the mean and the median may be a time that
+hardly any job takes. `time-reserved` has two more fields for that:
+
+| Field | Description |
+|---|---|
+| `time-reserved-groups` | The groups the recent times fall into, as the median of each and its share of the jobs. `{0.035: 0.689, 5.82: 0.311}` is 68.9% that take around 35 ms and 31.1% that take around 5.8 seconds. With one group there's one, and with no times, `{}` |
+| `time-reserved-recent` | The recent times themselves, to chart: how many took up to each of these seconds and longer than the one before it. `{0.024576: 0, 0.028672: 137, 0.032768: 164, ...}` has 164 that took between 28.672 and 32.768 ms. They're from just before the shortest to the longest, each up to a quarter longer than the last |
+
+- Groups have to be well apart to be told apart: 5 to 8 or more times, by how
+  widely each is spread. A group is at least 10 jobs and 1 in 200 of them, and
+  a small one can take 1000 jobs or more to show.
+- They don't say when the jobs ran. If a tube's jobs all slow down from 3
+  seconds to 30, it looks like two kinds of job until the old times age out.
+- Jobs that run out of TTR are in there too, and may be a group of their own.
+
+Both are to look at and to chart, not to rely on: how groups are found and the
+seconds they're counted at may change in any release. Take them from the output.
+Neither is in `/metrics`.
+
 ### Processing time
+
+Deprecated: use `time-reserved-*`, which times failures too. These and
+`queue-time-*` go at 1.0.
 
 These fields track how long workers take to complete jobs on this tube,
 measured from `reserve` to `delete`.
@@ -190,9 +260,7 @@ into a misleading middle value. Tuber splits samples at a 100ms threshold:
 
 ### Percentiles
 
-Percentiles are computed from the last 1000 samples in the slow ring buffer
-(>= 100ms). If there are no slow samples, they fall back to the fast ring
-buffer (< 100ms), so tubes where all jobs are fast still get useful percentiles.
+Percentiles of the last 1000 processing times.
 
 | Field | Description |
 |---|---|
@@ -204,9 +272,9 @@ All percentile fields return 0 when no samples have been recorded.
 
 ### Queue time (time-in-queue)
 
-Queue time measures how long a job waited from `put` to `reserve` — the time
-spent in the queue before a worker picked it up. Growing queue time indicates
-you need more workers.
+Deprecated: use `time-ready-*`. Queue time is a job's whole age each time it's
+reserved, so delays, and the time spent on earlier tries, read as a wait for a
+worker.
 
 | Field | Description |
 |---|---|
@@ -226,9 +294,10 @@ Returns per-job statistics in YAML format.
 | `state` | Current state: `ready`, `reserved`, `delayed`, or `buried` |
 | `pri` | Priority |
 | `age` | Seconds since job was created |
-| `delay` | Original delay in seconds |
+| `delay` | Latest delay in seconds: the put's, the last release's, or its wait after being lost |
 | `ttr` | Time-to-run in seconds |
 | `time-left` | Seconds until deadline (reserved: TTR expiry, delayed: becomes ready) |
+| `time-ready` | Seconds this job has been ready (0 if not ready). Starts again each time it becomes ready: after a delay, a release, a timeout, a kick. Time in a paused tube, or behind a full `con:` key or a `rate:` interval, counts. Across a restart with `-b`, it counts from before only if the WAL says when that was: not for a job a worker held, one whose delay has ended, or one compaction has rewritten since it was first delayed or reserved |
 | `time-reserved` | Seconds this job has been reserved (0 if not reserved) |
 | `reserves` | Times this job has been reserved |
 | `timeouts` | Times this job has timed out (TTR expired) |
@@ -393,6 +462,11 @@ Each has a `tube` label:
 | `tuber_tube_processing_time_p50{tube="..."}` | Processing time p50 |
 | `tuber_tube_processing_time_p95{tube="..."}` | Processing time p95 |
 | `tuber_tube_processing_time_p99{tube="..."}` | Processing time p99 |
+| `tuber_tube_longest_time_ready_seconds{tube="..."}` | How long the longest-ready job has been ready. The one to alert on for a tube that's fallen behind |
+| `tuber_tube_longest_time_reserved_seconds{tube="..."}` | How long the longest-reserved job has been reserved |
+| `tuber_tube_time_ready_seconds{tube="..."}` | Histogram: how long jobs were ready before a worker reserved them |
+| `tuber_tube_time_reserved_seconds{tube="..."}` | Histogram: how long workers held jobs, however it ended |
+| `tuber_tube_time_total_seconds{tube="..."}` | Histogram: how long the jobs workers finished took, from put to delete |
 | `tuber_tube_queue_time_ewma{tube="..."}` | Queue time EWMA |
 | `tuber_tube_idp_dedups_total{tube="...",state="..."}` | `idp:` dedups by state of the job matched (`ready`, `reserved`, `delayed`, `buried`, `deleted`). Alert on `state="buried"` rising |
 

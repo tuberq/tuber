@@ -1,5 +1,27 @@
 # Changes
 
+## Unreleased
+
+**Upgrading from 0.24.0 needs nothing.** The WAL (v10) and TOAST (v2) formats are unchanged.
+
+**Histograms of how long jobs wait and run.** `stats-tube` gains three, each with a mean, p50, p95, p99, sum, count and the number within each of 16 times from 1 ms to a day, and `/metrics` has them as Prometheus histograms, so "99% started within 30 seconds" is a query:
+
+- `time-ready-*` (`tuber_tube_time_ready_seconds`): how long jobs were ready before a worker reserved them. It starts again each time a job becomes ready, so delays and earlier tries aren't in it.
+- `time-reserved-*` (`tuber_tube_time_reserved_seconds`): how long workers held jobs, failures included.
+- `time-total-*` (`tuber_tube_time_total_seconds`): how long the jobs workers finished took, from put to delete.
+
+The mean and percentiles are of recent jobs: at least the last 5 minutes and the last 1000. `processing-time-*` and `queue-time-*`, and their metrics, are unchanged but for the fix below. **They're deprecated, and go at 1.0.** `queue-time-*` counts a job's whole age at every reserve, so a delay or an earlier try reads as a wait for a worker.
+
+**`longest-time-ready` and `longest-time-reserved`** in `stats-tube`, and `tuber_tube_longest_time_ready_seconds` and `tuber_tube_longest_time_reserved_seconds` in `/metrics`: how long the tube's longest-waiting job has been ready, and its longest-running one reserved. The first is the one to alert on for a tube falling behind. `oldest-ready-age` is the age of the job next out, so one urgent job put a moment ago hides every job waiting behind it.
+
+**Groups of quick and slow jobs, found for you.** A tube whose jobs are of two or three kinds, such as those with nothing to do and those with real work, has a mean and a median that may be no job's time. `stats-tube` gains `time-reserved-groups`, the typical time and share of each kind: `{0.035: 0.689, 5.82: 0.311}` is 68.9% at about 35 ms and 31.1% at about 5.8 seconds. `time-reserved-recent` has the counts it's worked out from, to chart. [More](docs/statistics.md#groups-of-run-times).
+
+**`weighted-fair` counts the time lost to failures.** It went by how long a tube's jobs took to be deleted, so it never saw the ones that timed out, or were released or buried. A tube with a few jobs that hang looked as quick as its good ones: in a simulation, two tubes of equal weight, 1 in 100 of one's jobs hanging for a 120 second TTR, gave that one 93% of the workers' time. Now it goes by how long workers hold the tube's jobs however that ends, which gives it 51% with 3 workers and 62% with 20. That average is `time-reserved-ewma` in `stats-tube`.
+
+**`time-ready`** in `stats-job`: how long a ready job has waited for a worker. `reserve-meta` has the wait that the reserve ended. The docs had said `age - delay` was that, which is wrong for a job that's been released, kicked, lost or held by a group.
+
+**`processing-time-p50`, `-p95` and `-p99` were wrong for a tube with both quick and slow jobs.** They pooled the last 1000 that took under 100 ms with the last 1000 that took longer, so the slow ones counted as half however few they were. With 1 job in 50 slow, the median was a slow job's. They're now of the last 1000 of either.
+
 ## v0.24.0
 
 **Upgrading with `-b`: start once with `--migrate-wal`.** The WAL is now format v10 (below). Nothing is rewritten, but 0.23.0 and older can't read what this version writes. **Back the directory up first, and to roll back, restore the backup.** 0.21.0 to 0.23.0 refuse to start on a directory this version has run on; don't start an older one on it, as it would take the new segments for damage and come up without their jobs.

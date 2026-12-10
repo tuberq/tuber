@@ -17,6 +17,15 @@ cargo fmt -- --check               # Check formatting
 cargo run -- -l 0.0.0.0 -p 11300  # Run server
 ```
 
+## Benchmarking
+
+`./bench.sh` runs `benches/throughput.rs`. Before believing a difference of a few percent:
+
+- **Run the old version against itself too**, shuffled in with the new one's runs: that difference is all noise. On a laptop in use it has reached 25%, so use an idle machine.
+- **Count the server's instructions, not only its time** (`perf stat -e instructions:u,cycles:u`). A change that does more work has more of them. The same instructions in more cycles is about where things are in memory, the code included, and may be luck.
+
+That luck can be large. A change that touched neither made deletes 36% slower on a Ryzen 5600, when one connection held 100,000 jobs: nearly all of such a delete is the scan in `ServerState::unreserve`, whose 15-byte loop had moved to straddle two 64-byte cache lines, which costs a cycle each time round. Any change can move it, either way, so it's not one to undo. To tell, find the loop in `objdump -d` in both builds. Building both with `RUSTFLAGS="-C llvm-args=-align-all-blocks=6"` made them equal, but slow, so it's a test and not for releases; `-align-loops=64` didn't reach that loop.
+
 ## Architecture
 
 The codebase mirrors the original C beanstalkd structure:
@@ -35,6 +44,8 @@ The codebase mirrors the original C beanstalkd structure:
 - **`src/server/losses.rs`** - Lost jobs (#2): `lose_job` puts back a job whose TTR ran out (tick) or whose connection closed (`unregister_conn`), and `LossPolicy` (`--max-losses`, `--loss-delay`) decides from `Job::loss_streak` whether it's ready, delayed or buried. Release, bury and kick reset the streak. Burying goes through `ServerState::bury_job`, as a worker's `bury` does.
 - **`src/conn.rs`** - Per-connection state: current tube (`use`), watched tubes (`watch`), reserved jobs list, reserve mode (FIFO or weighted), whether `RESERVED` carries the job's stats (`reserve-meta`), and read/write buffers.
 - **`src/heap.rs`** - Binary min-heap used for ready queue (priority ordering), delay queue (deadline ordering), and connection timeouts.
+- **`src/histogram.rs`** - How long things took (`Histogram`, three in each tube's stats: `time-ready`, `time-reserved`, `time-total`): cumulative counts up to fixed bounds for Prometheus, and fine log-scale buckets over two rotating windows behind the recent mean, the percentiles and the groups (`groups` finds the separate humps, for `time-reserved-groups`). `weighted-fair` divides by a moving average kept beside it (`TubeStats::record_held`), not by its recent mean, which is too slow to follow an outage.
+- **`src/state_times.rs`** - Each tube's ready and reserved jobs by the second they became so (`StateTimes`), for `longest-time-ready` and `longest-time-reserved`. Kept by `ServerState::set_job_state`, which every change of a job's state goes through, and `count_job`, for a job that joins or leaves the map.
 - **`src/shrink.rs`** - Gives back what a burst grew: once a second the tick shrinks the job, tube and group tables, the `con:` and `rate:` key tables, the set of tubes reserves are parked on, each tube's queues and `idp:` indexes, and the TOAST index, whichever is less than a quarter full (`ServerState::shrink_sparse_collections`).
 - **`src/wal.rs`** - Write-ahead log for persistence (optional, enabled with `-b`).
 - **`src/client.rs`** - Client for connecting to a tuber server, over TCP or a Unix socket. Used by CLI subcommands.
