@@ -81,6 +81,8 @@ const WAL_VERSION_SCHEDULES: u32 = 9;
 const WAL_VERSION_EXT_FIELDS: u32 = 10;
 /// First version with setting records.
 const WAL_VERSION_SETTINGS: u32 = 10;
+/// First version whose losses count towards a job's loss streak.
+const WAL_VERSION_LOSS_STREAKS: u32 = 10;
 
 // Setting kinds
 const SETTING_UNKNOWN: u8 = 0;
@@ -3155,6 +3157,11 @@ impl Wal {
                                             job.reserver_id = None;
 
                                             job.count_change(replay_state, reason);
+                                            // An upgrade mustn't bury a job for
+                                            // losses that cost it nothing then.
+                                            if version < WAL_VERSION_LOSS_STREAKS {
+                                                job.loss_streak = 0;
+                                            }
 
                                             // Do NOT update WAL tracking here.
                                             // The job's wal_file_seq must keep
@@ -6423,6 +6430,44 @@ mod tests {
         let mut wal = Wal::open(dir.path(), config()).unwrap();
         let (jobs, ..) = wal.replay().unwrap();
         assert_eq!(jobs[&1].loss_streak, 0);
+    }
+
+    /// Before v10 a lost job just went back to ready, so an upgrade doesn't
+    /// count those losses: a job with several would be buried at its next.
+    #[test]
+    fn losses_before_v10_don_t_count_towards_a_streak() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = || WalConfig::with_max_file_size(1024 * 1024);
+        let lose = |wal: &mut Wal, job: &mut Job| {
+            let (state, reason) = (JobState::Ready, StateChangeReason::Timeout);
+            wal.write_state_change(job, Some(state), 10, Duration::ZERO, 0, reason)
+                .unwrap();
+        };
+        let mut wal = Wal::open(dir.path(), config()).unwrap();
+        let mut job = make_test_job(1, b"");
+        (job.timeout_ct, job.loss_streak) = (0, 0);
+        wal.write_put(&mut job).unwrap();
+        for _ in 0..6 {
+            lose(&mut wal, &mut job);
+        }
+        drop(wal);
+        let segment = dir.path().join("binlog.000001");
+        let mut bytes = std::fs::read(&segment).unwrap();
+        bytes[4..8].copy_from_slice(&9u32.to_le_bytes());
+        std::fs::write(&segment, bytes).unwrap();
+
+        // Two more, in this version's segment.
+        let mut wal = Wal::open(dir.path(), config()).unwrap();
+        let (mut jobs, ..) = wal.replay().unwrap();
+        let job = jobs.get_mut(&1).unwrap();
+        assert_eq!((job.timeout_ct, job.loss_streak), (6, 0));
+        lose(&mut wal, job);
+        lose(&mut wal, job);
+        drop(wal);
+
+        let mut wal = Wal::open(dir.path(), config()).unwrap();
+        let (jobs, ..) = wal.replay().unwrap();
+        assert_eq!((jobs[&1].timeout_ct, jobs[&1].loss_streak), (8, 2));
     }
 
     #[test]

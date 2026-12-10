@@ -205,8 +205,9 @@ a priority, delay and TTR just like a put.
 
 **The `idp:` trap.** If a fire's job is *buried*, every later fire dedups
 against it and queues nothing. The puts "succeed", and nothing runs until
-someone kicks or deletes that job. Tuber makes this visible rather than
-silent:
+someone kicks or deletes that job. A worker can bury it, and so does tuber
+once it's been lost five times in a row ([Lost
+Jobs](../README.md#lost-jobs)). Tuber makes this visible rather than silent:
 
 - `last-result: "INSERTED 47101 BURIED"` and a rising `buried-streak` in
   `stats-schedule`;

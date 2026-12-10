@@ -101,11 +101,13 @@ A job is **lost** when its TTR runs out, or its worker's connection closes, befo
 
 Each delay varies by up to 20%, so jobs lost together come back apart. Kicking a job starts its count again, as does a worker releasing or burying it. With `-b` the count survives a restart, and the restart itself isn't a loss.
 
-`--max-losses` sets when a job is buried and `--loss-delay` the first delay. Setting both to `0` does what beanstalkd does. Some workers need care:
+`--max-losses` sets when a job is buried and `--loss-delay` the first delay. Setting both to `0` does what beanstalkd does. Some jobs and workers need care:
 
 - **Workers often killed during long jobs**, as on spot instances, can lose a good job five times. Raise `--max-losses`.
 - **`reserve-batch` workers** start every job's TTR at once, so the last jobs in a batch time out if it takes too long. Send `touch-all` as you go.
 - **Workers shutting down** lose any job they still hold. Release them first.
+- **Jobs with an `idp:` or `grp:` tag** hold others up while they're buried: later puts of the key are dropped, a recurring schedule's fires too ([the `idp:` trap](docs/scheduling.md#tags)), and jobs waiting on the group don't start. Kick or delete the buried one.
+- **Workers that vanish while waiting for a job** are still sent one, which counts as a loss. Within about 2 minutes `--tcp-keepalive` closes their connections, sooner than a job can be lost five times. With it off or much longer, or with `--loss-delay 0`, five of them can bury a job.
 
 To know when it happens, alert on the `tuber_job_loss_buries_total` metric. `stats-tube` has the count for each tube (`total-loss-buries`), and `stats-job` how many times in a row a job has been lost (`loss-streak`).
 

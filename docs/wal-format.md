@@ -366,8 +366,8 @@ kind.
 
 A reader takes a reason it doesn't know as `0`.
 
-Timeout and Disconnect also add to the job's loss streak, and Release, Bury and
-Kick end it. One that leaves the job Buried, as the last loss `--max-losses`
+Timeout and Disconnect also add to the job's loss streak, in a segment that's
+v10 or later, and Release, Bury and Kick end it. One that leaves the job Buried, as the last loss `--max-losses`
 allows does, adds to `bury_ct` too.
 
 ### option_string
