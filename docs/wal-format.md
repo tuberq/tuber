@@ -1,6 +1,6 @@
 # WAL + TOAST Binary Format Specification
 
-WAL version 9 + TOAST version 2 — Tuber persistence layer.
+WAL version 10 + TOAST version 2 — Tuber persistence layer.
 
 ## Overview
 
@@ -55,7 +55,7 @@ space, never dangling references. Orphans are reclaimed on the next replay.
 | Offset | Size | Field      | Value                                      |
 |--------|------|------------|--------------------------------------------|
 | 0      | 4    | magic      | `TWAL` (`0x5457414C`)                      |
-| 4      | 4    | version    | `9` (u32 LE) — current; v3–v8 still readable |
+| 4      | 4    | version    | `10` (u32 LE) — current; v3–v9 still readable |
 | 8      | 4    | generation | Replication lineage (u32 LE); `0` for a log never promoted |
 
 **Total: 12 bytes**
@@ -85,6 +85,10 @@ from v9. All share a common envelope:
 
 The CRC32 (`crc32fast`) covers everything from the type byte through the end
 of the payload — the CRC itself is excluded.
+
+From v10 the payload of a FullJob or a StateChange can end in extension
+fields, which a reader that doesn't know them skips: see Extension fields
+below. A record type a reader doesn't know is damage.
 
 ### 0x01 — FullJob (v6+)
 
@@ -141,6 +145,8 @@ below.
 | body_kind (u8)                                                    |  1     <-- v6
 +------------------------------------------------------------------+
 | body section (variant — see below)                                |  variable
++------------------------------------------------------------------+
+| extension fields (see Extension fields)                           |  variable  <-- v10
 +------------------------------------------------------------------+
 ```
 
@@ -211,6 +217,8 @@ v7 appended `change_epoch_secs` (u64) to the payload (30 bytes, record
 47 bytes): the wall-clock second the change was applied, so a delayed
 job replays with its remaining delay. From v8 a delete writes
 `expiry_epoch_secs = 0`; a cooldown gets a Tombstone record of its own.
+From v10 extension fields can follow; before it, a payload of any length
+but these three is damage.
 
 ### 0x03 — Tombstone (v8+)
 
@@ -340,6 +348,35 @@ Variable-length nullable string, used for extension fields.
 - `len = 0` → None (no bytes follow)
 - `len > 0` → Some(string), `len` bytes of UTF-8 follow
 
+### Extension fields (v10+)
+
+Whatever follows the fixed layout of a FullJob or a StateChange is a run of
+fields, up to the end of the payload:
+
+| Offset* | Size | Field | Notes                          |
+|---------|------|-------|--------------------------------|
+| 0       | 1    | id    | which field (u8)               |
+| 1       | 2    | len   | u16 LE                         |
+| 3       | len  | value | the field's own encoding       |
+
+*Offsets relative to the field's start.
+
+None are defined yet, so a record with no fields is what v9 wrote. The two
+record types number their fields separately.
+
+- **A field is added without a version bump.** A reader skips an id it
+  doesn't know. So an older v10 tuber starts on the directory but loses the
+  field, for good once it rewrites the record: from a job, when compaction
+  moves it. Add one only where starting without it is acceptable.
+- **An id is never reused,** and a field's encoding never changes. A field
+  that needs a different encoding gets a new id.
+- **A field is left out when it has nothing to say,** so a job pays only for
+  what it uses.
+- **A field that runs past the payload is damage,** as a bad CRC is.
+
+The fixed layouts don't change within a version, and a new record type
+still needs a bump.
+
 ### Idempotency Tombstones
 
 From v8 each cooldown is a Tombstone record (above). Before v8, the delete
@@ -431,7 +468,7 @@ newest or an older one, and with `--wal-skip-corrupt` too:
 
 ```
 WAL segment /var/lib/tuber/binlog.000412 was written by a newer tuber (WAL
-v10; this binary reads v3-v9). Start the newer version, or restore the
+v11; this binary reads v3-v10). Start the newer version, or restore the
 backup taken before upgrading. If no newer tuber has run on this directory,
 the header is damaged: move the segment aside to start without its records.
 ```
@@ -447,7 +484,7 @@ A version further up is no version a tuber could have written, so the
 header is damaged, and it's handled as a bad header below: an older segment
 stops startup unless `--wal-skip-corrupt` is set, and the newest is set
 aside. The header has no CRC, so damage that leaves the version within 16
-above, such as v9 read as v11, still reads as newer; the message's last
+above, such as v10 read as v14, still reads as newer; the message's last
 sentence is for that case. In TOAST, a version that's neither current nor
 newer is damage like a bad magic.
 
@@ -583,6 +620,26 @@ This prevents multiple tuber instances from writing to the same WAL.
 | 7       | 12 bytes    | StateChange payload gains `change_epoch_secs` (u64), so a delayed job replays with its remaining delay. |
 | 8       | 12 bytes    | Tombstone (0x03) and IdMark (0x04) records. A cooldown no longer depends on its job's FullJob record surviving GC, and job ids never go backwards. Deletes write `expiry_epoch_secs = 0`. Startup on an older WAL needs `--migrate-wal`; an older tuber can't read v8 segments. |
 | 9       | 12 bytes    | ToastMark (0x05) records the TOAST recovery point, so startup tells a torn TOAST tail from corruption. FullJob body kind 0x02 carries the TOAST body's CRC32. ScheduleSet (0x06) and ScheduleFired (0x07) hold the recurring schedules, which were two files beside the WAL. Startup on an older WAL needs `--migrate-wal`. An older tuber sets a v9 newest segment aside as `.corrupt` and starts without it, and refuses an older one. The header's third word, `flags`, was still written as 0 and ignored on read. It later became the replication generation with no version change (see File Header). |
+| 10      | 12 bytes    | FullJob and StateChange can end in extension fields, which a reader that doesn't know them skips. Startup on an older WAL needs `--migrate-wal`. 0.21.0 to 0.23.0 refuse a v10 segment; older tubers take it for damage (below). |
+
+## Compatibility
+
+What each release writes and reads, and what it does with a directory that
+a newer release has written to. Every one needs `--migrate-wal` to start on
+a WAL older than it writes.
+
+| Release     | Writes WAL | Reads WAL | TOAST  | On a newer WAL                     |
+|-------------|------------|-----------|--------|------------------------------------|
+| 0.6         | v5         | v3–v5     | v1     | Skips the newer segments with a warning |
+| 0.7–0.9     | v6         | v3–v6     | v1     | The same                           |
+| 0.10–0.15   | v7         | v3–v7     | v1     | Sets each newer segment aside as `.corrupt` and starts without it |
+| 0.16        | v8         | v3–v8     | v1, v2 | Sets a newer newest segment aside and starts without it; an older one stops startup as damage |
+| 0.17–0.20   | v9         | v3–v9     | v1, v2 | The same as 0.16                   |
+| 0.21–0.23   | v9         | v3–v9     | v1, v2 | Refuses to start, naming both versions, and changes nothing |
+| Next        | v10        | v3–v10    | v1, v2 | The same as 0.21                   |
+
+0.16 and later write TOAST v2, and earlier ones v1. 0.15 refuses to start
+once a v2 TOAST segment exists.
 
 ---
 

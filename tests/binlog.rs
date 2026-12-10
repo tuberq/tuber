@@ -3623,6 +3623,13 @@ async fn ck_wal_v9_fixture(c: &mut TestConn) {
 #[tokio::test]
 async fn test_a_v9_wal_survives_the_upgrade() {
     let dir = wal_fixture("wal-v9");
+    let refusal = match TestServer::try_start_with_migrate_wal(dir.path(), false).await {
+        Ok(_) => panic!("server must refuse a v9 WAL without --migrate-wal"),
+        Err(e) => e.to_string(),
+    };
+    assert!(refusal.contains("v9"), "{refusal}");
+    assert!(refusal.contains("No records are rewritten"), "{refusal}");
+
     let srv = TestServer::try_start_with_migrate_wal(dir.path(), true)
         .await
         .unwrap();

@@ -49,7 +49,10 @@ const WAL_MAGIC: &[u8; 4] = b"TWAL";
 ///   `docs/toast-recovery-point.md`. Recurring schedules moved into the
 ///   WAL too, from two files beside it: a schedule set record holds one
 ///   owner's entries, and a schedule fired record one entry's last fire.
-pub const WAL_VERSION: u32 = 9;
+/// - v10: `FullJob` and state-change records can end in extension fields,
+///   each an id, a length and its bytes ([`PayloadReader::ext_field`]). A
+///   reader skips the ids it doesn't know, so a later field needs no bump.
+pub const WAL_VERSION: u32 = 10;
 /// The oldest WAL version this binary reads.
 pub const WAL_VERSION_MIN: u32 = 3;
 
@@ -71,6 +74,8 @@ const WAL_VERSION_TOMBSTONES: u32 = 8;
 const WAL_VERSION_TOAST_MARKS: u32 = 9;
 /// First version with schedule records.
 const WAL_VERSION_SCHEDULES: u32 = 9;
+/// First version with extension fields.
+const WAL_VERSION_EXT_FIELDS: u32 = 10;
 /// Size of an id-mark record: type(1) + high_water(8) + payload_len(4) + crc(4).
 #[cfg(test)]
 const ID_MARK_RECORD_SIZE: usize = 1 + 8 + 4 + 4;
@@ -1024,6 +1029,10 @@ impl<'a> PayloadReader<'a> {
         Ok(self.take(1)?[0])
     }
 
+    fn u16(&mut self) -> Result<u16, WalError> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+    }
+
     fn u32(&mut self) -> Result<u32, WalError> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
@@ -1033,7 +1042,7 @@ impl<'a> PayloadReader<'a> {
     }
 
     fn str16(&mut self) -> Result<String, WalError> {
-        let len = u16::from_le_bytes(self.take(2)?.try_into().unwrap());
+        let len = self.u16()?;
         String::from_utf8(self.take(len as usize)?.to_vec()).map_err(|_| WalError::InvalidData)
     }
 
@@ -1058,6 +1067,17 @@ impl<'a> PayloadReader<'a> {
             1 => self.time().map(Some),
             _ => Err(WalError::InvalidData),
         }
+    }
+
+    /// The next of the extension fields (v10) a payload ends in, as its id
+    /// and value: `id u8 + len u16 + bytes`. `None` at the payload's end.
+    fn ext_field(&mut self) -> Result<Option<(u8, &'a [u8])>, WalError> {
+        if self.0.is_empty() {
+            return Ok(None);
+        }
+        let id = self.u8()?;
+        let len = self.u16()?;
+        Ok(Some((id, self.take(len as usize)?)))
     }
 
     /// The payload must be used up: anything left over is damage.
@@ -1133,7 +1153,7 @@ pub fn deserialize_record(data: &[u8], version: u32) -> Result<(WalRecord, usize
     let record_type = data[0];
     match record_type {
         RECORD_TYPE_FULL_JOB => deserialize_full_job(data, version),
-        RECORD_TYPE_STATE_CHANGE => deserialize_state_change(data),
+        RECORD_TYPE_STATE_CHANGE => deserialize_state_change(data, version),
         RECORD_TYPE_TOMBSTONE if version >= WAL_VERSION_TOMBSTONES => deserialize_tombstone(data),
         RECORD_TYPE_ID_MARK if version >= WAL_VERSION_TOMBSTONES => deserialize_id_mark(data),
         RECORD_TYPE_TOAST_MARK if version >= WAL_VERSION_TOAST_MARKS => {
@@ -1370,7 +1390,14 @@ fn deserialize_full_job(data: &[u8], version: u32) -> Result<(WalRecord, usize),
         off += body_len;
         BodyRef::new_inline(body)
     };
-    let _ = off;
+
+    // Extension fields (v10). None are defined yet, so each is skipped, but
+    // one that doesn't fit is damage. Earlier versions wrote none, and
+    // ignored anything here.
+    if version >= WAL_VERSION_EXT_FIELDS {
+        let mut ext = PayloadReader(&payload[off..]);
+        while ext.ext_field()?.is_some() {}
+    }
 
     let delay = Duration::from_nanos(delay_nanos);
     let ttr = Duration::from_nanos(ttr_nanos);
@@ -1435,14 +1462,18 @@ fn deserialize_full_job(data: &[u8], version: u32) -> Result<(WalRecord, usize),
     Ok((WalRecord::FullJob(Box::new(job)), total_len))
 }
 
-fn deserialize_state_change(data: &[u8]) -> Result<(WalRecord, usize), WalError> {
+fn deserialize_state_change(data: &[u8], version: u32) -> Result<(WalRecord, usize), WalError> {
     // The payload's length gives its version: v3 (21), v4-v6 (22) or v7
-    // (30), so a newer reader can still decode older, shorter records.
+    // (30), so a newer reader can still decode older, shorter records. From
+    // v10, extension fields can follow the 30.
     let (job_id, payload, total_len) = unframe_record(data)?;
     let payload_len = payload.len() as u32;
+    let has_ext_fields =
+        payload_len > STATE_CHANGE_PAYLOAD_LEN_V7 && version >= WAL_VERSION_EXT_FIELDS;
     if payload_len != STATE_CHANGE_PAYLOAD_LEN_V3
         && payload_len != STATE_CHANGE_PAYLOAD_LEN_V4
         && payload_len != STATE_CHANGE_PAYLOAD_LEN_V7
+        && !has_ext_fields
     {
         return Err(WalError::InvalidData);
     }
@@ -1466,6 +1497,8 @@ fn deserialize_state_change(data: &[u8]) -> Result<(WalRecord, usize), WalError>
     } else {
         0
     };
+    // None are defined yet: as in a `FullJob`, each is skipped.
+    while r.ext_field()?.is_some() {}
 
     Ok((
         WalRecord::StateChange {
@@ -3719,6 +3752,84 @@ mod tests {
             epoch,
         );
         assert_eq!(record, expected);
+    }
+
+    // --- Extension fields (v10) ---
+
+    /// `record` with `fields` added to the end of its payload.
+    fn with_fields(record: &[u8], fields: &[u8]) -> Vec<u8> {
+        let (job_id, payload, _) = unframe_record(record).unwrap();
+        let mut p = Payload::with_capacity(payload.len() + fields.len());
+        p.0.extend_from_slice(payload);
+        p.0.extend_from_slice(fields);
+        p.frame(record[0], job_id)
+    }
+
+    /// Two fields no tuber writes, the second empty.
+    const UNKNOWN_FIELDS: &[u8] = &[254, 3, 0, b'a', b'b', b'c', 255, 0, 0];
+
+    fn a_state_change() -> Vec<u8> {
+        let reason = StateChangeReason::Release;
+        serialize_state_change(7, Some(JobState::Delayed), 1, 2, 3, reason, 4)
+    }
+
+    #[test]
+    fn a_job_s_unknown_fields_are_skipped() {
+        let inline = make_test_job(7, b"data");
+        let mut external = make_test_job(8, b"data");
+        external_body(&mut external);
+        for job in [inline, external] {
+            let plain = serialize_full_job(&job);
+            let record = with_fields(&plain, UNKNOWN_FIELDS);
+            for version in [WAL_VERSION, 9] {
+                let (rec, consumed) = deserialize_record(&record, version).unwrap();
+                assert_eq!(consumed, record.len());
+                let WalRecord::FullJob(job) = rec else {
+                    panic!("expected FullJob");
+                };
+                assert_eq!(serialize_full_job(&job), plain);
+            }
+        }
+    }
+
+    #[test]
+    fn a_state_change_s_unknown_fields_are_skipped() {
+        let record = with_fields(&a_state_change(), UNKNOWN_FIELDS);
+        let (rec, consumed) = deserialize_record(&record, WAL_VERSION).unwrap();
+        assert_eq!(consumed, record.len());
+        let WalRecord::StateChange {
+            job_id,
+            change_epoch_secs,
+            ..
+        } = rec
+        else {
+            panic!("expected StateChange");
+        };
+        assert_eq!((job_id, change_epoch_secs), (7, 4));
+
+        // Before v10 the payload had to be one of three lengths.
+        assert!(matches!(
+            deserialize_record(&record, 9),
+            Err(WalError::InvalidData)
+        ));
+    }
+
+    #[test]
+    fn a_field_that_runs_past_its_record_is_damage() {
+        let job = serialize_full_job(&make_test_job(7, b"data"));
+        for record in [job, a_state_change()] {
+            for cut in [&[254][..], &[254, 3], &[254, 3, 0], &[254, 3, 0, b'a']] {
+                let record = with_fields(&record, cut);
+                assert!(
+                    matches!(
+                        deserialize_record(&record, WAL_VERSION),
+                        Err(WalError::InvalidData)
+                    ),
+                    "record type {}, {cut:?}",
+                    record[0]
+                );
+            }
+        }
     }
 
     // --- Corruption / edge-case tests ---
