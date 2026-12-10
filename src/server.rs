@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
 
@@ -13,6 +13,7 @@ use crate::body_store::BodyStore;
 use crate::con::ConKeys;
 use crate::conn::{ConnState, ReserveMode, WatchedTube};
 use crate::job::{BodyId, BodyRef, Job, JobExt, JobState, URGENT_THRESHOLD};
+use crate::net::{self, Conn, Listener};
 use crate::protocol::{self, BatchJob, Command, MAX_DELETE_BATCH, ReservedJob, Response};
 use crate::tube::{Cooldown, Tube, TubeStats};
 use crate::wal::{IdpTombstone, StateChangeReason, Wal, WalObserver};
@@ -5203,9 +5204,10 @@ pub const DEFAULT_PORT: u16 = 11300;
 /// code can build an observer (`ee/`'s replication does), so a command line
 /// has nothing to say.
 pub struct ServerConfig {
-    /// Listen address; see [`DEFAULT_LISTEN_ADDR`].
+    /// Listen address, or `unix:<path>` for a Unix socket; see
+    /// [`DEFAULT_LISTEN_ADDR`].
     pub addr: String,
-    /// Listen port; see [`DEFAULT_PORT`].
+    /// Listen port, unused on a Unix socket; see [`DEFAULT_PORT`].
     pub port: u16,
     /// Largest single job body accepted, in bytes.
     pub max_job_size: u32,
@@ -5224,7 +5226,8 @@ pub struct ServerConfig {
     pub wal_skip_corrupt: bool,
     /// Serve Prometheus metrics on this port; `None` = disabled.
     pub metrics_port: Option<u16>,
-    /// Address the metrics endpoint listens on; `None` = the `addr` one.
+    /// Address the metrics endpoint listens on; `None` = the `addr` one, or
+    /// loopback when that's a Unix socket.
     pub metrics_listen: Option<String>,
     /// Instance name, echoed in logs and `stats`.
     pub name: Option<String>,
@@ -5232,7 +5235,8 @@ pub struct ServerConfig {
     pub max_connections: Option<usize>,
     /// Idle-connection pruning; `None` = disabled.
     pub conn_idle_timeout: Option<Duration>,
-    /// TCP keepalive idle time on accepted sockets; `None` = off.
+    /// TCP keepalive idle time on accepted sockets; `None` = off, as it
+    /// always is on a Unix socket.
     pub tcp_keepalive: Option<Duration>,
     /// Tap on the WAL write path, attached after replay and before the
     /// first serving write; see [`WalObserver`]. Ignored (dropped) when
@@ -5265,8 +5269,8 @@ impl Default for ServerConfig {
 
 /// Start the beanstalkd server.
 ///
-/// WAL replay runs *before* the TCP listener is bound, so the accept port
-/// only becomes reachable once the server is ready to handle commands. This
+/// WAL replay runs *before* the listener is bound, so the accept port only
+/// becomes reachable once the server is ready to handle commands. This
 /// makes TCP-level health checks (e.g. `nc -z host 11300`) an honest signal of
 /// readiness — during replay there is nothing to connect to, rather than a
 /// listening socket that silently never calls `accept()`.
@@ -5289,10 +5293,11 @@ pub async fn run(config: ServerConfig) -> io::Result<()> {
         tcp_keepalive,
         wal_observer,
     } = config;
+    let on_unix_socket = net::unix_path(&addr).is_some();
     let fd_budget = Arc::new(
         FdBudget::new(max_connections)
             .with_idle_timeout(conn_idle_timeout)
-            .with_tcp_keepalive(tcp_keepalive),
+            .with_tcp_keepalive(tcp_keepalive.filter(|_| !on_unix_socket)),
     );
     let state = build_state(StateConfig {
         max_job_size,
@@ -5307,7 +5312,7 @@ pub async fn run(config: ServerConfig) -> io::Result<()> {
         wal_observer,
     })?;
 
-    let listener = TcpListener::bind((addr.as_str(), port)).await?;
+    let listener = Listener::bind(&addr, port).await?;
     let mut opts = format!(" max-job-size={max_job_size}");
     match max_job_bytes {
         Some(b) => opts.push_str(&format!(" max-jobs-size={b}")),
@@ -5327,9 +5332,11 @@ pub async fn run(config: ServerConfig) -> io::Result<()> {
     if let Some(d) = fd_budget.idle_timeout() {
         opts.push_str(&format!(" conn-idle-timeout={}s", d.as_secs()));
     }
-    // Always logged: it's on by default, so "off" is a deliberate choice.
+    // Always logged on TCP: it's on by default there, so "off" is a
+    // deliberate choice.
     match fd_budget.tcp_keepalive() {
         Some(d) => opts.push_str(&format!(" tcp-keepalive={}s", d.as_secs())),
+        None if on_unix_socket => {}
         None => opts.push_str(" tcp-keepalive=off"),
     }
     if let Some(ref dir) = wal_dir {
@@ -5340,33 +5347,41 @@ pub async fn run(config: ServerConfig) -> io::Result<()> {
             opts.push_str(&format!(" sync={}ms", sync_interval.as_millis()));
         }
     }
-    let listen_addr = listener.local_addr()?.ip();
-    // Metrics listen where the protocol does unless given their own address.
-    let metrics_addr = metrics_listen.unwrap_or_else(|| listen_addr.to_string());
+    // Where the metrics endpoint listens unless given its own address (where
+    // the protocol does, or loopback for want of one), and where it dials
+    // this server.
+    let (metrics_default, own_addr) = match &listener {
+        Listener::Tcp(l) => {
+            let ip = l.local_addr()?.ip();
+            (ip.to_string(), format!("{ip}:{port}"))
+        }
+        Listener::Unix(_) => ("127.0.0.1".to_string(), addr.clone()),
+    };
+    let metrics_addr = metrics_listen.unwrap_or(metrics_default);
     if let Some(mp) = metrics_port {
         opts.push_str(&format!(" metrics={metrics_addr}:{mp}"));
     }
+    let listening_on = if on_unix_socket {
+        addr
+    } else {
+        format!("{addr}:{port}")
+    };
     if let Some(ref n) = name {
         tracing::info!(
-            "tuber v{} [{}] listening on {}:{}{opts}",
+            "tuber v{} [{}] listening on {listening_on}{opts}",
             env!("CARGO_PKG_VERSION"),
             n,
-            addr,
-            port
         );
     } else {
         tracing::info!(
-            "tuber v{} listening on {}:{}{opts}",
+            "tuber v{} listening on {listening_on}{opts}",
             env!("CARGO_PKG_VERSION"),
-            addr,
-            port
         );
     }
 
     if let Some(mp) = metrics_port {
-        let beanstalk_addr = format!("{listen_addr}:{port}");
         tokio::spawn(async move {
-            if let Err(e) = crate::metrics::serve(&metrics_addr, mp, beanstalk_addr).await {
+            if let Err(e) = crate::metrics::serve(&metrics_addr, mp, own_addr).await {
                 tracing::error!("metrics server error: {e}");
             }
         });
@@ -5705,7 +5720,12 @@ fn fail_pending(pending: &mut Vec<(oneshot::Sender<Response>, Response)>) {
 }
 
 /// Run the engine task and accept loop with a fully-built [`ServerState`].
-async fn serve(listener: TcpListener, mut state: ServerState, max_job_size: u32) -> io::Result<()> {
+async fn serve(
+    listener: impl Into<Listener>,
+    mut state: ServerState,
+    max_job_size: u32,
+) -> io::Result<()> {
+    let listener = listener.into();
     // Grabbed before `state` moves into the engine task.
     let fd_budget_for_accept = Arc::clone(&state.fd_budget);
     let (engine_tx, mut engine_rx) = mpsc::channel::<EngineMsg>(1024);
@@ -5927,8 +5947,8 @@ async fn serve(listener: TcpListener, mut state: ServerState, max_job_size: u32)
     loop {
         tokio::select! {
             result = listener.accept() => {
-                let (socket, peer) = match result {
-                    Ok(pair) => pair,
+                let conn = match result {
+                    Ok(conn) => conn,
                     Err(e) => {
                         // An accept error must never terminate the server. These are
                         // properties of one connection attempt or of transient
@@ -5972,11 +5992,10 @@ async fn serve(listener: TcpListener, mut state: ServerState, max_job_size: u32)
                 // unsolicited line would be read as the response to whatever
                 // command it sends next.
                 if !fd_budget.try_acquire() {
-                    drop(socket);
                     if last_refuse_warn.is_none_or(|t| t.elapsed() >= ACCEPT_WARN_INTERVAL) {
                         last_refuse_warn = Some(std::time::Instant::now());
                         tracing::warn!(
-                            peer = %peer,
+                            peer = %conn,
                             connections = fd_budget.connections(),
                             max = fd_budget.max_connections().unwrap_or(0),
                             storage_fds = fd_budget.storage_fds(),
@@ -5986,21 +6005,33 @@ async fn serve(listener: TcpListener, mut state: ServerState, max_job_size: u32)
                              held by TOAST/WAL; raise `ulimit -n` or set --max-connections.",
                         );
                     }
+                    drop(conn);
                     continue;
                 }
-                let _ = socket.set_nodelay(true);
-                if let Some(idle) = fd_budget.tcp_keepalive()
-                    && let Err(e) = set_tcp_keepalive(&socket, idle)
-                {
-                    tracing::debug!(peer = %peer, "could not enable TCP keepalive: {e}");
+                if let Conn::Tcp(socket, peer) = &conn {
+                    let _ = socket.set_nodelay(true);
+                    if let Some(idle) = fd_budget.tcp_keepalive()
+                        && let Err(e) = set_tcp_keepalive(socket, idle)
+                    {
+                        tracing::debug!(peer = %peer, "could not enable TCP keepalive: {e}");
+                    }
                 }
-                tracing::debug!("accepted connection from {}", peer);
+                tracing::debug!("accepted connection from {conn}");
 
                 let tx = engine_tx.clone();
                 let budget = Arc::clone(&fd_budget);
                 let idle_timeout = fd_budget.idle_timeout();
                 tokio::spawn(async move {
-                    handle_connection(socket, tx, max_job_size, idle_timeout).await;
+                    match conn {
+                        Conn::Tcp(socket, _) => {
+                            let (reader, writer) = socket.into_split();
+                            handle_connection(reader, writer, tx, max_job_size, idle_timeout).await;
+                        }
+                        Conn::Unix(socket) => {
+                            let (reader, writer) = socket.into_split();
+                            handle_connection(reader, writer, tx, max_job_size, idle_timeout).await;
+                        }
+                    }
                     // Released here rather than inside handle_connection so the
                     // slot is held for the socket's entire life, including the
                     // drop at the end of this task.
@@ -6117,8 +6148,8 @@ async fn engine_approves_prune(
 /// The `take` budget is recomputed from what has already accumulated, so a
 /// client dribbling a line across several attempts still stops at
 /// `MAX_LINE_LEN` in total rather than getting a fresh allowance each time.
-async fn read_command_line(
-    reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+async fn read_command_line<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
     line_buf: &mut Vec<u8>,
     conn_id: u64,
     engine_tx: &mpsc::Sender<EngineMsg>,
@@ -6180,8 +6211,8 @@ async fn read_command_line(
 ///
 /// Returns `Ok(true)` when the buffer is full, `Ok(false)` when the deadline
 /// fired and the engine agreed to close.
-async fn read_body_exact(
-    reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+async fn read_body_exact<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
     buf: &mut [u8],
     conn_id: u64,
     engine_tx: &mpsc::Sender<EngineMsg>,
@@ -6230,8 +6261,8 @@ const DRAIN_CHUNK: usize = 8192;
 ///
 /// Returns `Ok(true)` when fully drained, `Ok(false)` when the deadline fired
 /// and the engine agreed to close.
-async fn drain_bytes(
-    reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+async fn drain_bytes<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
     n: u64,
     conn_id: u64,
     engine_tx: &mpsc::Sender<EngineMsg>,
@@ -6302,8 +6333,8 @@ fn frame_grow_to(filled: usize, total: usize) -> usize {
 /// the command line is for. A frame over the limit is discarded unread. The
 /// buffer grows as the frame arrives ([`frame_grow_to`]).
 #[allow(clippy::too_many_arguments)]
-async fn read_put_batch(
-    reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+async fn read_put_batch<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
     count: u32,
     bytes: u32,
     max_job_size: u32,
@@ -6406,10 +6437,10 @@ async fn read_put_batch(
 /// Bytes that arrive instead are the client's next command, pipelined: they
 /// stay in `reader`'s buffer and the wait carries on unwatched, as it does
 /// when the buffer already held some.
-async fn await_parked_reply(
+async fn await_parked_reply<R: AsyncRead + Unpin>(
     conn_id: u64,
     engine_tx: &mpsc::Sender<EngineMsg>,
-    reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+    reader: &mut BufReader<R>,
     mut reply_rx: oneshot::Receiver<Response>,
 ) -> Result<Response, oneshot::error::RecvError> {
     if !reader.buffer().is_empty() {
@@ -6441,7 +6472,7 @@ const RESP_BUF_KEEP_BYTES: usize = 64 * 1024;
 /// rather than copied in behind its line. A buffer grown past
 /// [`RESP_BUF_KEEP_BYTES`] anyway, by a `reserve-batch` say, is shrunk once
 /// sent, rather than held at that size until the connection closes.
-async fn send_response<W: tokio::io::AsyncWrite + Unpin>(
+async fn send_response<W: AsyncWrite + Unpin>(
     writer: &mut W,
     buf: &mut Vec<u8>,
     resp: &Response,
@@ -6463,7 +6494,7 @@ async fn send_response<W: tokio::io::AsyncWrite + Unpin>(
 }
 
 /// Write all of `parts`, in as many writes as it takes.
-async fn write_all_vectored<W: tokio::io::AsyncWrite + Unpin>(
+async fn write_all_vectored<W: AsyncWrite + Unpin>(
     writer: &mut W,
     mut parts: &mut [IoSlice<'_>],
 ) -> io::Result<()> {
@@ -6477,15 +6508,18 @@ async fn write_all_vectored<W: tokio::io::AsyncWrite + Unpin>(
     Ok(())
 }
 
-async fn handle_connection(
-    socket: tokio::net::TcpStream,
+async fn handle_connection<R, W>(
+    reader: R,
+    mut writer: W,
     engine_tx: mpsc::Sender<EngineMsg>,
     max_job_size: u32,
     idle_timeout: Option<Duration>,
-) {
+) where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
     let conn_id = NEXT_CONN_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-    let (reader, mut writer) = socket.into_split();
     let mut reader = BufReader::new(reader);
     // Read raw bytes, not a String: beanstalkd's protocol is byte-oriented, so
     // a non-UTF-8 command line must be answered with UNKNOWN_COMMAND rather than

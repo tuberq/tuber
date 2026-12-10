@@ -1,11 +1,17 @@
 use std::collections::HashMap;
 use std::io;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
+use crate::net;
+
+/// A connection's halves, TCP or Unix.
+type Reader = Box<dyn AsyncRead + Send + Sync + Unpin>;
+type Writer = Box<dyn AsyncWrite + Send + Sync + Unpin>;
+
 pub struct TuberClient {
-    reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
-    writer: tokio::net::tcp::OwnedWriteHalf,
+    reader: BufReader<Reader>,
+    writer: Writer,
 }
 
 pub enum ReserveResult {
@@ -104,10 +110,20 @@ fn validate_token(kind: &str, s: &str) -> io::Result<()> {
 }
 
 impl TuberClient {
+    /// Connect to `addr`: `host:port`, or `unix:<path>`.
     pub async fn connect(addr: &str) -> io::Result<Self> {
-        let stream = TcpStream::connect(addr).await?;
-        stream.set_nodelay(true)?;
-        let (reader, writer) = stream.into_split();
+        let (reader, writer): (Reader, Writer) = match net::unix_path(addr) {
+            Some(path) => {
+                let (reader, writer) = net::connect_unix(path).await?.into_split();
+                (Box::new(reader), Box::new(writer))
+            }
+            None => {
+                let stream = TcpStream::connect(addr).await?;
+                stream.set_nodelay(true)?;
+                let (reader, writer) = stream.into_split();
+                (Box::new(reader), Box::new(writer))
+            }
+        };
         Ok(Self {
             reader: BufReader::new(reader),
             writer,
@@ -452,13 +468,13 @@ pub fn parse_yaml_list(yaml: &str) -> Vec<String> {
 /// first. `TUBER_URL` is what the Ruby gem reads, `TUBER_ADDR` what
 /// tuber-cli/tuber-tui read before they adopted `TUBER_URL`, and
 /// `BEANSTALKD_URL` the beanstalkd convention. Despite the names, each holds a
-/// bare `[host][:port]`, not a URL with a scheme.
+/// bare `[host][:port]` or `unix:<path>`, not a URL.
 pub const ADDR_ENV_VARS: [&str; 3] = ["TUBER_URL", "TUBER_ADDR", "BEANSTALKD_URL"];
 
 /// The address a client subcommand dials: `flag` if given, else the first
 /// non-empty var in [`ADDR_ENV_VARS`] (looked up through `env`), else
 /// `localhost:11300`. Accepts `host:port`, `host` (port 11300), or `:port`
-/// (localhost) — the same forms as tuber-cli.
+/// (localhost), as tuber-cli does, or `unix:<path>`.
 pub fn resolve_addr(flag: Option<&str>, env: impl Fn(&str) -> Option<String>) -> String {
     let given = flag.map(str::to_string).or_else(|| {
         ADDR_ENV_VARS
@@ -471,6 +487,7 @@ pub fn resolve_addr(flag: Option<&str>, env: impl Fn(&str) -> Option<String>) ->
     } else if let Some(port) = given.strip_prefix(':') {
         format!("localhost:{port}")
     } else if given.contains(':') {
+        // `host:port` or `unix:<path>`.
         given.to_string()
     } else {
         format!("{given}:11300")
@@ -499,6 +516,16 @@ mod tests {
         );
         assert_eq!(resolve_addr(Some("q.internal"), &none), "q.internal:11300");
         assert_eq!(resolve_addr(Some(":1234"), &none), "localhost:1234");
+    }
+
+    #[test]
+    fn resolve_addr_leaves_a_unix_socket_as_it_is() {
+        let none = env(&[]);
+        for addr in ["unix:/run/tuber.sock", "unix:tmp/tuber.sock", "unix:a:1"] {
+            assert_eq!(resolve_addr(Some(addr), &none), addr);
+        }
+        let url = env(&[("TUBER_URL", "unix:tmp/tuber.sock")]);
+        assert_eq!(resolve_addr(None, &url), "unix:tmp/tuber.sock");
     }
 
     #[test]

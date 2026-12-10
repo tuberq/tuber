@@ -81,7 +81,8 @@ struct Cli {
 /// its hook.
 #[derive(Args, Debug)]
 pub struct ServerArgs {
-    /// Listen address
+    /// Listen address, or unix:<path> to listen on a Unix socket instead
+    /// of a TCP port
     #[arg(
         short = 'l',
         long,
@@ -90,7 +91,7 @@ pub struct ServerArgs {
     )]
     pub listen: String,
 
-    /// Listen port
+    /// Listen port (unused with a Unix socket)
     #[arg(
         short = 'p',
         long,
@@ -242,7 +243,8 @@ pub struct ServerArgs {
     #[arg(long, env = "TUBER_METRICS_PORT")]
     pub metrics_port: Option<u16>,
 
-    /// Address the metrics endpoint listens on [default: the -l address].
+    /// Address the metrics endpoint listens on [default: the -l address,
+    /// or 127.0.0.1 if that's a Unix socket].
     /// Set it to keep metrics private while the queue port is public, e.g.
     /// `-l 0.0.0.0 --metrics-listen 127.0.0.1`.
     #[arg(long, env = "TUBER_METRICS_LISTEN")]
@@ -295,8 +297,8 @@ enum Commands {
         #[arg(short = 'c', long)]
         con: Option<String>,
 
-        /// Server address [host][:port] [default: $TUBER_URL, $TUBER_ADDR,
-        /// $BEANSTALKD_URL, then localhost:11300]
+        /// Server address: [host][:port] or unix:<path> [default:
+        /// $TUBER_URL, $TUBER_ADDR, $BEANSTALKD_URL, then localhost:11300]
         #[arg(short = 'a', long)]
         addr: Option<String>,
     },
@@ -307,16 +309,16 @@ enum Commands {
         #[arg(short = 't', long)]
         tube: Option<String>,
 
-        /// Server address [host][:port] [default: $TUBER_URL, $TUBER_ADDR,
-        /// $BEANSTALKD_URL, then localhost:11300]
+        /// Server address: [host][:port] or unix:<path> [default:
+        /// $TUBER_URL, $TUBER_ADDR, $BEANSTALKD_URL, then localhost:11300]
         #[arg(short = 'a', long)]
         addr: Option<String>,
     },
 
     /// List all tubes with job counts
     Tubes {
-        /// Server address [host][:port] [default: $TUBER_URL, $TUBER_ADDR,
-        /// $BEANSTALKD_URL, then localhost:11300]
+        /// Server address: [host][:port] or unix:<path> [default:
+        /// $TUBER_URL, $TUBER_ADDR, $BEANSTALKD_URL, then localhost:11300]
         #[arg(short = 'a', long)]
         addr: Option<String>,
     },
@@ -327,8 +329,8 @@ enum Commands {
         #[arg(short = 'o', long)]
         owner: Option<String>,
 
-        /// Server address [host][:port] [default: $TUBER_URL, $TUBER_ADDR,
-        /// $BEANSTALKD_URL, then localhost:11300]
+        /// Server address: [host][:port] or unix:<path> [default:
+        /// $TUBER_URL, $TUBER_ADDR, $BEANSTALKD_URL, then localhost:11300]
         #[arg(short = 'a', long)]
         addr: Option<String>,
     },
@@ -349,8 +351,8 @@ enum Commands {
         #[arg(short = 'j', long, default_value_t = 1)]
         parallel: usize,
 
-        /// Server address [host][:port] [default: $TUBER_URL, $TUBER_ADDR,
-        /// $BEANSTALKD_URL, then localhost:11300]
+        /// Server address: [host][:port] or unix:<path> [default:
+        /// $TUBER_URL, $TUBER_ADDR, $BEANSTALKD_URL, then localhost:11300]
         #[arg(short = 'a', long)]
         addr: Option<String>,
     },
@@ -489,6 +491,21 @@ fn server_config(args: ServerArgs, server: &ArgMatches) -> ServerConfig {
             tracing::warn!(
                 "--max-storage-bytes / TUBER_MAX_STORAGE_BYTES is ignored without --binlog-dir (running in-memory)"
             );
+        }
+    }
+
+    // Likewise the flags for TCP, on a Unix socket.
+    if crate::net::unix_path(&listen).is_some() {
+        for (id, flag) in [
+            ("port", "--port / TUBER_PORT"),
+            ("tcp_keepalive", "--tcp-keepalive / TUBER_TCP_KEEPALIVE"),
+        ] {
+            if server
+                .value_source(id)
+                .is_some_and(|src| src != ValueSource::DefaultValue)
+            {
+                tracing::warn!("{flag} is ignored on a Unix socket (listening on {listen})");
+            }
         }
     }
 

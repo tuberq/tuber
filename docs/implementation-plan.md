@@ -310,7 +310,7 @@ performing operations, restarting, and verifying persistence:
 - `-u` user flag (drop privileges)
 - Instance ID generation (random hex)
 - `rusage` stats (`libc::getrusage`)
-- Unix socket support (`-l unix:/path`)
+- Unix socket support (`-l unix:/path`) -- DONE
 - Exact YAML stats format matching C output
 
 ---

@@ -310,13 +310,9 @@ whatever was already buffered. This applies on both sides of the upgrade. It is
 the classic upgrade bug and it only appears under load, when the next bytes
 happen to coalesce into the same segment as the header block.
 
-**The enabling refactor.** `handle_connection` (`src/server.rs`) takes a
-concrete `TcpStream` and calls `.into_split()`; `TuberClient` (`src/client.rs`)
-stores `BufReader<OwnedReadHalf>` and `OwnedWriteHalf`. Both need to be generic
-over the stream — boxed trait objects are simplest, and one vtable dispatch per
-read is invisible next to the syscall. Every other method in `client.rs`
-(`put`, `reserve_with_timeout`, `touch_all`, …) is untouched, since they only
-ever touch `self.reader` and `self.writer`. This also unblocks unix sockets.
+**The enabling refactor** is done, for unix sockets: `handle_connection`
+(`src/server.rs`) is generic over its reader and writer, and `TuberClient`
+(`src/client.rs`) boxes its own, so either end can run over an upgraded stream.
 
 **Never log the credential.** The `-V` tracing paths and any `BAD_FORMAT` echo
 must redact `Authorization`.
