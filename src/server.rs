@@ -1533,6 +1533,8 @@ impl ServerState {
                 self.stats.op_ct[OP_STATS] += 1;
                 self.cmd_stats_group(&group)
             }
+            Command::ListGroups => self.cmd_list_groups(),
+            Command::StatsIdp { tube, key } => self.cmd_stats_idp(&tube, &key),
             Command::ConSet(cs) => self.cmd_con_set(&cs),
             Command::StatsCon { key } => self.cmd_stats_con(&key),
             Command::ListCons => self.cmd_list_cons(),
@@ -3629,6 +3631,55 @@ impl ServerState {
             delayed,
             buried,
             gs.waiting_jobs.len(),
+        );
+        Response::Ok(yaml.into_bytes())
+    }
+
+    /// The unfinished groups: those with jobs not yet deleted, or `aft:` jobs
+    /// waiting. Bare, as `list-tubes` is, for the readers of that
+    /// (`client::parse_yaml_list`); a group's name holds only the characters
+    /// a tube's may.
+    fn cmd_list_groups(&self) -> Response {
+        let mut yaml = "---\n".to_string();
+        for (name, _) in self.groups.iter().filter(|(_, gs)| !gs.is_idle()) {
+            yaml.push_str(&format!("- {name}\n"));
+        }
+        Response::Ok(yaml.into_bytes())
+    }
+
+    /// The job an `idp:` key names in a tube, live or in cooldown: what a put
+    /// with the key would be answered with ([`ServerState::idempotent_retry`]),
+    /// without putting one.
+    fn cmd_stats_idp(&self, tube_name: &str, key: &str) -> Response {
+        let Some(tube) = self.tubes.get(tube_name) else {
+            return Response::NotFound;
+        };
+        let (id, state, cooldown_left) = if let Some(id) = tube.idempotency_keys.get(key)
+            && let Some(job) = self.jobs.get(id)
+        {
+            (*id, job.state.as_str(), 0)
+        } else if let Some(cooldown) = tube.idempotency_cooldowns.get(key)
+            && let Ok(left) = cooldown.expires_at.duration_since(SystemTime::now())
+            && !left.is_zero()
+        {
+            // Rounded up, so that only an ended cooldown shows 0.
+            let secs = left.as_secs() + u64::from(left.subsec_nanos() > 0);
+            (cooldown.job_id, "deleted", secs)
+        } else {
+            return Response::NotFound;
+        };
+        let yaml = format!(
+            "---\n\
+             tube: {}\n\
+             key: {}\n\
+             id: {}\n\
+             state: {}\n\
+             cooldown-left: {}\n",
+            Quoted(tube_name),
+            Quoted(key),
+            id,
+            state,
+            cooldown_left,
         );
         Response::Ok(yaml.into_bytes())
     }

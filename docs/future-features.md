@@ -105,6 +105,10 @@ Tracks min/max/average processing time per tube using an exponentially weighted 
 
 Post-completion idempotency via tombstone with TTL (`idp:key:N`) — prevents re-insertion of a recently completed job for N seconds after deletion. Tombstones are persisted in the WAL and restored on replay.
 
+### `list-groups` and `stats-idp <tube> <key>`
+
+The unfinished groups, and one `idp:` key's job or cooldown. There's no `list-aft`, since `aft:` names a group and `stats-group` has its `waiting-jobs`, and no `list-idp`: with a key per job the list could run to millions.
+
 ## Partially Done
 
 ### Command Counters
@@ -195,14 +199,7 @@ Planned for WAL v10. `con:` has done two jobs since 0.22.0: how many run at once
 
 ### Several `grp:` groups on one job
 
-Shelved. A duplicate `idp:` put drops its `grp:`, so a batch's `aft:` job can run before work the batch asked for, but nobody is known to hit it. WAL v10 leaves room to add it later. The design, and a repeated-tag `BAD_FORMAT` worth doing before it, are in [`docs/future/several-groups.md`](future/several-groups.md).
-
-### `list-groups` and `stats-idp <tube> <key>`
-
-Neither needs a WAL change.
-
-- **`list-groups`** lists the unfinished groups. `stats-group` helps only once you know the name, so "which `aft:` jobs are stuck, and on what?" can't be answered today. There's no `list-aft`, since `aft:` names a group and `stats-group` has its `waiting-jobs`.
-- **`stats-idp`** looks up one `idp:` key: the job's id and state, or what's left of its cooldown. Today the only way to ask whether a key is queued is to put it and see if it's a duplicate. There's no `list-idp`: with a key per job the list could run to millions.
+Shelved. A duplicate `idp:` put drops its `grp:`, so a batch's `aft:` job can run before work the batch asked for, but nobody is known to hit it. WAL v10 leaves room to add it later. The design is in [`docs/future/several-groups.md`](future/several-groups.md).
 
 ## Known Pain Points (C version) That Rust Helps With
 

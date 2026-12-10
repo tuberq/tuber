@@ -7279,6 +7279,40 @@ async fn test_put_bad_tag_does_not_smuggle_command() {
     c.ckresp("keep-me\r\n").await;
 }
 
+/// A tag given twice is refused like any bad tag, its body taken with it.
+#[tokio::test]
+async fn test_put_repeated_tag_is_refused() {
+    let srv = TestServer::start().await;
+    let mut c = srv.connect().await;
+    let id = c.put_job(0, 0, 100, "keep-me").await;
+    assert_eq!(id, 1);
+
+    c.mustsend("put 0 0 100 8 con:a con:b\r\ndelete 1\r\n").await;
+    c.ckresp("BAD_FORMAT\r\n").await;
+    c.mustsend("peek 1\r\n").await;
+    c.ckresp("FOUND 1 7\r\n").await;
+    c.ckresp("keep-me\r\n").await;
+}
+
+/// `list-groups` and `stats-idp` over the wire.
+#[tokio::test]
+async fn test_list_groups_and_stats_idp() {
+    let srv = TestServer::start().await;
+    let mut c = srv.connect().await;
+    c.mustsend("list-groups\r\n").await;
+    assert_eq!(c.read_ok_body().await.trim_end(), "---");
+    c.mustsend("stats-idp default k\r\n").await;
+    c.ckresp("NOT_FOUND\r\n").await;
+
+    c.mustsend("put 0 0 60 1 grp:batch idp:k\r\na\r\n").await;
+    c.ckresp("INSERTED 1\r\n").await;
+    c.mustsend("list-groups\r\n").await;
+    assert_eq!(c.read_ok_body().await.trim_end(), "---\n- batch");
+    c.mustsend("stats-idp default k\r\n").await;
+    let body = c.read_ok_body().await;
+    assert!(body.contains("\nid: 1\nstate: ready\n"), "{body:?}");
+}
+
 #[tokio::test]
 async fn test_put_bad_tag_body_never_executed_fuzz() {
     let srv = TestServer::start().await;
