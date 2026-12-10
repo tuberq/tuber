@@ -1,6 +1,6 @@
 # Changes
 
-## Unreleased
+## v0.23.0
 
 **Upgrading from 0.22.0 needs nothing.** The WAL (v9) and TOAST (v2) formats are unchanged, so rolling back is starting the older image. One thing a client could trip on: a put with two tags of the same kind is now refused (below). From 0.16.0 or older, follow 0.17.0's upgrade note below: start once with `--migrate-wal`.
 
