@@ -7295,17 +7295,21 @@ async fn test_metrics_exposition_format() {
     for series in [
         "tuber_tube_longest_time_ready_seconds{tube=\"mtube\"} ",
         "tuber_tube_longest_time_reserved_seconds{tube=\"mtube\"} 0",
+        "# TYPE tuber_tube_short_of_workers_seconds_total counter",
+        "tuber_tube_short_of_workers_seconds_total{tube=\"mtube\"} ",
         "# TYPE tuber_tube_time_ready_seconds histogram",
         "tuber_tube_time_ready_seconds_bucket{tube=\"mtube\",le=\"0.001\"} 0\n",
         "tuber_tube_time_ready_seconds_bucket{tube=\"mtube\",le=\"86400\"} 0\n",
         "tuber_tube_time_ready_seconds_bucket{tube=\"mtube\",le=\"+Inf\"} 0\n",
         "tuber_tube_time_reserved_seconds_sum{tube=\"mtube\"} 0.000000\n",
-        "tuber_tube_time_total_seconds_count{tube=\"mtube\"} 0\n",
+        "tuber_tube_time_reserved_seconds_count{tube=\"mtube\"} 0\n",
         "tuber_tube_idp_dedups_total{tube=\"mtube\",state=\"ready\"} 1",
         "tuber_tube_idp_dedups_total{tube=\"mtube\",state=\"buried\"} 0",
     ] {
         assert!(body.contains(series), "missing {series}: {body}");
     }
+    // Left to stats-tube.
+    assert!(!body.contains("tuber_tube_time_total"), "{body}");
     assert!(body.contains("tuber_jobs_ready 1"), "global gauge missing");
 }
 

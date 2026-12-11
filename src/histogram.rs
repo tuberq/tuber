@@ -1,7 +1,7 @@
 //! How long things took: a count, a sum and where the times fell.
 //!
 //! Two sets of buckets. `within` counts the times up to each of [`BOUNDS`]
-//! since the server started, for Prometheus and to read a promise off ("started
+//! since the tube was created, for Prometheus and to read a promise off ("started
 //! within 30 s"). The finer ones behind the percentiles and the mean keep only
 //! recent times, so that yesterday's outage doesn't hide today's.
 

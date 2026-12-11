@@ -163,6 +163,9 @@ impl ServerState {
         // Try to fulfill remaining waiters with newly ready jobs
         self.process_queue();
 
+        // After that, a job that could start is one no worker was free for.
+        self.count_short_of_workers(now);
+
         // End expired idempotency cooldowns (with memory accounting), soonest
         // first, stopping at the first still running.
         let sys_now = SystemTime::now();
@@ -296,6 +299,45 @@ impl ServerState {
             self.shrink_check_at = now + SHRINK_CHECK_INTERVAL;
             self.shrink_sparse_collections();
         }
+    }
+
+    /// Once a second, add the time since the last look to the count of each
+    /// tube that's short of workers. Looking now and then, not keeping track,
+    /// costs the commands nothing, and is exact enough over minutes.
+    fn count_short_of_workers(&mut self, now: Instant) {
+        let Some(last) = self.short_of_workers_at else {
+            self.short_of_workers_at = Some(now);
+            return;
+        };
+        let since = now.saturating_duration_since(last);
+        if since < SHORT_OF_WORKERS_INTERVAL {
+            return;
+        }
+        self.short_of_workers_at = Some(now);
+        if self.ready_ct == 0 {
+            return;
+        }
+        let short: Vec<Arc<str>> = self
+            .tubes
+            .values()
+            .filter(|tube| self.is_short_of_workers(tube))
+            .map(|tube| Arc::clone(&tube.name))
+            .collect();
+        for name in short {
+            if let Some(tube) = self.tubes.get_mut(&*name) {
+                tube.stat.time_short_of_workers += since;
+            }
+        }
+    }
+
+    /// Whether `tube` has a job that only lacks a worker: one that's ready,
+    /// and that no pause or `con:` or `rate:` key is holding back. A worker
+    /// waiting for a job would have been given it.
+    fn is_short_of_workers(&self, tube: &Tube) -> bool {
+        tube.has_ready()
+            && tube.waiters.is_empty()
+            && !tube.is_paused()
+            && self.find_best_unblocked_ready(tube).is_some()
     }
 
     /// Restore the settings a WAL replay found: `con:` limits, `rate:`

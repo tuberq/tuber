@@ -597,6 +597,8 @@ async fn gather_metrics(beanstalk_addr: &str) -> io::Result<String> {
         out.push_str("# TYPE tuber_tube_longest_time_ready_seconds gauge\n");
         out.push_str("# HELP tuber_tube_longest_time_reserved_seconds How long the tube's longest-reserved job has been reserved\n");
         out.push_str("# TYPE tuber_tube_longest_time_reserved_seconds gauge\n");
+        out.push_str("# HELP tuber_tube_short_of_workers_seconds_total How long the tube has had a job that could start and no worker free to take it\n");
+        out.push_str("# TYPE tuber_tube_short_of_workers_seconds_total counter\n");
         for (name, what) in TUBE_TIMES {
             let metric = histogram_name(name);
             out.push_str(&format!("# HELP {metric} {what}\n# TYPE {metric} histogram\n"));
@@ -683,6 +685,7 @@ async fn gather_metrics(beanstalk_addr: &str) -> io::Result<String> {
                 tube_metric(&mut out, "tuber_tube_processing_time_p99", name, &ts, "processing-time-p99");
                 tube_metric(&mut out, "tuber_tube_longest_time_ready_seconds", name, &ts, "longest-time-ready");
                 tube_metric(&mut out, "tuber_tube_longest_time_reserved_seconds", name, &ts, "longest-time-reserved");
+                tube_metric(&mut out, "tuber_tube_short_of_workers_seconds_total", name, &ts, "time-short-of-workers");
                 for (times, _) in TUBE_TIMES {
                     tube_histogram(&mut out, name, &ts, times);
                 }
@@ -873,11 +876,11 @@ fn prom_counter(out: &mut String, name: &str, help: &str, stats: &HashMap<&str, 
     }
 }
 
-/// The histograms in `stats-tube`, and what each is of.
-const TUBE_TIMES: [(&str, &str); 3] = [
+/// The histograms `/metrics` takes from `stats-tube`, and what each is of. Not
+/// `time-total`: each is 19 series for every tube.
+const TUBE_TIMES: [(&str, &str); 2] = [
     ("time-ready", "How long jobs were ready before a worker reserved them"),
     ("time-reserved", "How long workers held jobs, whether they deleted, released, buried or lost them"),
-    ("time-total", "How long the jobs workers finished took, from put to delete"),
 ];
 
 fn histogram_name(times: &str) -> String {

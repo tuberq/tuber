@@ -147,13 +147,14 @@ When persistence is on (`-b`), tuber binds the beanstalk TCP listener **only aft
 
 Most job queue systems treat performance monitoring as the application's problem. Tuber tracks it at the broker, per tube, with no external tooling required:
 
-- **Wait for a worker** (`time-ready`) — mean, p50, p95, p99, and how many jobs started within 1 s, 5 s, 30 s and so on. Growing waits mean you need more workers — and you'll know before your users do.
+- **Wait to start** (`time-ready`) — mean, p50, p95, p99, and how many jobs started within 1 s, 5 s, 30 s and so on.
+- **Would more workers help?** (`time-short-of-workers`) — how long there's been a job that could start and no worker free to take it. If jobs are waiting and this is growing, you need more workers. If it isn't, a `con:` or `rate:` key or a pause is holding them back, and more workers would change nothing.
 - **Run time** (`time-reserved`) — the same, for how long workers hold jobs, failures included. If a tube's jobs are of two or three kinds, such as quick ones with nothing to do and slow ones with real work, `time-reserved-groups` in `stats-tube` finds them: `{0.035: 0.689, 5.82: 0.311}`.
 - **Put to done** (`time-total`) — the same, for the whole of a job's life, delays and retries included.
 - **Right now** — `longest-time-ready`, how long the longest-waiting job has been waiting, and `longest-time-reserved`, how long the longest-running one has been running.
 - **Bury rate** — fraction of reserves that ended in a bury, for quick failure monitoring.
 
-All stats are available via `stats-tube`, the Prometheus `/metrics` endpoint, and [tuber-tui](https://github.com/tuberq/tuber-rs). See the full [Statistics Reference](docs/statistics.md) for field details, and [Connection & file-descriptor lifecycle](docs/connection-lifecycle.md) for the `fd-*` fields and what to alert on.
+They're all in `stats-tube`, and most are in the Prometheus `/metrics` endpoint too. The [Statistics Reference](docs/statistics.md) starts with the few to watch and has every field. [Connection & file-descriptor lifecycle](docs/connection-lifecycle.md) covers the `fd-*` ones and what to alert on.
 
 ### Weighted Reserve
 

@@ -60,6 +60,9 @@ const TOAST_COMPACTION_INTERVAL: Duration = Duration::from_secs(5);
 /// empty ([`crate::shrink`]).
 const SHRINK_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
+/// How often the tick looks for tubes short of workers.
+const SHORT_OF_WORKERS_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Pause after an `accept()` that failed with EMFILE/ENFILE. The pending
 /// connection leaves the listener readable, so retrying immediately would spin
 /// on the CPU until a descriptor frees up. Short enough that recovery is
@@ -626,6 +629,9 @@ struct ServerState {
     schedule_refs: crate::schedule::store::ScheduleRefs,
     /// When the tick next looks for collections to shrink.
     shrink_check_at: Instant,
+    /// When the tick last looked for tubes short of workers. `None` before the
+    /// first time, so that a long WAL replay isn't counted.
+    short_of_workers_at: Option<Instant>,
 }
 
 impl ServerState {
@@ -746,6 +752,7 @@ impl ServerState {
             staged_schedule_bytes: 0,
             schedule_refs: Default::default(),
             shrink_check_at: Instant::now(),
+            short_of_workers_at: None,
         }
     }
 
@@ -3464,6 +3471,7 @@ impl ServerState {
              oldest-ready-age: {}\n\
              longest-time-ready: {}\n\
              longest-time-reserved: {}\n\
+             time-short-of-workers: {:.3}\n\
              oldest-delayed-age: {}\n\
              oldest-buried-age: {}\n\
              cmd-delete: {}\n\
@@ -3512,6 +3520,7 @@ impl ServerState {
             oldest_ready_age,
             self.state_times.longest_ready(tube_name, now).as_secs(),
             self.state_times.longest_reserved(tube_name, now).as_secs(),
+            tube.stat.time_short_of_workers.as_secs_f64(),
             oldest_delayed_age,
             oldest_buried_age,
             tube.stat.total_delete_ct,
