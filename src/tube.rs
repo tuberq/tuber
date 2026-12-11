@@ -64,6 +64,9 @@ pub struct TubeStats {
     pub time_reserved_ewma: f64,
     /// How long the jobs that workers finished took, put to delete.
     pub time_total: Histogram,
+    /// How long the tube has had a job that a worker could take, and no worker
+    /// free to: see `ServerState::count_short_of_workers`.
+    pub time_short_of_workers: Duration,
 
     pub idp_dedups: IdpDedups,
 }

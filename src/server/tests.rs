@@ -6891,6 +6891,97 @@ fn longest_time_ready_sees_past_the_front_of_the_queue() {
     assert!(stat(&mut s, 0, "longest-time-ready") <= 1.0);
 }
 
+/// What 10 more seconds, spent as things are now, add to the default tube's
+/// `time-short-of-workers`.
+fn short_in_10s(s: &mut ServerState) -> f64 {
+    let before = stat(s, 0, "time-short-of-workers");
+    s.short_of_workers_at = Instant::now().checked_sub(Duration::from_secs(10));
+    s.tick();
+    let searched = tubes_looked_at(|| s.tick());
+    assert_eq!(searched, 0, "it's only looked for once a second");
+    (stat(s, 0, "time-short-of-workers") - before).round()
+}
+
+/// A tube is short of workers while a job only lacks one, not while there are
+/// none, or all of them are held back by something more workers won't change.
+#[test]
+fn time_short_of_workers_counts_while_a_job_could_start() {
+    let mut s = make_state();
+    let (c, worker) = (register(&mut s), register(&mut s));
+    let pause = |delay| Command::PauseTube { tube: "default".into(), delay };
+    assert_eq!(short_in_10s(&mut s), 0.0, "no jobs");
+
+    s.handle_command(c, put_cmd(0, 0, 60, 1), Some(b"x".to_vec()));
+    assert_eq!(short_in_10s(&mut s), 10.0, "a job, and no worker");
+    assert_eq!(short_in_10s(&mut s), 10.0, "and again");
+
+    s.handle_command(c, pause(60), None);
+    assert_eq!(short_in_10s(&mut s), 0.0, "paused");
+    s.handle_command(c, pause(0), None);
+    assert_eq!(short_in_10s(&mut s), 10.0, "unpaused");
+
+    let (tx, mut rx) = oneshot::channel();
+    s.add_waiter(worker, tx, None, None);
+    assert_eq!(short_in_10s(&mut s), 0.0, "a worker comes for it");
+    assert!(matches!(rx.try_recv(), Ok(Response::Reserved { id: 1, .. })));
+    assert_eq!(stat(&mut s, 0, "time-short-of-workers").round(), 30.0);
+}
+
+/// Jobs behind a `con:` or `rate:` key wait however many workers there are.
+#[test]
+fn time_short_of_workers_leaves_out_throttled_jobs() {
+    let mut s = make_state();
+    let (c, worker) = (register(&mut s), register(&mut s));
+    let put = |s: &mut ServerState, con: bool, rate: bool| {
+        let ext = JobExt {
+            concurrency_key: con.then(|| ("k".into(), 1)),
+            rate_key: rate.then(|| "k".into()),
+            ..Default::default()
+        };
+        let put = Command::Put { pri: 0, delay: 0, ttr: 60, bytes: 1, ext };
+        s.handle_command(c, put, Some(b"x".to_vec()));
+    };
+
+    // Two with a con: key that one may run of at once.
+    put(&mut s, true, false);
+    put(&mut s, true, false);
+    assert_eq!(short_in_10s(&mut s), 10.0, "one could start");
+    assert_eq!(reserve_now(&mut s, worker), Some(1));
+    assert_eq!(short_in_10s(&mut s), 0.0, "con: key full");
+    s.handle_command(worker, Command::Delete { id: 1 }, None);
+    assert_eq!(short_in_10s(&mut s), 10.0, "con: key free");
+    con_set(&mut s, c, Setting::Set(0), Setting::Keep);
+    assert_eq!(short_in_10s(&mut s), 0.0, "con: key paused");
+
+    // And two with a rate: key, the first just started.
+    rate_set(&mut s, c, Some(60_000));
+    put(&mut s, false, true);
+    put(&mut s, false, true);
+    assert_eq!(short_in_10s(&mut s), 10.0, "one could start");
+    assert_eq!(reserve_now(&mut s, worker), Some(3));
+    assert_eq!(short_in_10s(&mut s), 0.0, "rate: key waiting");
+
+    // One job that's not held back is enough.
+    s.handle_command(c, put_cmd(9, 0, 60, 1), Some(b"x".to_vec()));
+    assert_eq!(short_in_10s(&mut s), 10.0, "an untagged job behind them");
+    s.handle_command(c, Command::Delete { id: 5 }, None);
+    assert_eq!(short_in_10s(&mut s), 0.0, "all held back again");
+    rate_set(&mut s, c, None);
+    assert_eq!(short_in_10s(&mut s), 10.0, "rate: key with no interval");
+}
+
+/// A WAL replay can take minutes, with every job in it ready.
+#[test]
+fn time_short_of_workers_starts_from_the_first_tick() {
+    let mut s = make_state();
+    let c = register(&mut s);
+    s.handle_command(c, put_cmd(0, 0, 60, 1), Some(b"x".to_vec()));
+    assert_eq!(s.short_of_workers_at, None);
+    s.tick();
+    assert_eq!(stat(&mut s, 0, "time-short-of-workers"), 0.0);
+    assert!(s.short_of_workers_at.is_some());
+}
+
 /// Whatever is done to the jobs, the ones counted as ready are those in the
 /// ready queue, and the longest wait is the longest of theirs. Likewise the
 /// reserved ones.

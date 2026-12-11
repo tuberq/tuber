@@ -140,6 +140,7 @@ Returns per-tube statistics in YAML format.
 | `pause-time-left` | Seconds remaining in current pause |
 | `longest-time-ready` | Seconds the longest-ready job has been ready, whatever its priority, give or take one (0 if none is ready). The one to alert on for a tube that's fallen behind |
 | `longest-time-reserved` | Seconds the longest-reserved job has been reserved, give or take one (0 if none is). A worker that's stuck but still touching its job shows here |
+| `time-short-of-workers` | Seconds the tube has had a job that could start and no worker free to take it. [Whether more workers would help](#short-of-workers) |
 | `oldest-ready-id`, `oldest-ready-age` | The id of the ready job next out, and its age: seconds since its put. A more urgent job put since hides an older one |
 | `oldest-delayed-age`, `oldest-buried-age` | The same for the delayed job due next, and the buried job kicked next |
 
@@ -183,12 +184,17 @@ the newest job counts for 10%, and [two more](#groups-of-run-times).
 |---|---|
 | `*-mean` | Mean of the recent ones. For `time-reserved`, times the jobs a second you expect, it's the workers you need, if each takes one job at a time |
 | `*-p50`, `*-p95`, `*-p99` | Percentiles of the recent ones, to within an eighth |
-| `*-sum` | Total since the server started |
-| `*-samples` | How many since the server started |
-| `*-within` | How many since the server started took up to each of these seconds, as `{0.001: 2, 0.005: 9, ..., 86400: 40}`. Its `30` over `*-samples` is the share that started within 30 seconds |
+| `*-sum` | Total since the tube was created |
+| `*-samples` | How many since the tube was created |
+| `*-within` | How many since the tube was created took up to each of these seconds, as `{0.001: 2, 0.005: 9, ..., 86400: 40}`. Its `30` over `*-samples` is the share that started within 30 seconds |
 
 "Recent" is at least the last 5 minutes and at least the last 1000 times, and up
 to twice that or more: a quiet tube keeps its last times until it has new ones.
+
+A tube other than `default` goes once it has no jobs and no connection is using
+or watching it, and all its stats go with it. So they start again from 0 when
+the server restarts, and may when a deploy restarts every worker. Prometheus's
+`rate` allows for that.
 
 These are recorded as things happen, so they stop moving if the workers stop.
 `longest-time-ready` doesn't: alert on that.
@@ -206,6 +212,44 @@ the wait for all the others in it, and if it deletes them all at the end, they
 all have the time the whole batch took. So it's how long workers held the jobs,
 but not how long the work took, and `time-ready` leaves out their wait in the
 worker.
+
+### Short of workers
+
+Jobs wait for one of two reasons. Either there's no worker free, or something is
+holding the jobs back: a `con:` key that's full, a `rate:` key waiting out its
+interval, or a paused tube. More workers only help with the first.
+
+`time-short-of-workers` is how many seconds the tube has had a job that could
+start, with no worker free to take it:
+
+| Jobs are waiting, and it's | So |
+|---|---|
+| growing | More workers would start them sooner |
+| not growing | They're being held back |
+
+It never falls, except to start again as any tube's stats can, so what counts is
+how fast it grows. Another 30 seconds over 10 minutes is a few bursts; another
+600 is short of workers all the time. It's looked at once a second, so shorter
+bursts may be missed or rounded up, which evens out over minutes.
+
+It doesn't say how long jobs wait: a busy tube that always has one waiting 50 ms
+is always short. So alert on it along with `longest-time-ready`:
+
+```promql
+tuber_tube_longest_time_ready_seconds > 300
+  and rate(tuber_tube_short_of_workers_seconds_total[10m]) > 0.5
+```
+
+And for jobs held back too long, such as by a pause that someone forgot:
+
+```promql
+tuber_tube_longest_time_ready_seconds > 3600
+  and rate(tuber_tube_short_of_workers_seconds_total[10m]) == 0
+```
+
+Nor does it say if there are too many workers. For that, see how many are idle
+at the busiest time, with `min_over_time(tuber_tube_waiting[1d])`. A worker that
+watches several tubes is in the count for each.
 
 ### Groups of run times
 
@@ -464,6 +508,7 @@ Each has a `tube` label:
 | `tuber_tube_processing_time_p99{tube="..."}` | Processing time p99 |
 | `tuber_tube_longest_time_ready_seconds{tube="..."}` | How long the longest-ready job has been ready. The one to alert on for a tube that's fallen behind |
 | `tuber_tube_longest_time_reserved_seconds{tube="..."}` | How long the longest-reserved job has been reserved |
+| `tuber_tube_short_of_workers_seconds_total{tube="..."}` | How long the tube has had a job that could start and no worker free to take it: [whether more workers would help](#short-of-workers) |
 | `tuber_tube_time_ready_seconds{tube="..."}` | Histogram: how long jobs were ready before a worker reserved them |
 | `tuber_tube_time_reserved_seconds{tube="..."}` | Histogram: how long workers held jobs, however it ended |
 | `tuber_tube_time_total_seconds{tube="..."}` | Histogram: how long the jobs workers finished took, from put to delete |

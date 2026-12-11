@@ -1,8 +1,14 @@
 # Changes
 
+## Unreleased
+
+**`time-short-of-workers`: whether more workers would help.** Jobs may be waiting because there's no worker free, or because a `con:` or `rate:` key or a pause is holding them back, and nothing said which. `stats-tube` gains `time-short-of-workers`, and `/metrics` `tuber_tube_short_of_workers_seconds_total`: how many seconds the tube has had a job that could start and no worker free to take it. If jobs wait and it's growing, you need more workers; if it isn't, more would change nothing. [More, with alerts](docs/statistics.md#short-of-workers).
+
+The README had said that growing waits mean you need more workers, which is wrong for jobs held back. And the statistics reference had `*-sum`, `*-samples` and `*-within` as counted since the server started, but they're since the tube was created: one with no jobs, and no connections using or watching it, goes, and its stats with it.
+
 ## v0.25.0
 
-**Upgrading from 0.24.0 needs nothing.** The WAL (v10) and TOAST (v2) formats are unchanged.
+**Upgrading from 0.24.0 needs nothing.** The WAL (v10) and TOAST (v2) formats are unchanged. `/metrics` has 59 more series for each tube, where it had 24, so if you have thousands of tubes, check that your Prometheus has room.
 
 **Histograms of how long jobs wait and run.** `stats-tube` gains three, each with a mean, p50, p95, p99, sum, count and the number within each of 16 times from 1 ms to a day, and `/metrics` has them as Prometheus histograms, so "99% started within 30 seconds" is a query:
 

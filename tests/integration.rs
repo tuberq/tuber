@@ -7295,6 +7295,8 @@ async fn test_metrics_exposition_format() {
     for series in [
         "tuber_tube_longest_time_ready_seconds{tube=\"mtube\"} ",
         "tuber_tube_longest_time_reserved_seconds{tube=\"mtube\"} 0",
+        "# TYPE tuber_tube_short_of_workers_seconds_total counter",
+        "tuber_tube_short_of_workers_seconds_total{tube=\"mtube\"} ",
         "# TYPE tuber_tube_time_ready_seconds histogram",
         "tuber_tube_time_ready_seconds_bucket{tube=\"mtube\",le=\"0.001\"} 0\n",
         "tuber_tube_time_ready_seconds_bucket{tube=\"mtube\",le=\"86400\"} 0\n",
