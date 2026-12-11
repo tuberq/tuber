@@ -271,3 +271,29 @@ fn status_survives_running_out_of_file_descriptors() {
     drop(held);
     server.wait_for_status(200, "primary\n");
 }
+
+/// A client that connected to a server that's shutting down would wait on it
+/// for nothing. Refused, it can try another.
+#[test]
+fn a_stopping_server_has_closed_its_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let wal = dir.path().join("wal");
+    // Nothing is synced until it stops, which then takes long enough to see.
+    let args = ["-b", wal.to_str().unwrap(), "-s", "1g", "-i", "1h"];
+    let server = start(dir.path(), command(dir.path(), &args));
+    server.wait_for_status(200, "primary\n");
+    let mut client = server.connect();
+    let put = format!("put 0 0 60 1000000\r\n{}\r\n", "x".repeat(1_000_000));
+    for _ in 0..60 {
+        assert!(client.send(&put).starts_with("INSERTED"));
+    }
+
+    server.signal(libc::SIGTERM);
+    while TcpStream::connect(("127.0.0.1", server.http_port)).is_ok() {
+        if server.status().1 == "stopping\n" {
+            assert!(UnixStream::connect(&server.socket).is_err());
+            return;
+        }
+    }
+    panic!("it stopped without ever saying so");
+}

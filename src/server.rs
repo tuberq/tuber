@@ -6088,6 +6088,10 @@ async fn serve(
         }
     }
 
+    // Closed now, not on return: what's left can take a while, and a client
+    // let in would wait through it for nothing. Refused, it can try another
+    // server.
+    drop(listener);
     status.stopping();
     let _ = engine_tx
         .send(EngineMsg {

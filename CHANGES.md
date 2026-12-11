@@ -6,6 +6,8 @@
 
 To answer while the WAL is being read, **the metrics port now opens before that**, where it used to open after. `/metrics` answers `503` until the server is serving. So if you have a check that only connects to the metrics port, point it at `/status` instead: it would now pass too soon. The queue's port still opens only once tuber can serve.
 
+**A server that's shutting down closes the queue's port at once.** It used to stop taking connections but leave the port open until it exited, so a client could connect then and wait for nothing.
+
 The metrics port also used to close for good if the server ran out of file descriptors while accepting a connection there. Now it waits and tries again.
 
 ## v0.26.0
