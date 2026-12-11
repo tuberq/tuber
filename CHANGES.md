@@ -1,6 +1,8 @@
 # Changes
 
-## Unreleased
+## v0.27.0
+
+**Upgrading from 0.26.0 needs nothing,** unless you have a check that only connects to the metrics port, which now opens sooner (below). The WAL (v10) and TOAST (v2) formats are unchanged.
 
 **`GET /status`: whether to send clients to a server, and if not, why.** With `--metrics-port`, tuber answers it on that port, with a code for load balancers and JSON for monitors:
 

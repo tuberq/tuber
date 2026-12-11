@@ -1,6 +1,6 @@
 [package]
 name = "tuber"
-version = "0.26.0"
+version = "0.27.0"
 edition = "2024"
 # ee/ is BUSL-1.1 (ee/LICENSE); everything else is MIT (LICENSE).
 license = "MIT AND BUSL-1.1"
