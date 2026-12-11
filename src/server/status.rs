@@ -10,7 +10,7 @@
 use std::sync::{Mutex, OnceLock};
 
 use super::*;
-use crate::progress::Progress;
+use crate::progress::{Progress, Step};
 
 /// How long the engine has to answer before it's called stuck. A client's
 /// command would be waiting as long, and health checks commonly give up after
@@ -47,25 +47,39 @@ pub(super) struct Health {
 /// An answer to `GET /status`.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Report {
-    /// Whether to send clients here: 200 or 503.
-    pub ok: bool,
-    /// The state, then after a comma anything more there is to say of it.
-    pub text: String,
+    pub code: u16,
+    pub json: String,
 }
 
+/// Send clients here.
+const SERVING: u16 = 200;
+/// Don't, but there's nothing wrong.
+const NOT_SERVING: u16 = 503;
+/// Something's wrong, and a restart is the likeliest thing to fix it.
+const BROKEN: u16 = 500;
+
 impl Report {
-    fn ok(text: &str) -> Self {
+    fn new(code: u16, state: &str) -> Self {
         Report {
-            ok: true,
-            text: text.to_string(),
+            code,
+            json: format!(r#"{{"state":"{state}"}}"#),
         }
     }
 
-    fn not_ok(text: impl Into<String>) -> Self {
-        Report {
-            ok: false,
-            text: text.into(),
+    fn starting(step: Option<Step>) -> Self {
+        let mut report = Self::new(NOT_SERVING, "starting");
+        if let Some(Step { name, percent }) = step {
+            report.add("step", &format!(r#""{name}""#));
+            if let Some(percent) = percent {
+                report.add("percent", &percent.to_string());
+            }
         }
+        report
+    }
+
+    fn add(&mut self, key: &str, value: &str) {
+        self.json.pop();
+        self.json += &format!(r#","{key}":{value}}}"#);
     }
 }
 
@@ -90,25 +104,16 @@ impl Status {
 
     pub async fn report(&self) -> Report {
         let engine = match &*self.phase.lock().unwrap() {
-            Phase::Starting => {
-                let doing = self.progress.get();
-                return Report::not_ok(if doing.is_empty() {
-                    "starting".to_string()
-                } else {
-                    format!("starting, {doing}")
-                });
-            }
+            Phase::Starting => return Report::starting(self.progress.get()),
             Phase::Serving(engine) => engine.clone(),
-            Phase::Stopping => return Report::not_ok("stopping"),
+            Phase::Stopping => return Report::new(NOT_SERVING, "stopping"),
         };
         match tokio::time::timeout(ENGINE_TIMEOUT, ask(&engine)).await {
-            Ok(Some(health)) if health.binlog_failed => {
-                Report::not_ok("binlog-failed, puts are refused until a restart")
-            }
-            Ok(Some(health)) if health.draining => Report::not_ok("draining, puts are refused"),
-            Ok(Some(_)) => Report::ok("primary"),
-            Ok(None) => Report::not_ok("stuck, the engine has stopped"),
-            Err(_) => Report::not_ok("stuck, the engine isn't answering"),
+            Ok(Some(health)) if health.binlog_failed => Report::new(BROKEN, "binlog-failed"),
+            Ok(Some(health)) if health.draining => Report::new(NOT_SERVING, "draining"),
+            Ok(Some(_)) => Report::new(SERVING, "primary"),
+            // Too slow to answer, or gone.
+            Ok(None) | Err(_) => Report::new(BROKEN, "stuck"),
         }
     }
 }
@@ -130,16 +135,22 @@ async fn ask(engine: &mpsc::WeakSender<EngineMsg>) -> Option<Health> {
 mod tests {
     use super::*;
 
-    fn not_ok(text: &str) -> Report {
-        Report::not_ok(text)
-    }
-
     #[tokio::test]
     async fn starting_says_how_far_it_has_got() {
         let status = Status::default();
-        assert_eq!(status.report().await, not_ok("starting"));
+        let mut says = vec![status.report().await.json];
         status.progress.set_fraction("reading WAL", 42, 100);
-        assert_eq!(status.report().await, not_ok("starting, reading WAL 42%"));
+        says.push(status.report().await.json);
+        status.progress.set("restoring jobs");
+        says.push(status.report().await.json);
+        assert_eq!(
+            says,
+            [
+                r#"{"state":"starting"}"#,
+                r#"{"state":"starting","step":"reading WAL","percent":42}"#,
+                r#"{"state":"starting","step":"restoring jobs"}"#,
+            ]
+        );
     }
 
     #[tokio::test]
@@ -148,10 +159,7 @@ mod tests {
         let (tx, rx) = mpsc::channel(8);
         status.serving(&tx);
         drop(rx);
-        assert_eq!(
-            status.report().await,
-            not_ok("stuck, the engine has stopped")
-        );
+        assert_eq!(status.report().await, Report::new(500, "stuck"));
     }
 
     /// Alive, but not reading its messages.
@@ -163,8 +171,8 @@ mod tests {
         // One waits for an answer. The other can't even ask: the channel is
         // full.
         let (a, b) = tokio::join!(status.report(), status.report());
-        assert_eq!(a, not_ok("stuck, the engine isn't answering"));
-        assert_eq!(b, not_ok("stuck, the engine isn't answering"));
+        assert_eq!(a, Report::new(500, "stuck"));
+        assert_eq!(b, Report::new(500, "stuck"));
     }
 
     #[tokio::test]
@@ -182,10 +190,7 @@ mod tests {
                 }
             }
         });
-        assert_eq!(
-            status.report().await,
-            not_ok("binlog-failed, puts are refused until a restart")
-        );
+        assert_eq!(status.report().await, Report::new(500, "binlog-failed"));
     }
 
     #[tokio::test]
@@ -194,7 +199,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel(8);
         status.serving(&tx);
         status.stopping();
-        assert_eq!(status.report().await, not_ok("stopping"));
+        assert_eq!(status.report().await, Report::new(503, "stopping"));
     }
 
     /// The engine stops once its senders are gone, and it owns the status.
@@ -205,9 +210,6 @@ mod tests {
         status.serving(&tx);
         drop(tx);
         assert!(rx.recv().await.is_none());
-        assert_eq!(
-            status.report().await,
-            not_ok("stuck, the engine has stopped")
-        );
+        assert_eq!(status.report().await, Report::new(500, "stuck"));
     }
 }

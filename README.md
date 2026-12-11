@@ -128,16 +128,23 @@ When persistence is on (`-b`), tuber binds the beanstalk TCP listener **only aft
 
 With `--metrics-port`, `GET /status` on that port says more. It answers from the moment tuber starts:
 
-| `/status` says | Code | What to do |
+| Code | `state` | What to do |
 |---|---|---|
-| `primary` | 200 | Send clients here |
-| `starting, reading WAL 42%` | 503 | Wait. Restarting would begin the load again |
-| `draining, puts are refused` | 503 | Nothing, if you asked for it (`drain`, or `SIGUSR1`). `undrain` ends it |
-| `binlog-failed, puts are refused until a restart` | 503 | Restart, after checking the disk: a write to it failed |
-| `stuck, the engine isn't answering` | 503 | Restart, if it stays stuck: the process is up, but has answered nothing for a second |
-| `stopping` | 503 | Wait for it to exit |
+| **200** | `primary` | Send clients here |
+| **503**: not serving, but nothing's wrong | `starting` | Wait. Restarting would begin the load again |
+| | `draining` | Nothing, if you asked for it (`drain`, or `SIGUSR1`). `undrain` ends it |
+| | `stopping` | Wait for it to exit |
+| **500**: broken | `binlog-failed` | Puts are refused until a restart. Check the disk first: a write to it failed |
+| | `stuck` | Restart, if it stays stuck. The process is up, but its engine hasn't answered for a second |
 
-The word before any comma is the state, and it's the part to match on. A queue that's full (`OUT_OF_MEMORY`, `OUT_OF_STORAGE`) is still `primary`, as a restart wouldn't help.
+A load balancer needs only the code. A monitor can match the state, as the body is JSON:
+
+```json
+{"state":"primary"}
+{"state":"starting","step":"reading WAL","percent":42}
+```
+
+A queue that's full (`OUT_OF_MEMORY`, `OUT_OF_STORAGE`) is still `primary`, as a restart wouldn't help.
 
 - **Docker:** the published image ships a `HEALTHCHECK` running `tuber stats` against `127.0.0.1:$TUBER_PORT` (default `11300`), so set a non-default port with `TUBER_PORT`, not `-p`. Likewise for a Unix socket: set `TUBER_LISTEN`, not `-l`, and it checks that. The check fails (connection refused) during replay and passes once the listener is up. Docker reports `starting` → `unhealthy` → `healthy` across a slow restart.
 - **External monitors and load balancers (Uptime Kuma, HAProxy, etc.):** check `/status` for a `200`, with `GET` or `HEAD`. Without `--metrics-port`, probe the beanstalk port (default `11300`) with a TCP connect, which can't tell a loading tuber from a dead one, or a working one from a stuck one. Don't probe the metrics port with only a TCP connect: it's open while tuber loads.

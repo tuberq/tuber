@@ -2,7 +2,13 @@
 
 ## Unreleased
 
-**`GET /status`: whether to send clients to a server, and if not, why.** With `--metrics-port`, tuber answers it on that port: `200` and `primary` when it's serving, and otherwise `503` and what's up: `starting, reading WAL 42%`, `binlog-failed, puts are refused until a restart`, `draining`, `stuck` (the engine isn't answering) or `stopping`. A monitor could tell none of those apart before, and a loading server looked like a dead one, since its ports were closed. [More](README.md#readiness--health-checks).
+**`GET /status`: whether to send clients to a server, and if not, why.** With `--metrics-port`, tuber answers it on that port, with a code for load balancers and JSON for monitors:
+
+- `200 {"state":"primary"}`: send clients here.
+- `503 {"state":"starting","step":"reading WAL","percent":42}`, or `draining` or `stopping`: don't, but nothing's wrong.
+- `500 {"state":"binlog-failed"}`, or `stuck` (the engine isn't answering): it's broken, and probably needs a restart.
+
+A monitor could tell none of those apart before, and a loading server looked like a dead one, since its ports were closed. [More](README.md#readiness--health-checks).
 
 To answer while the WAL is being read, **the metrics port now opens before that**, where it used to open after. `/metrics` answers `503` until the server is serving. So if you have a check that only connects to the metrics port, point it at `/status` instead: it would now pass too soon. The queue's port still opens only once tuber can serve.
 

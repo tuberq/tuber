@@ -110,13 +110,13 @@ async fn handle_http(socket: tokio::net::TcpStream, status: &Status) -> io::Resu
 
     if let Some(head_only) = asks_for_status(&request_line) {
         let report = status.report().await;
-        let code = if report.ok {
-            "200 OK"
-        } else {
-            "503 Service Unavailable"
+        let code = match report.code {
+            200 => "200 OK",
+            500 => "500 Internal Server Error",
+            _ => "503 Service Unavailable",
         };
-        let body = report.text + "\n";
-        let mut reply = http_response(code, "text/plain", &body);
+        let body = report.json + "\n";
+        let mut reply = http_response(code, "application/json", &body);
         if head_only {
             reply.truncate(reply.len() - body.len());
         }

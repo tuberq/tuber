@@ -14,6 +14,9 @@ use std::time::{Duration, Instant};
 
 const PATIENCE: Duration = Duration::from_secs(10);
 
+const PRIMARY: &str = r#"{"state":"primary"}
+"#;
+
 /// A server on a Unix socket in `dir`, and on an HTTP port the system chose,
 /// so no test can meet another's ports.
 struct Server {
@@ -135,7 +138,7 @@ impl Client {
 fn a_serving_server_is_primary() {
     let dir = tempfile::tempdir().unwrap();
     let server = start(dir.path(), command(dir.path(), &[]));
-    server.wait_for_status(200, "primary\n");
+    server.wait_for_status(200, PRIMARY);
 
     // For load balancers: a HEAD gets the code alone, and a query is ignored.
     assert_eq!(server.http("HEAD /status"), (200, String::new()));
@@ -153,7 +156,7 @@ fn a_loading_server_is_starting_and_its_queue_is_closed() {
     let args = ["-b", wal.to_str().unwrap(), "-s", "1g"];
     {
         let mut server = start(dir.path(), command(dir.path(), &args));
-        server.wait_for_status(200, "primary\n");
+        server.wait_for_status(200, PRIMARY);
         assert_eq!(
             server.connect().send("put 0 0 60 5\r\nhello\r\n"),
             "INSERTED 1"
@@ -185,13 +188,16 @@ fn a_loading_server_is_starting_and_its_queue_is_closed() {
         std::thread::sleep(Duration::from_millis(20));
     };
 
-    assert_eq!(server.status(), (503, "starting\n".to_string()));
+    assert_eq!(
+        server.status(),
+        (503, "{\"state\":\"starting\"}\n".to_string())
+    );
     assert_eq!(server.http("GET /metrics").0, 503);
     assert!(UnixStream::connect(&server.socket).is_err());
 
     std::fs::rename(&kept, &segment).unwrap();
     drop(fifo);
-    server.wait_for_status(200, "primary\n");
+    server.wait_for_status(200, PRIMARY);
     assert_eq!(server.http("GET /metrics").0, 200);
     assert_eq!(server.connect().send("peek 1\r\n"), "FOUND 1 5");
 }
@@ -200,15 +206,15 @@ fn a_loading_server_is_starting_and_its_queue_is_closed() {
 fn a_draining_server_says_so() {
     let dir = tempfile::tempdir().unwrap();
     let server = start(dir.path(), command(dir.path(), &[]));
-    server.wait_for_status(200, "primary\n");
+    server.wait_for_status(200, PRIMARY);
 
     assert_eq!(server.connect().send("drain\r\n"), "DRAINING");
     assert_eq!(
         server.status(),
-        (503, "draining, puts are refused\n".to_string())
+        (503, "{\"state\":\"draining\"}\n".to_string())
     );
     assert_eq!(server.connect().send("undrain\r\n"), "NOT_DRAINING");
-    assert_eq!(server.status(), (200, "primary\n".to_string()));
+    assert_eq!(server.status(), (200, PRIMARY.to_string()));
 }
 
 /// Every file is capped at 64 KiB, so the WAL fails a few hundred puts in.
@@ -226,17 +232,14 @@ fn a_server_whose_wal_failed_says_so() {
         });
     }
     let server = start(dir.path(), cmd);
-    server.wait_for_status(200, "primary\n");
+    server.wait_for_status(200, PRIMARY);
 
     let mut client = server.connect();
     let failed = (0..5000).any(|_| client.send("put 0 0 60 1\r\nx\r\n") == "INTERNAL_ERROR");
     assert!(failed, "the 64 KiB cap never failed a WAL write");
     assert_eq!(
         server.status(),
-        (
-            503,
-            "binlog-failed, puts are refused until a restart\n".to_string()
-        )
+        (500, "{\"state\":\"binlog-failed\"}\n".to_string())
     );
 }
 
@@ -246,10 +249,10 @@ fn a_server_whose_wal_failed_says_so() {
 fn a_server_at_its_connection_limit_is_still_primary() {
     let dir = tempfile::tempdir().unwrap();
     let server = start(dir.path(), command(dir.path(), &["--max-connections", "1"]));
-    server.wait_for_status(200, "primary\n");
+    server.wait_for_status(200, PRIMARY);
     let mut client = server.connect();
     assert_eq!(client.send("use t\r\n"), "USING t");
-    assert_eq!(server.status(), (200, "primary\n".to_string()));
+    assert_eq!(server.status(), (200, PRIMARY.to_string()));
 }
 
 /// Out of file descriptors is a reason to look at a server, so it mustn't end
@@ -262,14 +265,14 @@ fn status_survives_running_out_of_file_descriptors() {
         cmd.pre_exec(|| cap!(libc::RLIMIT_NOFILE, 64));
     }
     let server = start(dir.path(), cmd);
-    server.wait_for_status(200, "primary\n");
+    server.wait_for_status(200, PRIMARY);
 
     let held: Vec<_> = (0..100)
         .map(|_| TcpStream::connect(("127.0.0.1", server.http_port)).unwrap())
         .collect();
     std::thread::sleep(Duration::from_millis(200));
     drop(held);
-    server.wait_for_status(200, "primary\n");
+    server.wait_for_status(200, PRIMARY);
 }
 
 /// A client that connected to a server that's shutting down would wait on it
@@ -281,7 +284,7 @@ fn a_stopping_server_has_closed_its_queue() {
     // Nothing is synced until it stops, which then takes long enough to see.
     let args = ["-b", wal.to_str().unwrap(), "-s", "1g", "-i", "1h"];
     let server = start(dir.path(), command(dir.path(), &args));
-    server.wait_for_status(200, "primary\n");
+    server.wait_for_status(200, PRIMARY);
     let mut client = server.connect();
     let put = format!("put 0 0 60 1000000\r\n{}\r\n", "x".repeat(1_000_000));
     for _ in 0..60 {
@@ -290,7 +293,7 @@ fn a_stopping_server_has_closed_its_queue() {
 
     server.signal(libc::SIGTERM);
     while TcpStream::connect(("127.0.0.1", server.http_port)).is_ok() {
-        if server.status().1 == "stopping\n" {
+        if server.status().1 == "{\"state\":\"stopping\"}\n" {
             assert!(UnixStream::connect(&server.socket).is_err());
             return;
         }
