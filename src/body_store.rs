@@ -32,6 +32,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::job::BodyId;
+use crate::progress::{Progress, percent};
 use crate::wal::{
     ChangeAction, NewerFormat, StartupChange, format_bytes, written_by_a_newer_tuber,
 };
@@ -280,6 +281,19 @@ impl BodyStore {
         skip_corrupt: bool,
         recovery_point: Option<DurablePoint>,
     ) -> Result<Self, BodyStoreError> {
+        let progress = Progress::default();
+        Self::open_with_progress(dir, segment_size, skip_corrupt, recovery_point, &progress)
+    }
+
+    /// [`BodyStore::open_with_recovery_point`], saying how far the scan has
+    /// got in `progress`.
+    pub fn open_with_progress(
+        dir: &Path,
+        segment_size: u64,
+        skip_corrupt: bool,
+        recovery_point: Option<DurablePoint>,
+        progress: &Progress,
+    ) -> Result<Self, BodyStoreError> {
         fs::create_dir_all(dir)?;
 
         let mut seqs: Vec<u64> = Vec::new();
@@ -339,6 +353,7 @@ impl BodyStore {
         let mut current_seq = None;
 
         for (idx, seq) in seqs.iter().enumerate() {
+            progress.set_fraction("reading TOAST", total_bytes_acc, total_disk);
             let path = segment_path(dir, *seq);
             let newest = Some(*seq) == newest_seq;
             // Where a crash could have cut this segment short: nowhere in an
@@ -501,18 +516,13 @@ impl BodyStore {
 
             let segments_done = idx + 1;
             if last_log.elapsed() >= PROGRESS_INTERVAL || segments_done == total_segments {
-                let pct = if total_disk > 0 {
-                    (total_bytes_acc as f64 / total_disk as f64 * 100.0) as u32
-                } else {
-                    100
-                };
                 tracing::info!(
                     "TOAST scan: segment {}/{}, {} / {} ({}%), {} bodies indexed",
                     segments_done,
                     total_segments,
                     format_bytes(total_bytes_acc),
                     format_bytes(total_disk),
-                    pct,
+                    percent(total_bytes_acc, total_disk),
                     index.len(),
                 );
                 last_log = Instant::now();

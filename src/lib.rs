@@ -21,6 +21,7 @@ pub mod histogram;
 pub mod job;
 pub mod metrics;
 pub mod net;
+pub mod progress;
 pub mod protocol;
 pub mod rate;
 pub mod schedule;
