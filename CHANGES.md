@@ -1,6 +1,8 @@
 # Changes
 
-## Unreleased
+## v0.26.0
+
+**Upgrading from 0.25.0 needs nothing,** unless you chart `tuber_tube_time_total_seconds`, which is gone from `/metrics` (below). The WAL (v10) and TOAST (v2) formats are unchanged.
 
 **`time-short-of-workers`: whether more workers would help.** Jobs may be waiting because there's no worker free, or because a `con:` or `rate:` key or a pause is holding them back, and nothing said which. `stats-tube` gains `time-short-of-workers`, and `/metrics` `tuber_tube_short_of_workers_seconds_total`: how many seconds the tube has had a job that could start and no worker free to take it. If jobs wait and it's growing, you need more workers; if it isn't, more would change nothing. [More, with alerts](docs/statistics.md#short-of-workers).
 
