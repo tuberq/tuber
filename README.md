@@ -140,11 +140,19 @@ With `--metrics-port`, `GET /status` on that port says more. It answers from the
 A load balancer needs only the code. A monitor can match the state, as the body is JSON:
 
 ```json
-{"state":"primary"}
+{"state":"primary","percent_full":21.1,"memory_percent":21.1,"storage_percent":8.5,"refused_15m":0}
 {"state":"starting","step":"reading WAL","percent":42}
 ```
 
-A queue that's full (`OUT_OF_MEMORY`, `OUT_OF_STORAGE`) is still `primary`, as a restart wouldn't help.
+A queue that's full (`OUT_OF_MEMORY`, `OUT_OF_STORAGE`) is still `primary`: its workers are what will empty it, and a restart wouldn't help. So have a monitor watch these fields too. Every state but `starting`, `stopping` and `stuck` has them:
+
+| Field | What it is | Alert when |
+|---|---|---|
+| `percent_full` | How full tuber is. At 100, it refuses jobs | It's over 80, say, or at this rate will soon be 100 |
+| `memory_percent`, `storage_percent` | The same, for `--max-jobs-size` and `--max-storage-bytes`. `percent_full` is the higher. One with no limit is left out | |
+| `refused_15m` | Jobs refused in the last 15 minutes for being full. Clients that didn't try again have lost them | It's over 0 |
+
+`percent_full` is about tuber's own limits, so a disk that fills with other things can still fail the WAL first. Watch the disk too.
 
 - **Docker:** the published image ships a `HEALTHCHECK` running `tuber stats` against `127.0.0.1:$TUBER_PORT` (default `11300`), so set a non-default port with `TUBER_PORT`, not `-p`. Likewise for a Unix socket: set `TUBER_LISTEN`, not `-l`, and it checks that. The check fails (connection refused) during replay and passes once the listener is up. Docker reports `starting` → `unhealthy` → `healthy` across a slow restart.
 - **External monitors and load balancers (Uptime Kuma, HAProxy, etc.):** check `/status` for a `200`, with `GET` or `HEAD`. Without `--metrics-port`, probe the beanstalk port (default `11300`) with a TCP connect, which can't tell a loading tuber from a dead one, or a working one from a stuck one. Don't probe the metrics port with only a TCP connect: it's open while tuber loads.

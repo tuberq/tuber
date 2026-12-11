@@ -14,9 +14,6 @@ use std::time::{Duration, Instant};
 
 const PATIENCE: Duration = Duration::from_secs(10);
 
-const PRIMARY: &str = r#"{"state":"primary"}
-"#;
-
 /// A server on a Unix socket in `dir`, and on an HTTP port the system chose,
 /// so no test can meet another's ports.
 struct Server {
@@ -92,22 +89,20 @@ impl Server {
         (code, body.to_string())
     }
 
+    /// `/status`'s code, and the `state` in its body.
     fn status(&self) -> (u16, String) {
-        self.http("GET /status")
+        let (code, body) = self.http("GET /status");
+        (code, field(&body, "state").unwrap().to_string())
     }
 
-    /// Wait for `/status` to answer `code` and `body`.
-    fn wait_for_status(&self, code: u16, body: &str) {
+    fn wait_until_primary(&self) {
         let deadline = Instant::now() + PATIENCE;
         loop {
             let got = self.status();
-            if got == (code, body.to_string()) {
+            if got == (200, "primary".to_string()) {
                 return;
             }
-            assert!(
-                Instant::now() < deadline,
-                "still {got:?}, not {code} {body:?}"
-            );
+            assert!(Instant::now() < deadline, "still {got:?}");
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -121,6 +116,15 @@ impl Server {
     fn signal(&self, signal: i32) {
         assert_eq!(unsafe { libc::kill(self.child.id() as i32, signal) }, 0);
     }
+}
+
+/// A field's value in one of `/status`'s bodies, which are flat.
+fn field<'a>(json: &'a str, name: &str) -> Option<&'a str> {
+    let fields = json.trim_end().strip_prefix('{')?.strip_suffix('}')?;
+    fields.split(',').find_map(|field| {
+        let (key, value) = field.split_once(':')?;
+        (key.trim_matches('"') == name).then(|| value.trim_matches('"'))
+    })
 }
 
 struct Client(BufReader<UnixStream>);
@@ -138,7 +142,7 @@ impl Client {
 fn a_serving_server_is_primary() {
     let dir = tempfile::tempdir().unwrap();
     let server = start(dir.path(), command(dir.path(), &[]));
-    server.wait_for_status(200, PRIMARY);
+    server.wait_until_primary();
 
     // For load balancers: a HEAD gets the code alone, and a query is ignored.
     assert_eq!(server.http("HEAD /status"), (200, String::new()));
@@ -156,7 +160,7 @@ fn a_loading_server_is_starting_and_its_queue_is_closed() {
     let args = ["-b", wal.to_str().unwrap(), "-s", "1g"];
     {
         let mut server = start(dir.path(), command(dir.path(), &args));
-        server.wait_for_status(200, PRIMARY);
+        server.wait_until_primary();
         assert_eq!(
             server.connect().send("put 0 0 60 5\r\nhello\r\n"),
             "INSERTED 1"
@@ -190,14 +194,14 @@ fn a_loading_server_is_starting_and_its_queue_is_closed() {
 
     assert_eq!(
         server.status(),
-        (503, "{\"state\":\"starting\"}\n".to_string())
+        (503, "starting".to_string())
     );
     assert_eq!(server.http("GET /metrics").0, 503);
     assert!(UnixStream::connect(&server.socket).is_err());
 
     std::fs::rename(&kept, &segment).unwrap();
     drop(fifo);
-    server.wait_for_status(200, PRIMARY);
+    server.wait_until_primary();
     assert_eq!(server.http("GET /metrics").0, 200);
     assert_eq!(server.connect().send("peek 1\r\n"), "FOUND 1 5");
 }
@@ -206,15 +210,15 @@ fn a_loading_server_is_starting_and_its_queue_is_closed() {
 fn a_draining_server_says_so() {
     let dir = tempfile::tempdir().unwrap();
     let server = start(dir.path(), command(dir.path(), &[]));
-    server.wait_for_status(200, PRIMARY);
+    server.wait_until_primary();
 
     assert_eq!(server.connect().send("drain\r\n"), "DRAINING");
     assert_eq!(
         server.status(),
-        (503, "{\"state\":\"draining\"}\n".to_string())
+        (503, "draining".to_string())
     );
     assert_eq!(server.connect().send("undrain\r\n"), "NOT_DRAINING");
-    assert_eq!(server.status(), (200, PRIMARY.to_string()));
+    assert_eq!(server.status(), (200, "primary".to_string()));
 }
 
 /// Every file is capped at 64 KiB, so the WAL fails a few hundred puts in.
@@ -232,15 +236,84 @@ fn a_server_whose_wal_failed_says_so() {
         });
     }
     let server = start(dir.path(), cmd);
-    server.wait_for_status(200, PRIMARY);
+    server.wait_until_primary();
 
     let mut client = server.connect();
     let failed = (0..5000).any(|_| client.send("put 0 0 60 1\r\nx\r\n") == "INTERNAL_ERROR");
     assert!(failed, "the 64 KiB cap never failed a WAL write");
     assert_eq!(
         server.status(),
-        (500, "{\"state\":\"binlog-failed\"}\n".to_string())
+        (500, "binlog-failed".to_string())
     );
+}
+
+/// A monitor sees a full server coming, and that it turned jobs away, but
+/// it's still the one to send clients to: workers empty it.
+#[test]
+fn a_full_server_says_so_and_is_still_primary() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(dir.path(), command(dir.path(), &["--max-jobs-size", "10k"]));
+    server.wait_until_primary();
+    let (_, body) = server.http("GET /status");
+    assert_eq!(
+        body,
+        "{\"state\":\"primary\",\"percent_full\":0.0,\"memory_percent\":0.0,\"refused_15m\":0}\n"
+    );
+
+    // A 512-byte job is charged 1 KiB.
+    let mut client = server.connect();
+    let put = format!("put 0 0 60 512\r\n{}\r\n", "x".repeat(512));
+    for _ in 0..5 {
+        assert!(client.send(&put).starts_with("INSERTED"));
+    }
+    let (_, body) = server.http("GET /status");
+    assert_eq!(field(&body, "percent_full"), Some("50.0"), "{body}");
+    for _ in 0..5 {
+        assert!(client.send(&put).starts_with("INSERTED"));
+    }
+    assert_eq!(client.send(&put), "OUT_OF_MEMORY");
+    assert_eq!(client.send(&put), "OUT_OF_MEMORY");
+
+    let (code, body) = server.http("GET /status");
+    assert_eq!(code, 200);
+    assert_eq!(field(&body, "state"), Some("primary"));
+    assert_eq!(field(&body, "percent_full"), Some("100.0"), "{body}");
+    assert_eq!(field(&body, "refused_15m"), Some("2"), "{body}");
+    let (_, metrics) = server.http("GET /metrics");
+    assert!(metrics.contains("\ntuber_puts_refused_total{limit=\"memory\"} 2\n"));
+    assert!(metrics.contains("\ntuber_puts_refused_total{limit=\"storage\"} 0\n"));
+
+    // Emptied, it isn't full, but the jobs it refused were still refused.
+    for id in 1..=10 {
+        assert_eq!(client.send(&format!("delete {id}\r\n")), "DELETED");
+    }
+    let (_, body) = server.http("GET /status");
+    assert_eq!(field(&body, "percent_full"), Some("0.0"), "{body}");
+    assert_eq!(field(&body, "refused_15m"), Some("2"), "{body}");
+}
+
+/// 100% of storage is where puts are refused, not the whole of the limit:
+/// a WAL segment's worth is kept back.
+#[test]
+fn a_server_out_of_storage_is_100_percent_full() {
+    let dir = tempfile::tempdir().unwrap();
+    let wal = dir.path().join("wal");
+    let args = ["-b", wal.to_str().unwrap(), "-s", "13m"];
+    let server = start(dir.path(), command(dir.path(), &args));
+    server.wait_until_primary();
+    let (_, body) = server.http("GET /status");
+    assert_eq!(field(&body, "storage_percent"), Some("0.0"), "{body}");
+
+    let mut client = server.connect();
+    let put = format!("put 0 0 60 10000\r\n{}\r\n", "x".repeat(10_000));
+    let puts = (0..1000).find(|_| client.send(&put) == "OUT_OF_STORAGE");
+    assert!(puts.is_some(), "13 MiB held 1000 10 KB jobs");
+    let (code, body) = server.http("GET /status");
+    assert_eq!(code, 200);
+    let storage: f64 = field(&body, "storage_percent").unwrap().parse().unwrap();
+    assert!((99.0..=100.0).contains(&storage), "{body}");
+    assert_eq!(field(&body, "percent_full"), field(&body, "storage_percent"));
+    assert_eq!(field(&body, "refused_15m"), Some("1"), "{body}");
 }
 
 /// It asks the engine itself, not through the queue's listener, so a server
@@ -249,10 +322,10 @@ fn a_server_whose_wal_failed_says_so() {
 fn a_server_at_its_connection_limit_is_still_primary() {
     let dir = tempfile::tempdir().unwrap();
     let server = start(dir.path(), command(dir.path(), &["--max-connections", "1"]));
-    server.wait_for_status(200, PRIMARY);
+    server.wait_until_primary();
     let mut client = server.connect();
     assert_eq!(client.send("use t\r\n"), "USING t");
-    assert_eq!(server.status(), (200, PRIMARY.to_string()));
+    assert_eq!(server.status(), (200, "primary".to_string()));
 }
 
 /// Out of file descriptors is a reason to look at a server, so it mustn't end
@@ -265,14 +338,14 @@ fn status_survives_running_out_of_file_descriptors() {
         cmd.pre_exec(|| cap!(libc::RLIMIT_NOFILE, 64));
     }
     let server = start(dir.path(), cmd);
-    server.wait_for_status(200, PRIMARY);
+    server.wait_until_primary();
 
     let held: Vec<_> = (0..100)
         .map(|_| TcpStream::connect(("127.0.0.1", server.http_port)).unwrap())
         .collect();
     std::thread::sleep(Duration::from_millis(200));
     drop(held);
-    server.wait_for_status(200, PRIMARY);
+    server.wait_until_primary();
 }
 
 /// A client that connected to a server that's shutting down would wait on it
@@ -284,7 +357,7 @@ fn a_stopping_server_has_closed_its_queue() {
     // Nothing is synced until it stops, which then takes long enough to see.
     let args = ["-b", wal.to_str().unwrap(), "-s", "1g", "-i", "1h"];
     let server = start(dir.path(), command(dir.path(), &args));
-    server.wait_for_status(200, PRIMARY);
+    server.wait_until_primary();
     let mut client = server.connect();
     let put = format!("put 0 0 60 1000000\r\n{}\r\n", "x".repeat(1_000_000));
     for _ in 0..60 {
@@ -293,7 +366,7 @@ fn a_stopping_server_has_closed_its_queue() {
 
     server.signal(libc::SIGTERM);
     while TcpStream::connect(("127.0.0.1", server.http_port)).is_ok() {
-        if server.status().1 == "{\"state\":\"stopping\"}\n" {
+        if server.status().1 == "stopping" {
             assert!(UnixStream::connect(&server.socket).is_err());
             return;
         }

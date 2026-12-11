@@ -2909,6 +2909,67 @@ fn an_idp_retry_is_answered_at_the_memory_budget() {
 }
 
 #[test]
+fn puts_refused_for_memory_are_counted() {
+    let mut s = make_state_with_limit(Some(2 * (10 + 512)));
+    let c = register(&mut s);
+    let put = |s: &mut ServerState| {
+        s.handle_command(c, put_cmd(0, 0, 60, 10), Some(vec![b'a'; 10]));
+    };
+    put(&mut s);
+    assert_eq!(s.health().memory_percent, Some(50.0));
+    put(&mut s);
+    assert_eq!(s.health().refused, 0);
+    put(&mut s);
+    put(&mut s);
+    // A put-batch stops at the first job refused.
+    let job = || BatchJob {
+        pri: 0,
+        delay: 0,
+        ttr: 60,
+        body: vec![b'a'; 10],
+        ext: JobExt::default(),
+    };
+    s.cmd_put_batch(c, vec![job(), job()]);
+
+    assert_eq!(s.health().memory_percent, Some(100.0));
+    assert_eq!(s.health().storage_percent, None);
+    assert_eq!(s.health().refused, 3);
+    let stats = stats_text(&mut s, c);
+    assert!(stats.contains("\nputs-refused-memory: 3\nputs-refused-storage: 0\n"));
+}
+
+#[test]
+fn puts_refused_for_storage_are_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = reopen(dir.path());
+    let c = register(&mut s);
+    s.max_storage_bytes = Some(1);
+    s.handle_command(c, put_cmd(0, 0, 60, 10), Some(vec![b'a'; 10]));
+
+    assert_eq!(s.health().storage_percent, Some(100.0));
+    assert_eq!(s.health().refused, 1);
+    let stats = stats_text(&mut s, c);
+    assert!(stats.contains("\nputs-refused-memory: 0\nputs-refused-storage: 1\n"));
+}
+
+/// Refusals that a full server had no part in.
+#[test]
+fn only_being_full_counts_as_a_refusal() {
+    let mut s = make_state_with_limit(None);
+    let c = register(&mut s);
+    let put = |s: &mut ServerState, bytes: u32| {
+        s.handle_command(c, put_cmd(0, 0, 60, bytes), Some(vec![b'a'; bytes as usize]))
+    };
+    s.drain_mode = true;
+    assert_eq!(put(&mut s, 10), Response::Draining);
+    s.drain_mode = false;
+    s.wal_failed = true;
+    assert_eq!(put(&mut s, 10), Response::InternalError);
+    assert_eq!(s.health().refused, 0);
+    assert_eq!(s.health().memory_percent, None);
+}
+
+#[test]
 fn an_idp_retry_in_cooldown_is_answered_at_the_memory_budget() {
     // The tombstone holds 257 bytes; a new job would need 770 more.
     let mut s = make_state_with_limit(Some(1000));
@@ -4940,6 +5001,7 @@ fn a_fire_refused_for_memory_is_lost_but_not_recorded_as_a_fire() {
     let e = s.schedules.get("app", "ping").unwrap();
     assert_eq!((e.stats.rejected, e.stats.inserted), (1, 0));
     assert_eq!(e.stats.last_result.as_deref(), Some("OUT_OF_MEMORY"));
+    assert_eq!(s.health().refused, 1);
     // Lost like any refused put: the next attempt is the next tick.
     assert_eq!(next_fire(&s, "ping"), t + mins(1));
     // But no job was queued, so last-fire doesn't move — in memory or on

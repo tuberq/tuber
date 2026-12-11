@@ -7,6 +7,7 @@
 //! mean the engine behind it works. So the HTTP port opens before the WAL is
 //! read, and a serving server's engine is asked.
 
+use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock};
 
 use super::*;
@@ -38,10 +39,57 @@ enum Phase {
 }
 
 /// What the engine says of itself.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub(super) struct Health {
     pub(super) binlog_failed: bool,
     pub(super) draining: bool,
+    /// How much of `--max-jobs-size` is used, as [`percent`]. `None` when
+    /// there's no limit.
+    pub(super) memory_percent: Option<f64>,
+    /// As `memory_percent`, for `--max-storage-bytes`.
+    pub(super) storage_percent: Option<f64>,
+    /// Jobs refused in the last [`RECENT_MINUTES`] for want of either.
+    pub(super) refused: u64,
+}
+
+/// How full something is: at 100, there's no room for another job.
+pub(super) fn percent(used: u64, limit: u64) -> f64 {
+    if limit == 0 {
+        return 100.0;
+    }
+    100.0 * used as f64 / limit as f64
+}
+
+/// How far back [`RecentCount`] counts. A monitor that looks every minute or
+/// five, and wants to see something twice before it says so, has time to.
+const RECENT_MINUTES: u64 = 15;
+
+/// How many there were in the last [`RECENT_MINUTES`]: each minute that had
+/// any, oldest first, and its count.
+#[derive(Default)]
+pub(super) struct RecentCount(VecDeque<(u64, u64)>);
+
+impl RecentCount {
+    /// One more, in `minute`, which never goes back.
+    pub(super) fn add(&mut self, minute: u64) {
+        match self.0.back_mut() {
+            Some((last, count)) if *last == minute => *count += 1,
+            _ => {
+                self.0.push_back((minute, 1));
+                if self.0.len() as u64 > RECENT_MINUTES {
+                    self.0.pop_front();
+                }
+            }
+        }
+    }
+
+    pub(super) fn total(&self, minute: u64) -> u64 {
+        self.0
+            .iter()
+            .filter(|(then, _)| then + RECENT_MINUTES > minute)
+            .map(|(_, count)| count)
+            .sum()
+    }
 }
 
 /// An answer to `GET /status`.
@@ -77,6 +125,33 @@ impl Report {
         report
     }
 
+    /// For a server whose engine answered. Being full doesn't change its
+    /// state or its code: its workers still need it, to empty it, and a
+    /// restart wouldn't.
+    fn of(health: Health) -> Self {
+        let mut report = if health.binlog_failed {
+            Self::new(BROKEN, "binlog-failed")
+        } else if health.draining {
+            Self::new(NOT_SERVING, "draining")
+        } else {
+            Self::new(SERVING, "primary")
+        };
+        let (memory, storage) = (health.memory_percent, health.storage_percent);
+        // The one that fills first is the one that matters.
+        let full = memory.into_iter().chain(storage).reduce(f64::max);
+        for (key, percent) in [
+            ("percent_full", full),
+            ("memory_percent", memory),
+            ("storage_percent", storage),
+        ] {
+            if let Some(percent) = percent {
+                report.add(key, &format!("{percent:.1}"));
+            }
+        }
+        report.add("refused_15m", &health.refused.to_string());
+        report
+    }
+
     fn add(&mut self, key: &str, value: &str) {
         self.json.pop();
         self.json += &format!(r#","{key}":{value}}}"#);
@@ -109,9 +184,7 @@ impl Status {
             Phase::Stopping => return Report::new(NOT_SERVING, "stopping"),
         };
         match tokio::time::timeout(ENGINE_TIMEOUT, ask(&engine)).await {
-            Ok(Some(health)) if health.binlog_failed => Report::new(BROKEN, "binlog-failed"),
-            Ok(Some(health)) if health.draining => Report::new(NOT_SERVING, "draining"),
-            Ok(Some(_)) => Report::new(SERVING, "primary"),
+            Ok(Some(health)) => Report::of(health),
             // Too slow to answer, or gone.
             Ok(None) | Err(_) => Report::new(BROKEN, "stuck"),
         }
@@ -175,6 +248,71 @@ mod tests {
         assert_eq!(b, Report::new(500, "stuck"));
     }
 
+    #[test]
+    fn it_says_how_full_the_server_is() {
+        let health = Health {
+            memory_percent: Some(8.04),
+            storage_percent: Some(62.36),
+            refused: 3,
+            ..Default::default()
+        };
+        assert_eq!(
+            Report::of(health).json,
+            r#"{"state":"primary","percent_full":62.4,"memory_percent":8.0,"storage_percent":62.4,"refused_15m":3}"#
+        );
+        // Without `-b`.
+        let health = Health {
+            storage_percent: None,
+            ..health
+        };
+        assert_eq!(
+            Report::of(health).json,
+            r#"{"state":"primary","percent_full":8.0,"memory_percent":8.0,"refused_15m":3}"#
+        );
+        // With no limits at all.
+        assert_eq!(
+            Report::of(Health::default()).json,
+            r#"{"state":"primary","refused_15m":0}"#
+        );
+    }
+
+    #[test]
+    fn a_full_server_still_serves() {
+        let health = Health {
+            memory_percent: Some(100.0),
+            refused: 9,
+            ..Default::default()
+        };
+        assert_eq!(Report::of(health).code, 200);
+    }
+
+    /// `inf` and `NaN` aren't JSON.
+    #[test]
+    fn a_limit_of_nothing_is_full() {
+        assert_eq!(percent(0, 0), 100.0);
+        assert_eq!(percent(5, 0), 100.0);
+    }
+
+    #[test]
+    fn a_recent_count_forgets_after_15_minutes() {
+        let mut count = RecentCount::default();
+        assert_eq!(count.total(0), 0);
+        count.add(2);
+        count.add(2);
+        count.add(5);
+        assert_eq!(count.total(5), 3);
+        assert_eq!(count.total(16), 3);
+        assert_eq!(count.total(17), 1);
+        assert_eq!(count.total(20), 0);
+
+        // One in every minute, so it's holding all it can.
+        for minute in 100..200 {
+            count.add(minute);
+        }
+        assert_eq!(count.total(199), 15);
+        assert_eq!(count.0.len(), 15);
+    }
+
     #[tokio::test]
     async fn a_failed_wal_matters_more_than_draining() {
         let status = Status::default();
@@ -186,11 +324,14 @@ mod tests {
                     let _ = reply_tx.send(Health {
                         binlog_failed: true,
                         draining: true,
+                        ..Default::default()
                     });
                 }
             }
         });
-        assert_eq!(status.report().await, Report::new(500, "binlog-failed"));
+        let report = status.report().await;
+        assert_eq!(report.code, 500);
+        assert!(report.json.contains(r#""state":"binlog-failed""#));
     }
 
     #[tokio::test]

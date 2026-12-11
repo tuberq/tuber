@@ -12,6 +12,7 @@ use tokio::sync::{mpsc, oneshot};
 pub use self::losses::{
     DEFAULT_LOSS_DELAY_SECS, DEFAULT_MAX_LOSSES, LossPolicy, MAX_LOSS_DELAY_SECS,
 };
+use self::status::{Health, RecentCount};
 pub use self::status::{Report, Status};
 use crate::body_store::BodyStore;
 use crate::con::ConKeys;
@@ -353,7 +354,7 @@ enum EnginePayload {
     /// How is the engine? From no connection: `GET /status` asks. See
     /// [`Status`].
     Health {
-        reply_tx: oneshot::Sender<status::Health>,
+        reply_tx: oneshot::Sender<Health>,
     },
     /// The client hung up, or half-closed, while a reserve was parked
     /// awaiting its reply. See [`await_parked_reply`] and
@@ -391,6 +392,10 @@ struct GlobalStats {
     disconnect_ct: u64,
     /// Jobs buried for being lost too many times in a row.
     loss_bury_ct: u64,
+    /// Jobs refused with `OUT_OF_MEMORY`, and with `OUT_OF_STORAGE`: puts,
+    /// and schedules' fires.
+    refused_memory_ct: u64,
+    refused_storage_ct: u64,
     op_ct: OpCounts,
     total_connections: u64,
     /// Number of times the tick-time drift detector observed a non-zero
@@ -567,6 +572,8 @@ struct ServerState {
     started_at: Instant,
     rng_state: u64,
     stats: GlobalStats,
+    /// Both of `stats`' refusals, lately.
+    recent_refusals: RecentCount,
     /// Connections waiting for a job via reserve, in arrival order.
     waiters: Vec<WaitingReserve>,
     next_waiter_seq: u64,
@@ -736,6 +743,7 @@ impl ServerState {
             started_at: Instant::now(),
             rng_state: rng_seed,
             stats: GlobalStats::default(),
+            recent_refusals: RecentCount::default(),
             waiters: Vec::new(),
             next_waiter_seq: 0,
             waited_tubes: HashSet::new(),
@@ -860,30 +868,16 @@ impl ServerState {
             .is_some_and(|limit| self.memory_in_use().saturating_add(additional) > limit)
     }
 
-    /// True iff a put of `body_len` bytes would push WAL + TOAST disk usage
-    /// past the configured budget, accounting for a one-segment WAL reserve.
-    /// Returns false (allow) when `max_storage_bytes` is `None` or the WAL
-    /// is disabled (no `-b`). Body-store overhead is approximated as a
-    /// constant; this is a soft fence, not a tight ceiling.
-    fn storage_limit_exceeded(&self, body_len: u64) -> bool {
-        let limit = match self.max_storage_bytes {
-            Some(l) => l,
-            None => return false,
-        };
+    /// The bytes WAL and TOAST use on disk, and the most a put may take them
+    /// to: `max_storage_bytes`, less a one-segment WAL reserve. `None` when
+    /// there's no limit, or no `-b`.
+    fn storage_in_use(&self) -> Option<(u64, u64)> {
+        let limit = self.max_storage_bytes?;
         // Key the cap off the body store, not the WAL. A WAL I/O error drops
         // the WAL (`fail_wal`) but leaves TOAST attached. Puts are refused
         // after that anyway; when the WAL is gone its byte count and reserve
         // are simply zero.
-        let body_store = match self.body_store.as_ref() {
-            Some(bs) => bs,
-            None => return false,
-        };
-        // Per-body TOAST overhead: record header + worst-case file-header
-        // amortisation when every put forces a fresh segment, plus padding
-        // so this stays a generous over-estimate as the layout evolves.
-        const BODY_OVERHEAD: u64 =
-            (crate::body_store::BODY_HEADER_SIZE + crate::body_store::FILE_HEADER_SIZE) as u64 + 28;
-        let toast_bytes = body_store.total_bytes();
+        let toast_bytes = self.body_store.as_ref()?.total_bytes();
         // Reserve one WAL segment's worth of headroom for state-change
         // churn, matching the design doc ("WAL gets a small reserved
         // minimum, one segment's worth"). For the default 10 MiB segment
@@ -901,12 +895,43 @@ impl ServerState {
             ),
             None => (0, 0),
         };
-        let projected = wal_bytes
-            .saturating_add(toast_bytes)
-            .saturating_add(body_len)
-            .saturating_add(BODY_OVERHEAD)
-            .saturating_add(wal_reserve);
-        projected > limit
+        Some((
+            wal_bytes.saturating_add(toast_bytes),
+            limit.saturating_sub(wal_reserve),
+        ))
+    }
+
+    /// True iff a put of `body_len` bytes would push WAL + TOAST disk usage
+    /// past what [`ServerState::storage_in_use`] allows. Body-store overhead
+    /// is approximated as a constant; this is a soft fence, not a tight
+    /// ceiling.
+    fn storage_limit_exceeded(&self, body_len: u64) -> bool {
+        // Per-body TOAST overhead: record header + worst-case file-header
+        // amortisation when every put forces a fresh segment, plus padding
+        // so this stays a generous over-estimate as the layout evolves.
+        const BODY_OVERHEAD: u64 =
+            (crate::body_store::BODY_HEADER_SIZE + crate::body_store::FILE_HEADER_SIZE) as u64 + 28;
+        self.storage_in_use().is_some_and(|(used, limit)| {
+            used.saturating_add(body_len).saturating_add(BODY_OVERHEAD) > limit
+        })
+    }
+
+    fn health(&self) -> Health {
+        Health {
+            binlog_failed: self.wal_failed,
+            draining: self.drain_mode,
+            memory_percent: self
+                .max_job_bytes
+                .map(|limit| status::percent(self.memory_in_use(), limit)),
+            storage_percent: self
+                .storage_in_use()
+                .map(|(used, limit)| status::percent(used, limit)),
+            refused: self.recent_refusals.total(self.uptime_minutes()),
+        }
+    }
+
+    fn uptime_minutes(&self) -> u64 {
+        self.started_at.elapsed().as_secs() / 60
     }
 
     fn insert_job(&mut self, id: u64, job: Box<Job>) {
@@ -1913,6 +1938,8 @@ impl ServerState {
         };
         let job_cost = body_in_ram + JOB_OVERHEAD_BYTES;
         if self.memory_limit_exceeded(job_cost + tombstone_cost) {
+            self.stats.refused_memory_ct += 1;
+            self.recent_refusals.add(self.uptime_minutes());
             return Response::OutOfMemory;
         }
 
@@ -1922,6 +1949,8 @@ impl ServerState {
         // reserve is what lets `OUT_OF_STORAGE` be recoverable rather than
         // a deadlock. State-change records bypass this check entirely.
         if self.storage_limit_exceeded(body.len() as u64) {
+            self.stats.refused_storage_ct += 1;
+            self.recent_refusals.add(self.uptime_minutes());
             return Response::OutOfStorage;
         }
 
@@ -3831,6 +3860,8 @@ impl ServerState {
              conn-idle-timeout: {}\n\
              tcp-keepalive: {}\n\
              max-storage-bytes: {}\n\
+             puts-refused-memory: {}\n\
+             puts-refused-storage: {}\n\
              current-concurrency-keys: {}\n\
              current-schedules: {}\n\
              current-schedules-size: {}\n\
@@ -3941,6 +3972,8 @@ impl ServerState {
             // Seconds; 0 when off.
             self.fd_budget.tcp_keepalive().map_or(0, |d| d.as_secs()),
             self.max_storage_bytes.unwrap_or(0),
+            self.stats.refused_memory_ct,
+            self.stats.refused_storage_ct,
             self.cons.running_keys(),
             self.schedules.len(),
             // Counted against max-jobs-size alongside current-jobs-size.
@@ -5681,10 +5714,7 @@ fn process_message(
             ProcessResult::Continue
         }
         EnginePayload::Health { reply_tx } => {
-            let _ = reply_tx.send(status::Health {
-                binlog_failed: state.wal_failed,
-                draining: state.drain_mode,
-            });
+            let _ = reply_tx.send(state.health());
             ProcessResult::Continue
         }
         EnginePayload::Hangup => {
