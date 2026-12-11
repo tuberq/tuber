@@ -1,6 +1,8 @@
 use crate::client::{TuberClient, parse_yaml_list, parse_yaml_map};
+use crate::server::Status;
 use std::collections::HashMap;
 use std::io;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
@@ -12,26 +14,48 @@ const MAX_HTTP_LINE: u64 = 8 * 1024;
 const MAX_HTTP_HEADERS: usize = 100;
 /// Wall-clock budget for reading the whole request head.
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long to wait after failing to accept a connection.
+const ACCEPT_BACKOFF: Duration = Duration::from_secs(1);
 
-/// Start the Prometheus metrics HTTP server.
-/// Connects to the beanstalkd port as a client to gather stats.
-pub async fn serve(listen_addr: &str, port: u16, beanstalk_addr: String) -> io::Result<()> {
+/// Bind the HTTP server's port. Apart from [`serve`], so that a start can open
+/// it before reading the WAL.
+pub async fn bind(listen_addr: &str, port: u16) -> io::Result<TcpListener> {
     let listener = TcpListener::bind((listen_addr, port)).await?;
-    tracing::info!("metrics endpoint on {}/metrics", listener.local_addr()?);
-    serve_with_listener(listener, beanstalk_addr).await
+    let addr = listener.local_addr()?;
+    tracing::info!("metrics endpoint on {addr}/metrics, status on {addr}/status");
+    Ok(listener)
 }
 
-/// Serve on an already-bound listener (split out so tests can bind port 0).
-pub async fn serve_with_listener(listener: TcpListener, beanstalk_addr: String) -> io::Result<()> {
+/// Serve `/metrics`, for which it connects to the queue as a client, and
+/// `/status`.
+pub async fn serve(listener: TcpListener, status: Arc<Status>) {
     loop {
-        let (socket, _) = listener.accept().await?;
-        let beanstalk_addr = beanstalk_addr.clone();
+        let socket = match listener.accept().await {
+            Ok((socket, _)) => socket,
+            // Such as being out of file descriptors, which passes. Giving up
+            // would make the server look dead from then on.
+            Err(e) => {
+                tracing::warn!("metrics server can't accept a connection: {e}");
+                tokio::time::sleep(ACCEPT_BACKOFF).await;
+                continue;
+            }
+        };
+        let status = Arc::clone(&status);
         tokio::spawn(async move {
-            if let Err(e) = handle_http(socket, &beanstalk_addr).await {
+            if let Err(e) = handle_http(socket, &status).await {
                 tracing::debug!("metrics request error: {e}");
             }
         });
     }
+}
+
+/// Serve the `/metrics` of the server at `beanstalk_addr`, for tests that run
+/// one without an HTTP port. Not its `/status`: this can't see its engine.
+pub async fn serve_with_listener(listener: TcpListener, beanstalk_addr: String) -> io::Result<()> {
+    let status = Status::default();
+    status.set_queue_addr(beanstalk_addr);
+    serve(listener, Arc::new(status)).await;
+    Ok(())
 }
 
 fn http_response(status: &str, content_type: &str, body: &str) -> String {
@@ -46,7 +70,7 @@ fn http_response(status: &str, content_type: &str, body: &str) -> String {
     )
 }
 
-async fn handle_http(socket: tokio::net::TcpStream, beanstalk_addr: &str) -> io::Result<()> {
+async fn handle_http(socket: tokio::net::TcpStream, status: &Status) -> io::Result<()> {
     let (reader, mut writer) = socket.into_split();
     let mut buf_reader = BufReader::new(reader);
 
@@ -84,8 +108,27 @@ async fn handle_http(socket: tokio::net::TcpStream, beanstalk_addr: &str) -> io:
         }
     };
 
-    if request_line.starts_with("GET /metrics") {
-        let body = match gather_metrics(beanstalk_addr).await {
+    if let Some(head_only) = asks_for_status(&request_line) {
+        let report = status.report().await;
+        let code = if report.ok {
+            "200 OK"
+        } else {
+            "503 Service Unavailable"
+        };
+        let body = report.text + "\n";
+        let mut reply = http_response(code, "text/plain", &body);
+        if head_only {
+            reply.truncate(reply.len() - body.len());
+        }
+        writer.write_all(reply.as_bytes()).await?;
+    } else if request_line.starts_with("GET /metrics") {
+        let gathered = match status.queue_addr() {
+            Some(addr) => gather_metrics(addr).await,
+            // Not just for a better message: until the queue's port is ours,
+            // another server may have it, and these would be its metrics.
+            None => Err(io::Error::other("the server is starting")),
+        };
+        let body = match gathered {
             Ok(b) => b,
             Err(e) => {
                 let msg = format!("error gathering metrics: {e}");
@@ -110,6 +153,19 @@ async fn handle_http(socket: tokio::net::TcpStream, beanstalk_addr: &str) -> io:
     }
 
     Ok(())
+}
+
+/// Whether a request line is for `/status`, and if so whether for its head
+/// alone, as load balancers ask.
+fn asks_for_status(request_line: &str) -> Option<bool> {
+    let mut words = request_line.split_ascii_whitespace();
+    let method = words.next()?;
+    let path = words.next()?.split('?').next()?;
+    match (method, path) {
+        ("GET", "/status") => Some(false),
+        ("HEAD", "/status") => Some(true),
+        _ => None,
+    }
 }
 
 async fn gather_metrics(beanstalk_addr: &str) -> io::Result<String> {

@@ -12,6 +12,7 @@ use tokio::sync::{mpsc, oneshot};
 pub use self::losses::{
     DEFAULT_LOSS_DELAY_SECS, DEFAULT_MAX_LOSSES, LossPolicy, MAX_LOSS_DELAY_SECS,
 };
+pub use self::status::{Report, Status};
 use crate::body_store::BodyStore;
 use crate::con::ConKeys;
 use crate::conn::{ConnState, ReserveMode, WatchedTube};
@@ -349,6 +350,11 @@ enum EnginePayload {
     IdleCheck {
         reply_tx: oneshot::Sender<bool>,
     },
+    /// How is the engine? From no connection: `GET /status` asks. See
+    /// [`Status`].
+    Health {
+        reply_tx: oneshot::Sender<status::Health>,
+    },
     /// The client hung up, or half-closed, while a reserve was parked
     /// awaiting its reply. See [`await_parked_reply`] and
     /// [`ServerState::end_wait`].
@@ -555,6 +561,8 @@ struct ServerState {
     /// helpers — the raw HashMap must not be mutated directly.
     total_job_bytes: u64,
     drain_mode: bool,
+    /// What `GET /status` answers from.
+    status: Arc<Status>,
     ready_ct: u64,
     started_at: Instant,
     rng_state: u64,
@@ -723,6 +731,7 @@ impl ServerState {
             max_storage_bytes,
             total_job_bytes: 0,
             drain_mode: false,
+            status: Arc::default(),
             ready_ct: 0,
             started_at: Instant::now(),
             rng_state: rng_seed,
@@ -4747,6 +4756,7 @@ struct StateConfig<'a> {
     loss_policy: LossPolicy,
     name: Option<String>,
     fd_budget: Arc<FdBudget>,
+    status: Arc<Status>,
     wal_observer: Option<Box<dyn WalObserver>>,
 }
 
@@ -4769,6 +4779,7 @@ impl Default for StateConfig<'_> {
             // `Some(0)` is the unlimited sentinel: tests must not inherit
             // the host's `ulimit -n` as a connection ceiling.
             fd_budget: Arc::new(FdBudget::new(Some(0))),
+            status: Arc::default(),
             wal_observer: None,
         }
     }
@@ -4870,8 +4881,10 @@ fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
         loss_policy,
         name,
         fd_budget,
+        status,
         wal_observer,
     } = cfg;
+    let progress = status.progress.clone();
     let mut state = ServerState::new(
         max_job_size,
         max_job_bytes,
@@ -4880,6 +4893,7 @@ fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
         fd_budget,
     );
     state.loss_policy = loss_policy;
+    state.status = status;
 
     if let Some(dir) = wal_dir {
         // Persistence requires an explicit disk budget. Without one, TOAST
@@ -4908,6 +4922,7 @@ fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
                 skip_corrupt: wal_skip_corrupt,
             },
         )?;
+        wal.set_progress(progress.clone());
 
         // Legacy-format gate: pre-v5 records carry inline bodies that the
         // replay path lifts into the body store. We refuse to migrate
@@ -4955,11 +4970,12 @@ fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
         // point the new WAL segment opens with, superseding the old mark.
         let toast_dir = dir.join("toast");
         tracing::info!("TOAST: scanning body store at {:?}", toast_dir);
-        let body_store = Arc::new(BodyStore::open_with_recovery_point(
+        let body_store = Arc::new(BodyStore::open_with_progress(
             &toast_dir,
             crate::body_store::DEFAULT_SEGMENT_SIZE,
             wal_skip_corrupt,
             wal.read_toast_mark(),
+            &progress,
         )?);
         wal.set_toast_mark(body_store.synced_point());
 
@@ -4972,6 +4988,7 @@ fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
             dir,
         );
         let (mut jobs, next_id, tombstones, orphan_bodies) = wal.replay()?;
+        progress.set("restoring jobs");
         let replayed_schedules = wal.take_replayed_schedules();
         let job_count = jobs.len();
         let tombstone_count = tombstones.len();
@@ -5270,6 +5287,10 @@ impl Default for ServerConfig {
 /// makes TCP-level health checks (e.g. `nc -z host 11300`) an honest signal of
 /// readiness — during replay there is nothing to connect to, rather than a
 /// listening socket that silently never calls `accept()`.
+///
+/// The HTTP port, for `/metrics` and `/status`, is bound before the replay,
+/// so `/status` can say that's what it's doing. The replay holds this thread,
+/// so that takes a runtime with others.
 pub async fn run(config: ServerConfig) -> io::Result<()> {
     let ServerConfig {
         addr,
@@ -5296,6 +5317,24 @@ pub async fn run(config: ServerConfig) -> io::Result<()> {
             .with_idle_timeout(conn_idle_timeout)
             .with_tcp_keepalive(tcp_keepalive.filter(|_| !on_unix_socket)),
     );
+    let status = Arc::new(Status::default());
+    let mut metrics_addr = None;
+    if let Some(mp) = metrics_port {
+        // Where the queue listens, or loopback for want of an address.
+        let listen = metrics_listen.as_deref().unwrap_or(match on_unix_socket {
+            true => "127.0.0.1",
+            false => &addr,
+        });
+        let status = Arc::clone(&status);
+        match crate::metrics::bind(listen, mp).await {
+            Ok(listener) => {
+                metrics_addr = Some(listener.local_addr()?);
+                tokio::spawn(crate::metrics::serve(listener, status));
+            }
+            Err(e) => tracing::error!("metrics server can't listen on {listen}:{mp}: {e}"),
+        }
+    }
+
     let state = build_state(StateConfig {
         max_job_size,
         max_job_bytes,
@@ -5307,6 +5346,7 @@ pub async fn run(config: ServerConfig) -> io::Result<()> {
         loss_policy,
         name: name.clone(),
         fd_budget: Arc::clone(&fd_budget),
+        status: Arc::clone(&status),
         wal_observer,
     })?;
 
@@ -5351,20 +5391,14 @@ pub async fn run(config: ServerConfig) -> io::Result<()> {
             opts.push_str(&format!(" sync={}ms", sync_interval.as_millis()));
         }
     }
-    // Where the metrics endpoint listens unless given its own address (where
-    // the protocol does, or loopback for want of one), and where it dials
-    // this server.
-    let (metrics_default, own_addr) = match &listener {
-        Listener::Tcp(l) => {
-            let ip = l.local_addr()?.ip();
-            (ip.to_string(), format!("{ip}:{port}"))
-        }
-        Listener::Unix(_) => ("127.0.0.1".to_string(), addr.clone()),
-    };
-    let metrics_addr = metrics_listen.unwrap_or(metrics_default);
-    if let Some(mp) = metrics_port {
-        opts.push_str(&format!(" metrics={metrics_addr}:{mp}"));
+    if let Some(metrics_addr) = metrics_addr {
+        opts.push_str(&format!(" metrics={metrics_addr}"));
     }
+    // Where `/metrics` dials this server.
+    status.set_queue_addr(match &listener {
+        Listener::Tcp(l) => l.local_addr()?.to_string(),
+        Listener::Unix(_) => addr.clone(),
+    });
     let listening_on = if on_unix_socket {
         addr
     } else {
@@ -5381,14 +5415,6 @@ pub async fn run(config: ServerConfig) -> io::Result<()> {
             "tuber v{} listening on {listening_on}{opts}",
             env!("CARGO_PKG_VERSION"),
         );
-    }
-
-    if let Some(mp) = metrics_port {
-        tokio::spawn(async move {
-            if let Err(e) = crate::metrics::serve(&metrics_addr, mp, own_addr).await {
-                tracing::error!("metrics server error: {e}");
-            }
-        });
     }
 
     serve(listener, state, max_job_size).await
@@ -5654,6 +5680,13 @@ fn process_message(
             let _ = reply_tx.send(prune);
             ProcessResult::Continue
         }
+        EnginePayload::Health { reply_tx } => {
+            let _ = reply_tx.send(status::Health {
+                binlog_failed: state.wal_failed,
+                draining: state.drain_mode,
+            });
+            ProcessResult::Continue
+        }
         EnginePayload::Hangup => {
             state.end_wait(msg.conn_id);
             ProcessResult::Continue
@@ -5732,7 +5765,9 @@ async fn serve(
     let listener = listener.into();
     // Grabbed before `state` moves into the engine task.
     let fd_budget_for_accept = Arc::clone(&state.fd_budget);
+    let status = Arc::clone(&state.status);
     let (engine_tx, mut engine_rx) = mpsc::channel::<EngineMsg>(1024);
+    status.serving(&engine_tx);
 
     // TOAST compaction lives in its own task: when a sealed segment's live
     // ratio drops below the threshold, copy its surviving bodies into the
@@ -6053,6 +6088,7 @@ async fn serve(
         }
     }
 
+    status.stopping();
     let _ = engine_tx
         .send(EngineMsg {
             conn_id: 0,
@@ -6778,6 +6814,7 @@ mod cons;
 mod losses;
 mod rates;
 mod schedules;
+mod status;
 mod tick;
 
 #[cfg(test)]

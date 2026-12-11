@@ -126,8 +126,21 @@ Tuber has two independent budgets — RAM and disk — and both gate **only `put
 
 When persistence is on (`-b`), tuber binds the beanstalk TCP listener **only after WAL replay completes**. The port being reachable is the readiness signal — connect-refused during replay, accepting once ready. This makes false-healthy windows during a slow restart impossible, which matters when a 20 GB+ WAL can take minutes to replay.
 
+With `--metrics-port`, `GET /status` on that port says more. It answers from the moment tuber starts:
+
+| `/status` says | Code | What to do |
+|---|---|---|
+| `primary` | 200 | Send clients here |
+| `starting, reading WAL 42%` | 503 | Wait. Restarting would begin the load again |
+| `draining, puts are refused` | 503 | Nothing, if you asked for it (`drain`, or `SIGUSR1`). `undrain` ends it |
+| `binlog-failed, puts are refused until a restart` | 503 | Restart, after checking the disk: a write to it failed |
+| `stuck, the engine isn't answering` | 503 | Restart, if it stays stuck: the process is up, but has answered nothing for a second |
+| `stopping` | 503 | Wait for it to exit |
+
+The word before any comma is the state, and it's the part to match on. A queue that's full (`OUT_OF_MEMORY`, `OUT_OF_STORAGE`) is still `primary`, as a restart wouldn't help.
+
 - **Docker:** the published image ships a `HEALTHCHECK` running `tuber stats` against `127.0.0.1:$TUBER_PORT` (default `11300`), so set a non-default port with `TUBER_PORT`, not `-p`. Likewise for a Unix socket: set `TUBER_LISTEN`, not `-l`, and it checks that. The check fails (connection refused) during replay and passes once the listener is up. Docker reports `starting` → `unhealthy` → `healthy` across a slow restart.
-- **External monitors (Uptime Kuma, etc.):** point them at the beanstalk port (default `11300`) with a TCP-connect probe, or run `tuber stats` via `docker exec`. Don't probe the metrics port (`9100`) with TCP-only — `/metrics` is served by the same process but exists for Prometheus scrapes, not readiness.
+- **External monitors and load balancers (Uptime Kuma, HAProxy, etc.):** check `/status` for a `200`, with `GET` or `HEAD`. Without `--metrics-port`, probe the beanstalk port (default `11300`) with a TCP connect, which can't tell a loading tuber from a dead one, or a working one from a stuck one. Don't probe the metrics port with only a TCP connect: it's open while tuber loads.
 - **What you'll see in the logs during replay:**
 
   ```text
@@ -610,8 +623,8 @@ tuber server [OPTIONS]
 | `--tcp-keepalive` | `TUBER_TCP_KEEPALIVE` | `60` | Seconds of silence before TCP keepalive probes start on a client connection; `0` turns it off. A peer that vanished without closing (host crash, partition, a NAT or load balancer dropping the flow) is noticed within about twice this, and its reserved jobs go back to the queue. Probes are answered by the client's kernel, so a worker busy on a long job is never mistaken for a dead one. Max 32767. See [Connection & file-descriptor lifecycle](docs/connection-lifecycle.md#tcp-keepalive). |
 | `--max-losses` | `TUBER_MAX_LOSSES` | `5` | Bury a job once its TTR has run out, or its worker's connection has closed, this many times in a row. `0` never does. See [Lost Jobs](#lost-jobs). |
 | `--loss-delay` | `TUBER_LOSS_DELAY` | `30` | Seconds a job waits after being lost twice in a row, doubling with each loss after that up to 5 minutes. `0` is no wait. Max 300. |
-| `--metrics-port` | `TUBER_METRICS_PORT` | — | Prometheus metrics endpoint port |
-| `--metrics-listen` | `TUBER_METRICS_LISTEN` | the `-l` address, or `127.0.0.1` if that's a Unix socket | Address the metrics endpoint listens on. Set it to keep metrics private while the queue port is public, e.g. `-l 0.0.0.0 --metrics-listen 127.0.0.1`. |
+| `--metrics-port` | `TUBER_METRICS_PORT` | — | Port to serve [`/metrics`](#prometheus-metrics) and [`/status`](#readiness--health-checks) on, over HTTP |
+| `--metrics-listen` | `TUBER_METRICS_LISTEN` | the `-l` address, or `127.0.0.1` if that's a Unix socket | Address `--metrics-port` listens on. Set it to keep metrics private while the queue port is public, e.g. `-l 0.0.0.0 --metrics-listen 127.0.0.1`. |
 | `--name` | `TUBER_NAME` | — | Instance name (shown in stats and metrics) |
 
 ```bash
@@ -702,7 +715,7 @@ Pass `--metrics-port <port>` to expose a `/metrics` endpoint in Prometheus text 
 curl localhost:9100/metrics
 ```
 
-Gauges cover queue depth, memory/storage budgets, WAL and TOAST footprints, and per-tube job counts and latency stats. Note that `/metrics` is for scraping — don't point TCP-only health probes at it; use the beanstalk port (default `11300`) instead. See [Readiness & Health Checks](#readiness--health-checks).
+Gauges cover queue depth, memory/storage budgets, WAL and TOAST footprints, and per-tube job counts and latency stats. `/metrics` is for scraping: for health checks there's `/status` on the same port. See [Readiness & Health Checks](#readiness--health-checks).
 
 #### Durability & fsync
 

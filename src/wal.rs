@@ -15,6 +15,7 @@ use jiff::Timestamp;
 use crate::body_store::BodyStore;
 use crate::body_store::DurablePoint;
 use crate::job::{BodyId, BodyRef, Job, JobExt, JobState};
+use crate::progress::{Progress, percent};
 
 // --- Constants ---
 
@@ -1940,6 +1941,8 @@ pub struct Wal {
     settings: HashMap<(u8, String), (StoredSetting, RecordRef)>,
     /// What the last replay did to segments beyond reading them.
     startup_changes: Vec<StartupChange>,
+    /// Where replay says how far it has got; see [`Wal::set_progress`].
+    progress: Progress,
     /// Optional tap on the write path; see [`WalObserver`]. Absent in
     /// normal operation — a `None` check is the whole hot-path cost.
     observer: Option<Box<dyn WalObserver>>,
@@ -2072,6 +2075,7 @@ impl Wal {
             replayed_schedules: ReplayedSchedules::default(),
             settings: HashMap::new(),
             startup_changes: Vec::new(),
+            progress: Progress::default(),
             observer: None,
             generation: 0,
             lock_fd: Some(lock_fd),
@@ -2170,6 +2174,11 @@ impl Wal {
         {
             self.dirty = true;
         }
+    }
+
+    /// Say how far [`Wal::replay`] has got in `progress`.
+    pub fn set_progress(&mut self, progress: Progress) {
+        self.progress = progress;
     }
 
     /// Attach an observer to the write path; see [`WalObserver`]. Called
@@ -2946,6 +2955,7 @@ impl Wal {
         const PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
 
         for (idx, (seq, path)) in file_infos.iter().enumerate() {
+            self.progress.set_fraction("reading WAL", bytes_done, total_bytes);
             let older = *seq != newest_seq;
             let data = match fs::read(path) {
                 Ok(d) => d,
@@ -3363,18 +3373,13 @@ impl Wal {
             // Always log the final segment so operators see a clear "done"
             // marker before the post-replay integrity passes start.
             if last_log.elapsed() >= PROGRESS_INTERVAL || segments_done == total_segments {
-                let pct = if total_bytes > 0 {
-                    (bytes_done as f64 / total_bytes as f64 * 100.0) as u32
-                } else {
-                    100
-                };
                 tracing::info!(
                     "WAL replay: segment {}/{}, {} / {} ({}%), {} jobs so far",
                     segments_done,
                     total_segments,
                     format_bytes(bytes_done),
                     format_bytes(total_bytes),
-                    pct,
+                    percent(bytes_done, total_bytes),
                     jobs.len(),
                 );
                 last_log = Instant::now();

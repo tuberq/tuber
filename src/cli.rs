@@ -267,11 +267,12 @@ pub struct ServerArgs {
     #[arg(short = 'V', action = clap::ArgAction::Count, env = "TUBER_VERBOSE")]
     pub verbose: u8,
 
-    /// Enable Prometheus metrics endpoint on this port
+    /// Serve Prometheus metrics (/metrics) and the server's state (/status)
+    /// over HTTP on this port
     #[arg(long, env = "TUBER_METRICS_PORT")]
     pub metrics_port: Option<u16>,
 
-    /// Address the metrics endpoint listens on [default: the -l address,
+    /// Address the --metrics-port listens on [default: the -l address,
     /// or 127.0.0.1 if that's a Unix socket].
     /// Set it to keep metrics private while the queue port is public, e.g.
     /// `-l 0.0.0.0 --metrics-listen 127.0.0.1`.
