@@ -1,6 +1,8 @@
 # Changes
 
-## Unreleased
+## v0.28.0
+
+**Upgrading from 0.27.0 needs nothing,** unless you have a check that matches the whole of `/status`'s body, rather than its `state`: the body now has more fields (below). The WAL (v10) and TOAST (v2) formats are unchanged.
 
 **`/status` says how full tuber is, so a monitor can warn you before it refuses jobs.** At its memory or storage limit, tuber refuses puts. Seeing that coming took two pairs of metrics, and nothing counted the jobs it had refused. Now:
 
@@ -12,8 +14,6 @@
 - `refused_15m`: how many were refused in the last 15 minutes. Alert if it's over 0.
 
 A full tuber is still `200` and `primary`, as its workers are what will empty it. [More](README.md#readiness--health-checks).
-
-If you have a check that matches the whole of `/status`'s body, rather than its `state`, it'll need changing.
 
 **Refused jobs are counted**, as `puts-refused-memory` and `puts-refused-storage` in `stats`, and `tuber_puts_refused_total` in `/metrics`.
 
