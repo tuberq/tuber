@@ -154,7 +154,7 @@ Most job queue systems treat performance monitoring as the application's problem
 - **Right now** — `longest-time-ready`, how long the longest-waiting job has been waiting, and `longest-time-reserved`, how long the longest-running one has been running.
 - **Bury rate** — fraction of reserves that ended in a bury, for quick failure monitoring.
 
-All stats are available via `stats-tube`, the Prometheus `/metrics` endpoint, and [tuber-tui](https://github.com/tuberq/tuber-rs). See the full [Statistics Reference](docs/statistics.md) for field details, and [Connection & file-descriptor lifecycle](docs/connection-lifecycle.md) for the `fd-*` fields and what to alert on.
+They're all in `stats-tube`, and most are in the Prometheus `/metrics` endpoint too. The [Statistics Reference](docs/statistics.md) starts with the few to watch and has every field. [Connection & file-descriptor lifecycle](docs/connection-lifecycle.md) covers the `fd-*` ones and what to alert on.
 
 ### Weighted Reserve
 

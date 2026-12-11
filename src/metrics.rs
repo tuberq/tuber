@@ -876,11 +876,11 @@ fn prom_counter(out: &mut String, name: &str, help: &str, stats: &HashMap<&str, 
     }
 }
 
-/// The histograms in `stats-tube`, and what each is of.
-const TUBE_TIMES: [(&str, &str); 3] = [
+/// The histograms `/metrics` takes from `stats-tube`, and what each is of. Not
+/// `time-total`: each is 19 series for every tube.
+const TUBE_TIMES: [(&str, &str); 2] = [
     ("time-ready", "How long jobs were ready before a worker reserved them"),
     ("time-reserved", "How long workers held jobs, whether they deleted, released, buried or lost them"),
-    ("time-total", "How long the jobs workers finished took, from put to delete"),
 ];
 
 fn histogram_name(times: &str) -> String {

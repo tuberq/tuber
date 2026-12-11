@@ -6,6 +6,10 @@
 
 The README had said that growing waits mean you need more workers, which is wrong for jobs held back. And the statistics reference had `*-sum`, `*-samples` and `*-within` as counted since the server started, but they're since the tube was created: one with no jobs, and no connections using or watching it, goes, and its stats with it.
 
+**`/metrics` no longer has `tuber_tube_time_total_seconds`**, which 0.25.0 added. It was 19 series for each tube, and the time from put to delete has the delays and retries in it, so it's hard to act on. `stats-tube` still has `time-total-*`.
+
+The statistics reference now starts with [the few to watch](docs/statistics.md#start-here).
+
 ## v0.25.0
 
 **Upgrading from 0.24.0 needs nothing.** The WAL (v10) and TOAST (v2) formats are unchanged. `/metrics` has 59 more series for each tube, where it had 24, so if you have thousands of tubes, check that your Prometheus has room.

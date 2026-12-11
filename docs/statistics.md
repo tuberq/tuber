@@ -3,6 +3,22 @@
 Tuber provides detailed statistics at the server, tube, job, and group level
 via protocol commands, plus Prometheus metrics for monitoring.
 
+## Start here
+
+There are a lot of these, and most are for looking into something. To keep an
+eye on a tube, these will do:
+
+| To know | `stats-tube` | `/metrics`, after `tuber_tube_` |
+|---|---|---|
+| Whether it's keeping up: **alert on this one** | `longest-time-ready` | `longest_time_ready_seconds` |
+| [Whether more workers would help](#short-of-workers) | `time-short-of-workers` | `short_of_workers_seconds_total` |
+| How soon jobs start | `time-ready-p95` | `time_ready_seconds` |
+| How long they take | `time-reserved-p50`, `time-reserved-p95` | `time_reserved_seconds` |
+| Whether a worker is stuck | `longest-time-reserved` | `longest_time_reserved_seconds` |
+| Whether jobs are failing | `current-jobs-buried`, `total-timeouts` | `buried_jobs`, `timeouts_total` |
+
+## Format
+
 Every reply is flat YAML: a `---` line, then one `key: value` line per field.
 Numbers, booleans, a job's `state` and the times in `stats-schedule` (RFC 3339,
 e.g. `2026-12-09T09:00:00+11:00`) are bare. Text fields, such as names, keys,
@@ -178,7 +194,7 @@ the newest job counts for 10%, and [two more](#groups-of-run-times).
 |---|---|---|
 | `time-ready` | How long the job was ready: its wait for a worker. Starts again each time it becomes ready, so delays and earlier tries aren't in it. Time behind a `con:` or `rate:` key, or in a paused tube, is | It's reserved |
 | `time-reserved` | How long a worker held it, whether it deleted, released or buried it, ran out of TTR or disconnected | Its worker lets go |
-| `time-total` | How long it took from put to delete, delays and retries too | Its worker deletes it |
+| `time-total` | How long it took from put to delete, delays and retries too. Not in `/metrics` | Its worker deletes it |
 
 | Field | Description |
 |---|---|
@@ -511,7 +527,6 @@ Each has a `tube` label:
 | `tuber_tube_short_of_workers_seconds_total{tube="..."}` | How long the tube has had a job that could start and no worker free to take it: [whether more workers would help](#short-of-workers) |
 | `tuber_tube_time_ready_seconds{tube="..."}` | Histogram: how long jobs were ready before a worker reserved them |
 | `tuber_tube_time_reserved_seconds{tube="..."}` | Histogram: how long workers held jobs, however it ended |
-| `tuber_tube_time_total_seconds{tube="..."}` | Histogram: how long the jobs workers finished took, from put to delete |
 | `tuber_tube_queue_time_ewma{tube="..."}` | Queue time EWMA |
 | `tuber_tube_idp_dedups_total{tube="...",state="..."}` | `idp:` dedups by state of the job matched (`ready`, `reserved`, `delayed`, `buried`, `deleted`). Alert on `state="buried"` rising |
 
