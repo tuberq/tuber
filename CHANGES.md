@@ -1,5 +1,22 @@
 # Changes
 
+## Unreleased
+
+**`/status` says how full tuber is, so a monitor can warn you before it refuses jobs.** At its memory or storage limit, tuber refuses puts. Seeing that coming took two pairs of metrics, and nothing counted the jobs it had refused. Now:
+
+```json
+{"state":"primary","percent_full":21.1,"memory_percent":21.1,"storage_percent":8.5,"refused_15m":0}
+```
+
+- `percent_full`: at 100, jobs are refused. It's the higher of `memory_percent` (of `--max-jobs-size`) and `storage_percent` (of `--max-storage-bytes`).
+- `refused_15m`: how many were refused in the last 15 minutes. Alert if it's over 0.
+
+A full tuber is still `200` and `primary`, as its workers are what will empty it. [More](README.md#readiness--health-checks).
+
+If you have a check that matches the whole of `/status`'s body, rather than its `state`, it'll need changing.
+
+**Refused jobs are counted**, as `puts-refused-memory` and `puts-refused-storage` in `stats`, and `tuber_puts_refused_total` in `/metrics`.
+
 ## v0.27.0
 
 **Upgrading from 0.26.0 needs nothing,** unless you have a check that only connects to the metrics port, which now opens sooner (below). The WAL (v10) and TOAST (v2) formats are unchanged.

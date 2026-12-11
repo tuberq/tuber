@@ -104,6 +104,8 @@ give the size of a batch: `cmd-put` counts single puts as well as batched ones.
 | `max-put-batch-bytes` | Largest `put-batch` frame in bytes: 16 MiB, or one job of `max-job-size` and its line if that's larger |
 | `max-reserve-batch` | Most jobs one `reserve-batch` can ask for |
 | `max-delete-batch` | Most ids one `delete-batch` can name |
+| `puts-refused-memory` | Cumulative jobs refused with `OUT_OF_MEMORY` for being over `--max-jobs-size`, schedules' included. A `put-batch` stops at its first. Alert on this and the next: clients that didn't try again have lost them |
+| `puts-refused-storage` | The same, with `OUT_OF_STORAGE`, for `--max-storage-bytes` |
 | `job-timeouts` | Cumulative TTR expirations |
 | `job-disconnects` | Cumulative jobs put back because the connection holding them closed (including `quit`) |
 | `job-loss-buries` | Cumulative jobs buried for being [lost](../README.md#lost-jobs) `--max-losses` times in a row. Alert on this: such a job is probably hanging or crashing its workers |
@@ -494,6 +496,7 @@ how the server is.
 | Metric | Description |
 |---|---|
 | `tuber_jobs_total` | Total jobs created |
+| `tuber_puts_refused_total{limit="..."}` | Jobs refused for being out of `memory` (`--max-jobs-size`) or `storage` (`--max-storage-bytes`). Alert when it rises |
 | `tuber_job_timeouts_total` | Total TTR timeouts |
 | `tuber_job_disconnects_total` | Total jobs put back because the connection holding them closed |
 | `tuber_job_loss_buries_total` | Total jobs buried for being lost `--max-losses` times in a row |
