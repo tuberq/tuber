@@ -1341,10 +1341,17 @@ impl Inner {
             }
             let prev = &self.segments[&prev_seq];
             fsync_file(&path, || prev.file.sync_data())?;
+            // Sealed: nothing more goes in it, even if the rest of this
+            // fails. A start takes every segment but the newest as fsynced,
+            // so writing on in it while a newer file is there would have its
+            // unsynced tail refused as damage after a crash.
+            self.current_seq = None;
         }
 
+        // The seq is taken only once its segment is made: a rotation that
+        // fails leaves at most this file, the newest, which the next one
+        // makes again and a start repairs.
         let seq = self.next_seq;
-        self.next_seq += 1;
         let path = segment_path(dir, seq);
         if self.fails(Op::Write) {
             return Err(injected().into());
@@ -1370,6 +1377,7 @@ impl Inner {
             return Err(injected().into());
         }
         fsync_dir(dir)?;
+        self.next_seq += 1;
 
         self.segments.insert(
             seq,
@@ -1737,6 +1745,40 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_rotation_that_fails_leaves_nothing_a_start_refuses() {
+        // Each write a rotation makes, then each fsync: the segment's
+        // creation, its header, the old segment's fsync, the new one's, and
+        // the directory's.
+        for (writes, after) in [(true, 0), (true, 1), (false, 0), (false, 1), (false, 2)] {
+            for seed in 0..5 {
+                let dir = tempfile::tempdir().unwrap();
+                let bs = BodyStore::open(dir.path(), 1024).unwrap();
+                bs.write_body(&[1; 500]).unwrap();
+                bs.inject_faults(Faults {
+                    writes,
+                    fsyncs: !writes,
+                    after,
+                    failures: Some(1),
+                    seed,
+                    ..Faults::default()
+                });
+                assert!(bs.write_body(&[2; 600]).is_err(), "{writes} {after}");
+                let id = bs.write_body(&[3; 600]).unwrap();
+                bs.fsync().unwrap();
+                drop(bs);
+                let bs = BodyStore::open(dir.path(), 1024)
+                    .unwrap_or_else(|e| panic!("writes {writes}, after {after}, seed {seed}: {e}"));
+                assert_eq!(bs.read_body(id).unwrap(), [3; 600]);
+            }
+        }
+    }
+
+    /// A crash between rotate()'s file create and its header write leaves
+    /// a zero-byte segment. Regression test: open() adopted it bare, so
+    /// appends started at offset 0, the segment never got its TBOD header,
+    /// and the restart *after that* failed with BadMagic — the server
+    /// refused to start until the file was removed by hand.
     #[test]
     fn test_open_repairs_crash_artifact_empty_segment() {
         let tmp = TempDir::new().unwrap();

@@ -981,6 +981,12 @@ at once, and rotation cuts a segment to its end before sealing it, so a
 start never finds part of a record in a sealed segment, which it would
 refuse as damage.
 
+A rotation that fails seals the old segment all the same, once it's
+fsynced, and takes the new segment's number only when that segment is
+made. So a failed one leaves at most the new file, the newest, which the
+next rotation makes again and a start repairs, and nothing is written on
+in a segment older than the newest that a start would hold to its fsync.
+
 ## TOAST Version History
 
 | Version | Changes |
