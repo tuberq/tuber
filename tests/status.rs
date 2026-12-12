@@ -221,9 +221,11 @@ fn a_draining_server_says_so() {
     assert_eq!(server.status(), (200, "primary".to_string()));
 }
 
-/// Every file is capped at 64 KiB, so the WAL fails a few hundred puts in.
+/// Every file is capped at 64 KiB, so the WAL fails a few hundred puts in,
+/// and the server exits for its supervisor to restart, as PostgreSQL does:
+/// it doesn't stay up to say so.
 #[test]
-fn a_server_whose_wal_failed_says_so() {
+fn a_server_whose_wal_fails_exits() {
     let dir = tempfile::tempdir().unwrap();
     let wal = dir.path().join("wal");
     let args = ["-b", wal.to_str().unwrap(), "-s", "1g", "-i", "0"];
@@ -235,16 +237,14 @@ fn a_server_whose_wal_failed_says_so() {
             cap!(libc::RLIMIT_FSIZE, 64 * 1024)
         });
     }
-    let server = start(dir.path(), cmd);
+    let mut server = start(dir.path(), cmd);
     server.wait_until_primary();
 
     let mut client = server.connect();
-    let failed = (0..5000).any(|_| client.send("put 0 0 60 1\r\nx\r\n") == "INTERNAL_ERROR");
-    assert!(failed, "the 64 KiB cap never failed a WAL write");
-    assert_eq!(
-        server.status(),
-        (500, "binlog-failed".to_string())
-    );
+    let closed = (0..5000).any(|_| client.send("put 0 0 60 1\r\nx\r\n").is_empty());
+    assert!(closed, "the 64 KiB cap never failed a WAL write");
+    let status = server.child.wait().unwrap();
+    assert_eq!(status.code(), Some(tuber::server::EXIT_WAL_FAILED));
 }
 
 /// A monitor sees a full server coming, and that it turned jobs away, but

@@ -134,7 +134,7 @@ With `--metrics-port`, `GET /status` on that port says more. It answers from the
 | **503**: not serving, but nothing's wrong | `starting` | Wait. Restarting would begin the load again |
 | | `draining` | Nothing, if you asked for it (`drain`, or `SIGUSR1`). `undrain` ends it |
 | | `stopping` | Wait for it to exit |
-| **500**: broken | `binlog-failed` | Puts are refused until a restart. Check the disk first: a write to it failed |
+| **500**: broken | `binlog-failed` | Not seen from a server any more: one whose disk fails exits ([why](#when-the-disk-fails)) |
 | | `stuck` | Restart, if it stays stuck. The process is up, but its engine hasn't answered for a second |
 
 A load balancer needs only the code. A monitor can match the state, as the body is JSON:
@@ -753,6 +753,12 @@ The body store always fsyncs *first*, then the WAL, so a crash mid-sync can leav
 **Strict mode (`--sync-interval 0`).** No reply goes out until what it reports is on disk: `INSERTED`, `DELETED`, `RELEASED` and the rest wait for the fsync that covers them, as with PostgreSQL's default `synchronous_commit = on`, and a worker is never handed a job whose put isn't on disk yet. Commands that arrive together from different connections share one fsync (group commit), so throughput grows with the number of connections sending at once. A single connection doesn't benefit: it handles one command at a time, so even pipelined puts wait for an fsync each. In strict mode, spread puts across connections rather than pipelining them down one. See [Durability and sync modes](docs/architecture.md#durability-and-sync-modes) for how the batching works.
 
 Without `-b`, all state is in-memory only and lost on restart.
+
+#### When the disk fails
+
+If a write or fsync to the WAL fails, or an fsync to the body store does, tuber logs it and **exits with status 74**, so run it under something that restarts it (Docker's `--restart`, systemd's `Restart=`). The restart recovers from what's on disk, as after a crash: what was acknowledged is kept, in strict mode everything, in interval mode everything synced.
+
+It doesn't try again. After a failed fsync, Linux may drop the data it couldn't write and report the next fsync of the file done, so nothing written since the last good one can be trusted. PostgreSQL exits for the same reason ([`data_sync_retry`](https://www.postgresql.org/docs/current/runtime-config-error-handling.html)). If the disk is broken, the restart fails, or exits again.
 
 ### Put
 

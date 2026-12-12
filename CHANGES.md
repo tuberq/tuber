@@ -1,5 +1,11 @@
 # Changes
 
+## Unreleased
+
+**A server whose disk fails exits, with status 74, so run tuber under something that restarts it** (Docker's `--restart`, systemd's `Restart=`). If a write or fsync to the WAL fails, or an fsync to the body store does, tuber used to drop the WAL and carry on, refusing puts until someone restarted it. Now it exits, and the restart recovers from what's on disk, as after a crash. PostgreSQL does the same: after a failed fsync, Linux may drop the data it couldn't write and report the next fsync done, so nothing since the last good one can be trusted, and only a restart from the disk is safe. [More](README.md#when-the-disk-fails).
+
+So `/status` no longer reports `binlog-failed`, and `binlog-failed` in `stats` (`tuber_binlog_failed` in `/metrics`) stays false. Alert on the restart instead.
+
 ## v0.28.0
 
 **Upgrading from 0.27.0 needs nothing,** unless you have a check that matches the whole of `/status`'s body, rather than its `state`: the body now has more fields (below). The WAL (v10) and TOAST (v2) formats are unchanged.
