@@ -148,7 +148,8 @@ enum Faults {
     None,
     /// Writes, a segment's creation included. The WAL carries on.
     Writes,
-    /// fsyncs. One inside a WAL sync drops the WAL.
+    /// fsyncs. The first stops TOAST until a restart, and the WAL's next
+    /// sync then fails and drops the WAL.
     Fsyncs,
 }
 
@@ -331,8 +332,13 @@ fn workload(d: &mut Driver, rng: &mut Rng, steps: usize) {
     let mut n = 0;
     while d.steps.begun < steps {
         n += 1;
-        // Its own draw, so a run without faults keeps its sequence.
-        if d.faults != Faults::None && rng.below(8) == 0 {
+        // Its own draw, so a run without faults keeps its sequence. A failed
+        // fsync stops TOAST and then the WAL for the rest of the run, so
+        // those come in its second half, after a history to lose.
+        if d.faults != Faults::None
+            && rng.below(8) == 0
+            && (d.faults == Faults::Writes || d.steps.begun >= steps / 2)
+        {
             d.fault(rng);
         }
         match rng.below(100) {

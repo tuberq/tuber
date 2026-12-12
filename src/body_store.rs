@@ -169,6 +169,12 @@ struct Inner {
     index: HashMap<BodyId, BodyLocation>,
     /// The furthest point a completed fsync covered (`BodyStore::fsync`).
     synced: Option<DurablePoint>,
+    /// An fsync failed. The kernel may have dropped the pages it couldn't
+    /// write and report the next fsync done, so nothing is trusted to reach
+    /// the disk again: every fsync, write and compaction is refused until a
+    /// restart, as the WAL is dropped (`ServerState::fail_wal`). The WAL's
+    /// next sync then fails too ([`crate::wal::Wal::note_toast_progress`]).
+    failed: bool,
     /// Test-only: I/O to fail on cue ([`BodyStore::inject_faults`]).
     #[cfg(test)]
     faults: Faults,
@@ -236,6 +242,12 @@ impl Faults {
 
 fn injected() -> io::Error {
     io::Error::other("injected TOAST I/O failure")
+}
+
+/// What everything is refused with once an fsync has failed
+/// (`Inner::failed`).
+fn stopped() -> BodyStoreError {
+    io::Error::other("TOAST stopped after an fsync failed; restart tuber").into()
 }
 
 pub struct BodyStore {
@@ -638,6 +650,7 @@ impl BodyStore {
                 next_seq,
                 index,
                 synced,
+                failed: false,
                 #[cfg(test)]
                 faults: Faults::default(),
             }),
@@ -682,6 +695,9 @@ impl BodyStore {
         bytes: &[u8],
         crc: u32,
     ) -> Result<BodyLocation, BodyStoreError> {
+        if inner.failed {
+            return Err(stopped());
+        }
         let needs_rotation = match inner.current_seq {
             None => true,
             Some(seq) => {
@@ -880,6 +896,9 @@ impl BodyStore {
         // may not make this one, so only what was written before counts.
         let (file, point) = {
             let mut inner = self.inner.lock().unwrap();
+            if inner.failed {
+                return Err(stopped());
+            }
             let Some((seq, seg)) = inner
                 .current_seq
                 .and_then(|seq| inner.segments.get(&seq).map(|seg| (seq, seg)))
@@ -897,11 +916,15 @@ impl BodyStore {
             }
             let file = Arc::clone(&seg.file);
             if inner.fails(Op::Fsync) {
+                inner.fail(&injected());
                 return Err(injected().into());
             }
             (file, point)
         };
-        fsync_file(&segment_path(&self.dir, point.seq), || file.sync_data())?;
+        if let Err(e) = fsync_file(&segment_path(&self.dir, point.seq), || file.sync_data()) {
+            self.inner.lock().unwrap().fail(&e);
+            return Err(e.into());
+        }
         let mut inner = self.inner.lock().unwrap();
         inner.synced = inner.synced.max(Some(point));
         Ok(inner.synced)
@@ -944,6 +967,11 @@ impl BodyStore {
     /// included.
     pub fn synced_point(&self) -> Option<DurablePoint> {
         self.inner.lock().unwrap().synced
+    }
+
+    /// Whether an fsync failed, which stops the store until a restart.
+    pub fn has_failed(&self) -> bool {
+        self.inner.lock().unwrap().failed
     }
 
     /// Sum of bytes used across all segment files (file headers + body
@@ -1122,6 +1150,9 @@ impl BodyStore {
     pub fn compaction_candidate(&self, threshold: f64) -> Option<u64> {
         let threshold = threshold.clamp(0.0, 1.0);
         let inner = self.inner.lock().unwrap();
+        if inner.failed {
+            return None;
+        }
         let current = inner.current_seq;
         let mut best: Option<(u64, f64)> = None;
         for (seq, seg) in inner.segments.iter() {
@@ -1163,6 +1194,10 @@ impl BodyStore {
         // not this snapshot.
         let (seg_file, body_ids, segment_total): (Arc<File>, Vec<(BodyId, BodyLocation)>, u64) = {
             let inner = self.inner.lock().unwrap();
+            // Moving bodies needs fsyncs a failed one leaves untrusted.
+            if inner.failed {
+                return Err(stopped());
+            }
             // Refuse to compact the current write segment — it can still
             // accept appends, and unlinking it would lose data.
             if Some(seq) == inner.current_seq {
@@ -1301,6 +1336,30 @@ impl BodyStore {
 }
 
 impl Inner {
+    /// Run one of the rotation's fsyncs. One that fails (or is made to, in a
+    /// test) stops the store ([`Inner::fail`]).
+    fn sync(&mut self, fsync: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        let result = if self.fails(Op::Fsync) {
+            Err(injected())
+        } else {
+            fsync()
+        };
+        if let Err(e) = &result {
+            self.fail(e);
+        }
+        result
+    }
+
+    /// Stop the store after a failed fsync (`failed`).
+    fn fail(&mut self, e: &io::Error) {
+        if !self.failed {
+            tracing::error!(
+                "TOAST fsync error: {e}; refusing TOAST writes and syncs until restart"
+            );
+        }
+        self.failed = true;
+    }
+
     /// Whether this `op` is to fail: only ever in tests ([`Faults`]).
     #[cfg(test)]
     fn fails(&mut self, op: Op) -> bool {
@@ -1325,6 +1384,9 @@ impl Inner {
     }
 
     fn rotate(&mut self, dir: &Path) -> Result<(), BodyStoreError> {
+        if self.failed {
+            return Err(stopped());
+        }
         // Seal the previous segment durably before flipping current_seq —
         // otherwise its tail bytes may not survive a crash.
         if let Some(prev_seq) = self.current_seq
@@ -1337,11 +1399,8 @@ impl Inner {
             #[cfg(test)]
             crate::crash_sim::before("cut", &path);
             prev.file.set_len(prev.total_bytes)?;
-            if self.fails(Op::Fsync) {
-                return Err(injected().into());
-            }
-            let prev = &self.segments[&prev_seq];
-            fsync_file(&path, || prev.file.sync_data())?;
+            let file = Arc::clone(&prev.file);
+            self.sync(|| fsync_file(&path, || file.sync_data()))?;
             // Sealed: nothing more goes in it, even if the rest of this
             // fails. A start takes every segment but the newest as fsynced,
             // so writing on in it while a newer file is there would have its
@@ -1368,16 +1427,10 @@ impl Inner {
             return Err(injected().into());
         }
         write_file_header(&mut file)?;
-        if self.fails(Op::Fsync) {
-            return Err(injected().into());
-        }
-        fsync_file(&path, || file.sync_data())?;
+        self.sync(|| fsync_file(&path, || file.sync_data()))?;
         // Persist the dirent — an fsynced segment that vanishes from the
         // directory after a crash loses every acked body in it.
-        if self.fails(Op::Fsync) {
-            return Err(injected().into());
-        }
-        fsync_dir(dir)?;
+        self.sync(|| fsync_dir(dir))?;
         self.next_seq += 1;
 
         self.segments.insert(
@@ -1747,13 +1800,14 @@ mod tests {
     }
 
     #[test]
-    fn a_compaction_retry_fsyncs_what_an_earlier_one_moved() {
-        // A compaction whose fsync failed had moved bodies already, so the
-        // index named copies no fsync covered. The retry found nothing left
-        // to move, skipped the fsync, and removed the segment.
+    fn after_a_failed_fsync_nothing_more_is_trusted_to_the_disk() {
+        // Linux can drop the pages a failed fsync couldn't write and report
+        // the next fsync of the file done. A compaction tried again after
+        // one failed found nothing left to move, fsynced, and removed the
+        // segment, though the copies it had moved might never be written.
         let dir = tempfile::tempdir().unwrap();
         let bs = BodyStore::open(dir.path(), 2048).unwrap();
-        bs.write_body(&[1; 300]).unwrap();
+        let kept = bs.write_body(&[1; 300]).unwrap();
         let dead = bs.write_body(&[2; 1600]).unwrap();
         bs.write_body(&[3; 300]).unwrap();
         assert_eq!(bs.segment_count(), 2);
@@ -1765,17 +1819,19 @@ mod tests {
             ..Faults::default()
         });
         assert!(bs.compact_segment(0).is_err());
-        bs.compact_segment(0).unwrap();
-        assert!(!segment_path(dir.path(), 0).exists());
-        let end = {
-            let inner = bs.inner.lock().unwrap();
-            let seq = inner.current_seq.unwrap();
-            DurablePoint {
-                seq,
-                offset: inner.segments[&seq].total_bytes,
-            }
-        };
-        assert_eq!(bs.synced_point(), Some(end), "the copy is fsynced");
+        assert!(bs.has_failed());
+
+        // The disk works again, but the store stays stopped.
+        assert!(bs.compact_segment(0).is_err());
+        assert!(segment_path(dir.path(), 0).exists(), "the old copies stay");
+        assert_eq!(bs.compaction_candidate(COMPACTION_LIVE_RATIO_THRESHOLD), None);
+        assert!(bs.fsync().is_err());
+        assert!(bs.write_body(&[4; 300]).is_err());
+
+        drop(bs);
+        let bs = BodyStore::open(dir.path(), 2048).unwrap();
+        assert!(!bs.has_failed());
+        assert_eq!(bs.read_body(kept).unwrap(), [1; 300]);
     }
 
     #[test]
@@ -1787,7 +1843,7 @@ mod tests {
             for seed in 0..5 {
                 let dir = tempfile::tempdir().unwrap();
                 let bs = BodyStore::open(dir.path(), 1024).unwrap();
-                bs.write_body(&[1; 500]).unwrap();
+                let first = bs.write_body(&[1; 500]).unwrap();
                 bs.inject_faults(Faults {
                     writes,
                     fsyncs: !writes,
@@ -1797,12 +1853,22 @@ mod tests {
                     ..Faults::default()
                 });
                 assert!(bs.write_body(&[2; 600]).is_err(), "{writes} {after}");
-                let id = bs.write_body(&[3; 600]).unwrap();
-                bs.fsync().unwrap();
+                let next = if writes {
+                    let id = bs.write_body(&[3; 600]).unwrap();
+                    bs.fsync().unwrap();
+                    Some(id)
+                } else {
+                    // A failed fsync stops the store until a restart.
+                    assert!(bs.write_body(&[3; 600]).is_err());
+                    None
+                };
                 drop(bs);
                 let bs = BodyStore::open(dir.path(), 1024)
                     .unwrap_or_else(|e| panic!("writes {writes}, after {after}, seed {seed}: {e}"));
-                assert_eq!(bs.read_body(id).unwrap(), [3; 600]);
+                assert_eq!(bs.read_body(first).unwrap(), [1; 500]);
+                if let Some(id) = next {
+                    assert_eq!(bs.read_body(id).unwrap(), [3; 600]);
+                }
             }
         }
     }

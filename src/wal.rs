@@ -2192,10 +2192,13 @@ impl Wal {
     /// Mark the WAL dirty if the body store's fsyncs have gone past the last
     /// recorded mark, so the next sync records a new one. Compaction moves
     /// bodies and fsyncs them with no WAL write of its own; without this an
-    /// idle WAL would leave them past the recovery point indefinitely.
+    /// idle WAL would leave them past the recovery point indefinitely. Or if
+    /// the body store has stopped after a failed fsync
+    /// ([`BodyStore::has_failed`]), compaction's perhaps: the sync then
+    /// fails too, and the WAL is dropped, even with nothing to write.
     pub fn note_toast_progress(&mut self) {
         if let Some(bs) = &self.body_store
-            && bs.synced_point() > self.toast_mark
+            && (bs.synced_point() > self.toast_mark || bs.has_failed())
         {
             self.dirty = true;
         }
@@ -5179,6 +5182,28 @@ mod tests {
         let (jobs, ..) = wal.replay().unwrap();
         assert!(jobs.is_empty(), "the delete was synced");
         assert!(wal.startup_changes().is_empty(), "{:?}", wal.startup_changes());
+    }
+
+    #[test]
+    fn test_a_failed_toast_fsync_fails_the_next_wal_sync() {
+        // Compaction's fsyncs aren't the WAL's: one that failed stopped
+        // TOAST, and an idle WAL wouldn't sync to find out.
+        let dir = tempfile::tempdir().unwrap();
+        let (mut wal, bs) = wal_with_body_store(dir.path());
+        put_with_toast_body(&mut wal, &bs, 1);
+        wal.sync().unwrap();
+        bs.write_body(&[7; 300]).unwrap();
+        bs.inject_faults(crate::body_store::Faults {
+            fsyncs: true,
+            failures: Some(1),
+            ..Default::default()
+        });
+        assert!(bs.fsync().is_err());
+        assert!(!wal.is_dirty());
+
+        wal.note_toast_progress();
+        assert!(wal.is_dirty());
+        assert!(wal.sync().is_err());
     }
 
     #[test]
