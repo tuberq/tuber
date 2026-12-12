@@ -1707,6 +1707,19 @@ fn deserialize_state_change(data: &[u8], version: u32) -> Result<(WalRecord, usi
 }
 
 /// Path a corrupt segment is moved/copied aside to: `<path>.corrupt`.
+/// A job a crash kept in the newest segment without its body
+/// ([`Wal::job_without_its_body`]).
+struct LostBody {
+    /// Where its record starts.
+    at: usize,
+    job_id: u64,
+    /// Whether an unreadable record follows.
+    damaged: bool,
+    /// The highest job id the segment's readable records name, those cut
+    /// off included: a client may have been told one, so none is reused.
+    max_id: u64,
+}
+
 pub(crate) fn corrupt_sidecar_path(path: &Path) -> PathBuf {
     let mut os = path.as_os_str().to_os_string();
     os.push(".corrupt");
@@ -2854,6 +2867,113 @@ impl Wal {
     /// With `skip_corrupt`, replay goes on without a damaged segment: move
     /// it aside as `.corrupt`. `found` completes "segment <path> ...". If
     /// the move fails, it stays where it is, still skipped: lost either way.
+    /// The first job in the newest segment whose record a crash kept and
+    /// whose body it lost, if one did. Its record and the ones after it were
+    /// never synced: the buffer's writes reach the file before a sync (the
+    /// tick's flush, a full buffer), but a sync fsyncs TOAST first and then
+    /// writes a mark, so a job past the segment's last [`WalRecord::ToastMark`]
+    /// is one no sync covered. Its body, appended to TOAST since that fsync,
+    /// may not have reached the disk with it. Before the last mark, a missing
+    /// body was durable once, and is lost data (`build_state`'s reap).
+    ///
+    /// Needs the body store ([`Wal::set_body_store`]) and segments that carry
+    /// marks (v9).
+    fn job_without_its_body(&self, data: &[u8], version: u32) -> Option<LostBody> {
+        let bs = self.body_store.as_ref()?;
+        if version < WAL_VERSION_TOAST_MARKS || data.len() < HEADER_SIZE {
+            return None;
+        }
+        let mut lost = None;
+        let mut max_id = 0;
+        let mut offset = HEADER_SIZE;
+        while let Ok((record, consumed)) = deserialize_record(&data[offset..], version) {
+            match record {
+                WalRecord::ToastMark(_) => lost = None,
+                WalRecord::FullJob(job) => {
+                    max_id = max_id.max(job.id);
+                    if lost.is_none()
+                        && let BodyRef::External(body_id, _) = job.body
+                        && bs.body_crc(body_id).is_none()
+                    {
+                        lost = Some((offset, job.id));
+                    }
+                }
+                WalRecord::StateChange(StateChange { job_id, .. })
+                | WalRecord::Tombstone { job_id, .. } => max_id = max_id.max(job_id),
+                WalRecord::IdMark { high_water } => max_id = max_id.max(high_water),
+                _ => {}
+            }
+            offset += consumed;
+        }
+        lost.map(|(at, job_id)| LostBody {
+            at,
+            job_id,
+            damaged: offset < data.len(),
+            max_id,
+        })
+    }
+
+    /// Cut the newest segment at `lost`, a job whose body a crash lost, and
+    /// `data`, its bytes, with it. What goes was never synced, as with a torn
+    /// tail; unreadable records past it are kept as `.corrupt` first, as
+    /// replay keeps any damage it cuts.
+    fn cut_at_lost_body(
+        &mut self,
+        path: &Path,
+        seq: u64,
+        data: &mut Vec<u8>,
+        lost: LostBody,
+    ) -> io::Result<()> {
+        let dropped = data.len() - lost.at;
+        if lost.damaged {
+            let dest = corrupt_sidecar_path(path);
+            match crate::body_store::copy_durably(path, &dest) {
+                Ok(()) => tracing::error!(
+                    "WAL: corrupt record in {:?} past job {}; copy kept as {:?}",
+                    path,
+                    lost.job_id,
+                    dest
+                ),
+                Err(e) => tracing::error!(
+                    "WAL: corrupt record in {:?} past job {}; failed to keep a copy ({})",
+                    path,
+                    lost.job_id,
+                    e
+                ),
+            }
+        }
+        let found = format!(
+            "has job {} past its last TOAST recovery point, without its body",
+            lost.job_id
+        );
+        tracing::warn!(
+            "WAL: {:?} {}: a crash came before they were synced; cutting at offset {}, \
+             dropping {} bytes",
+            path,
+            found,
+            lost.at,
+            dropped,
+        );
+        let f = OpenOptions::new().write(true).open(path)?;
+        f.set_len(lost.at as u64)?;
+        f.sync_data()?;
+        data.truncate(lost.at);
+        if let Some(f) = self.files.iter_mut().find(|f| f.seq == seq) {
+            f.bytes_written = lost.at;
+        }
+        self.total_disk_bytes = self.total_disk_bytes.saturating_sub(dropped as u64);
+        self.startup_changes.push(StartupChange {
+            path: path.to_path_buf(),
+            found,
+            action: ChangeAction::Cut {
+                at: lost.at as u64,
+                dropped: dropped as u64,
+            },
+            lost: false,
+        });
+        Ok(())
+    }
+
     fn set_aside_damaged(&mut self, path: &Path, found: String) {
         let action = match quarantine_corrupt_segment(path) {
             Ok(dest) => {
@@ -2878,7 +2998,9 @@ impl Wal {
     /// `buried_at`, for rebuilding each tube's buried FIFO oldest-first.
     ///
     /// A crash can only damage the newest segment, by cutting its last
-    /// writes short, and replay truncates that quietly. Anything else — a
+    /// writes short, and replay truncates that quietly. It cuts too where a
+    /// crash kept records whose bodies it lost
+    /// ([`Wal::job_without_its_body`]). Anything else — a
     /// corrupt record or bad header in an older segment, or any segment
     /// that can't be read — means records that were once durable are lost,
     /// so replay returns an error before touching the disk, unless
@@ -2957,7 +3079,7 @@ impl Wal {
         for (idx, (seq, path)) in file_infos.iter().enumerate() {
             self.progress.set_fraction("reading WAL", bytes_done, total_bytes);
             let older = *seq != newest_seq;
-            let data = match fs::read(path) {
+            let mut data = match fs::read(path) {
                 Ok(d) => d,
                 Err(e) => {
                     if !self.skip_corrupt {
@@ -3057,6 +3179,11 @@ impl Wal {
                     continue;
                 }
             };
+
+            if !older && let Some(lost) = self.job_without_its_body(&data, version) {
+                max_id = max_id.max(lost.max_id);
+                self.cut_at_lost_body(path, *seq, &mut data, lost)?;
+            }
 
             let mut offset = HEADER_SIZE;
             while offset < data.len() {

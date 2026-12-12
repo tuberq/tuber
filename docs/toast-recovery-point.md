@@ -69,6 +69,15 @@ A mark can lag safely. A stale one only widens the stretch treated as
 possibly torn; it can never call a torn byte durable. So marks need no
 fsync of their own, and losing the newest ones in a WAL torn tail is fine.
 
+The mark bounds the WAL's own unsynced records too. Its buffer reaches
+the file between syncs (the tick's flush, a full buffer), so a crash can
+keep a `FullJob` whose body TOAST hadn't fsynced. Every sync writes a mark
+after the TOAST fsync, so such a record is past the newest segment's last
+mark, and no sync covered it or anything after it. Replay cuts the segment
+at the first one whose body is missing, quietly, as a torn tail
+(`Wal::job_without_its_body`, found by the crash tests, #14). Before the
+last mark, a missing body was fsynced once: its job is reaped as lost data.
+
 **E1: the WAL carries each TOAST body's CRC.** A `FullJob` that references a
 TOAST body stores the body's CRC32 beside its `BodyId` (body kind 2). The
 CRC is the one `write_body` already computes and stores in the body's

@@ -3059,6 +3059,63 @@ fn a_deleted_jobs_body_stays_in_toast_once_the_wal_has_failed() {
 }
 
 #[test]
+fn a_crash_that_kept_a_job_without_its_body_cuts_it_off_with_what_came_after() {
+    // The tick flushes the WAL's buffer to the file between syncs, and a
+    // full buffer writes through: a crash can keep those records and lose
+    // the bodies TOAST hadn't fsynced. They were never synced, so the start
+    // cuts them off, as a torn tail, rather than reap the jobs as lost data
+    // and keep what came after them.
+    for torn in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = reopen(dir.path());
+        let c = register(&mut s);
+        s.handle_command(c, put_cmd(0, 0, 60, 300), Some(vec![b'a'; 300]));
+        assert!(s.sync_wal());
+        let synced = s.body_store.as_ref().unwrap().synced_point().unwrap();
+        s.handle_command(c, put_cmd(0, 0, 60, 300), Some(vec![b'b'; 300]));
+        s.handle_command(c, put_cmd(0, 0, 60, 300), Some(vec![b'c'; 300]));
+        s.handle_command(c, Command::Delete { id: 1 }, None);
+        s.wal.as_mut().unwrap().maintain();
+        drop(s);
+        let toast = dir.path().join("toast").join(format!("body.{:06}", synced.seq));
+        std::fs::OpenOptions::new().write(true).open(toast).unwrap().set_len(synced.offset).unwrap();
+        let newest = (std::fs::read_dir(dir.path()).unwrap())
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("binlog."))
+            .max()
+            .unwrap();
+        if torn {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&newest).unwrap();
+            std::io::Write::write_all(&mut f, &[0xff; 7]).unwrap();
+        }
+
+        let s = reopen(dir.path());
+        let ids: Vec<u64> = s.jobs.keys().copied().collect();
+        assert_eq!(ids, [1], "the delete came after job 2, so it goes too (torn: {torn})");
+        assert_eq!(s.stats.recovered_missing_bodies, 0);
+        let changes = s.wal.as_ref().unwrap().startup_changes();
+        assert!(
+            changes.iter().any(|c| matches!(c.action, crate::wal::ChangeAction::Cut { .. })),
+            "{changes:?}"
+        );
+        assert!(changes.iter().all(|c| !c.lost), "{changes:?}");
+        let mut copy = newest.clone().into_os_string();
+        copy.push(".corrupt");
+        assert_eq!(std::path::Path::new(&copy).exists(), torn, "a copy only of damage");
+        drop(s);
+
+        let mut s = reopen(dir.path());
+        assert_eq!(s.jobs.keys().copied().collect::<Vec<_>>(), [1]);
+        assert!(s.wal.as_ref().unwrap().startup_changes().is_empty());
+        // Jobs 2 and 3 were answered `INSERTED`: their ids aren't handed out
+        // again.
+        let c = register(&mut s);
+        let put = s.handle_command(c, put_cmd(0, 0, 60, 300), Some(vec![b'd'; 300]));
+        assert_eq!(put, Response::Inserted(4));
+    }
+}
+
+#[test]
 fn an_idp_retry_is_answered_after_the_wal_fails() {
     // A put answered INTERNAL_ERROR was taken back, and this one's job is
     // still queued.

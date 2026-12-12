@@ -34,7 +34,10 @@ All multi-byte integers in both stores are **little-endian**.
 The two stores are kept consistent by the **TOAST-then-WAL fsync ordering**:
 every WAL fsync is preceded by a TOAST fsync. A crash mid-sync therefore
 leaves orphan bodies (TOAST has bytes, WAL doesn't reference them) — wasted
-space, never dangling references. Orphans are reclaimed on the next replay.
+space. Orphans are reclaimed on the next replay. A dangling reference (a
+record whose body a crash lost) can only be past the newest segment's last
+ToastMark, in records no sync covered; replay cuts them off (see "Crash
+Safety").
 
 ---
 
@@ -820,9 +823,18 @@ synchronisation point.
 
 ## Crash Safety
 
-- **TOAST-then-WAL fsync ordering** (see overview) — a WAL record never
-  becomes durable before the body it references. A crash leaves orphan
-  bodies, never dangling references.
+- **TOAST-then-WAL fsync ordering** (see overview) — no sync makes a WAL
+  record durable before the body it references. A crash leaves orphan
+  bodies.
+- **Records ahead of their bodies** — the WAL's buffer reaches the file
+  between syncs (the tick flushes it, a full one writes through), so a
+  crash can keep records whose bodies TOAST hadn't fsynced. Each sync
+  fsyncs TOAST and then writes a ToastMark, so those are past the newest
+  segment's last mark. Replay cuts the segment at the first `FullJob`
+  there whose body is missing (`Wal::job_without_its_body`), dropping it
+  and what follows, as with a torn tail: none of it was synced. Unreadable
+  records past it are kept as `.corrupt` first. A missing body before the
+  last mark was durable once, and its job is reaped as lost data.
 - **Torn tail recovery** — a crash can only cut short what was written
   after the last completed fsync. Rotation fsyncs a segment before
   creating the next, and fsyncs the new segment's file header, so that

@@ -1430,7 +1430,7 @@ async fn test_startup_reaps_jobs_with_missing_toast_bodies() {
     // First run: put two jobs with bodies > HEAP_INLINE_MAX (256B) so
     // they take the external path and land in TOAST. Small bodies stay
     // inline in the WAL record and don't exercise the missing-body
-    // reaping path. Shut down cleanly so WAL+TOAST are both on disk.
+    // reaping path. Wait for a sync, so WAL+TOAST are both on disk.
     let big_a = vec![b'a'; 300];
     let big_b = vec![b'b'; 300];
     {
@@ -1444,6 +1444,9 @@ async fn test_startup_reaps_jobs_with_missing_toast_bodies() {
         c.mustsend(&format!("{}\r\n", std::str::from_utf8(&big_b).unwrap()))
             .await;
         c.ckresp("INSERTED 2\r\n").await;
+        // Past the sync interval (100 ms), so a sync covers them. A crash
+        // before one may lose them, and the start cuts them off quietly.
+        tokio::time::sleep(Duration::from_millis(300)).await;
         drop(c);
         let _ = srv.shutdown();
         tokio::time::sleep(Duration::from_millis(200)).await;
