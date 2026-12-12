@@ -3014,6 +3014,12 @@ impl Wal {
                     if data.len() < HEADER_SIZE && *seq == newest_seq {
                         match fs::remove_file(path) {
                             Ok(()) => {
+                                // Make the removal durable before this start
+                                // creates the next segment: if a crash kept
+                                // that and not this, the next start would
+                                // find a headerless segment that isn't the
+                                // newest, and refuse.
+                                crate::body_store::fsync_dir(&self.dir)?;
                                 tracing::info!(
                                     "WAL: removed empty segment {:?} ({} bytes, no header — \
                                      created just before a crash, holds no records)",
