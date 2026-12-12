@@ -5019,6 +5019,10 @@ fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
             &progress,
         )?);
         wal.set_toast_mark(body_store.synced_point());
+        // Before replay, which checks the newest segment's jobs have their
+        // bodies, and so that every WAL fsync from here is preceded by a
+        // TOAST fsync: the durability invariant for v5 records.
+        wal.set_body_store(Arc::clone(&body_store));
 
         let on_disk = wal.total_disk_bytes();
 
@@ -5084,9 +5088,10 @@ fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
         // no longer exist, or whose TOAST record isn't the body the WAL
         // wrote (its CRC differs from the one the v9 record carries).
         // Causes: segment corruption, manual `rm`, the
-        // CRC-failure drop in `compact_segment`. The TOAST-then-WAL
-        // fsync ordering means a clean crash should never produce this,
-        // but disk faults and operator mistakes can. Reap before
+        // CRC-failure drop in `compact_segment`. A crash leaves a
+        // missing body only past the newest segment's last ToastMark,
+        // which replay cut (`Wal::job_without_its_body`), so here it is
+        // disk faults and operator mistakes. Reap before
         // `restore_jobs` so we don't have to unwind heaps + stats — the
         // broken jobs never enter the live set. Each reap is journalled
         // as a state-change-delete so the next restart sees them gone.
@@ -5184,9 +5189,6 @@ fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
         state.restore_jobs(jobs, next_id, tombstones);
         state.restore_settings(wal.settings());
 
-        // Hand the body store to the WAL so every WAL fsync is preceded
-        // by a TOAST fsync — the durability invariant for v5 records.
-        wal.set_body_store(Arc::clone(&body_store));
         // Attach the observer only now, after replay and the reap pass
         // above, so the tee begins at a well-defined point: everything
         // below `wal.end_position()` is history (reachable by `WalReader`
