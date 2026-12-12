@@ -590,6 +590,9 @@ struct ServerState {
     /// here when persistence is enabled, addressed by `BodyId` in the WAL's
     /// `FullJob` records (v5+).
     body_store: Option<Arc<BodyStore>>,
+    /// Bodies of jobs deleted since the last WAL sync, kept in TOAST until
+    /// the sync makes their deletes durable ([`ServerState::free_body`]).
+    bodies_to_free: Vec<BodyId>,
     /// Hex-encoded random instance ID (16 chars).
     instance_id: String,
     /// Optional user-assigned instance name.
@@ -749,6 +752,7 @@ impl ServerState {
             waited_tubes: HashSet::new(),
             wal: None,
             body_store: None,
+            bodies_to_free: Vec::new(),
             instance_id,
             name,
             hostname,
@@ -1031,10 +1035,25 @@ impl ServerState {
     /// The single correct entry point for delete/flush/expiry paths.
     fn delete_job(&mut self, id: u64) -> Option<Box<Job>> {
         let job = self.take_job(id)?;
-        if let (BodyRef::External(body_id, _), Some(bs)) = (&job.body, self.body_store.as_ref()) {
-            bs.delete(*body_id);
+        if let BodyRef::External(body_id, _) = job.body {
+            self.free_body(body_id);
         }
         Some(job)
+    }
+
+    /// Give a deleted job's body back to TOAST, once the WAL sync that makes
+    /// its delete durable has completed (`sync_wal`). TOAST compaction runs
+    /// beside the engine and drops what's freed: a body freed earlier could
+    /// be gone when a crash brings its job back, the delete not yet on disk.
+    /// After the WAL fails, freed bodies are kept until a restart, since a
+    /// job whose record reached the disk may come back. Without a WAL there
+    /// is no delete to wait for.
+    fn free_body(&mut self, body_id: BodyId) {
+        if self.wal.is_some() || self.wal_failed {
+            self.bodies_to_free.push(body_id);
+        } else if let Some(bs) = &self.body_store {
+            bs.delete(body_id);
+        }
     }
 
     /// Put a cooldown in memory. `cooldown.record` is its WAL record, if it
@@ -2748,17 +2767,9 @@ impl ServerState {
         // is acceptable for a destructive command — flush-tube semantically
         // throws data away, and the alternative (abort the flush partway)
         // leaves the operator no clean recovery either.
-        let mut external_bodies: Vec<BodyId> = Vec::new();
         for &id in &job_ids {
             self.record_state_change(id, None, 0, Duration::ZERO, 0, StateChangeReason::None);
-            if let Some(job) = self.take_job(id)
-                && let BodyRef::External(body_id, _) = job.body
-            {
-                external_bodies.push(body_id);
-            }
-        }
-        if let Some(bs) = self.body_store.as_ref() {
-            bs.delete_many(&external_bodies);
+            self.delete_job(id);
         }
 
         // Check if any affected groups completed
@@ -2796,7 +2807,6 @@ impl ServerState {
 
         use std::collections::HashSet;
         let mut affected_groups: HashSet<String> = HashSet::new();
-        let mut external_bodies: Vec<BodyId> = Vec::new();
         // Count jobs we actually delete rather than trusting the drained-list
         // length, so a buried/jobs desync can't skew the stats counters.
         let mut deleted: u64 = 0;
@@ -2833,17 +2843,9 @@ impl ServerState {
                 gs.remove_waiting_job(id);
             }
 
-            // WAL delete record, then drop the job from memory and collect its
-            // external body for a single batched release.
+            // WAL delete record, then drop the job from memory.
             self.record_state_change(id, None, 0, Duration::ZERO, 0, StateChangeReason::None);
-            if let Some(job) = self.take_job(id)
-                && let BodyRef::External(body_id, _) = job.body
-            {
-                external_bodies.push(body_id);
-            }
-        }
-        if let Some(bs) = self.body_store.as_ref() {
-            bs.delete_many(&external_bodies);
+            self.delete_job(id);
         }
 
         // Counters: buried jobs are leaving for good. Derived from jobs actually
@@ -4575,10 +4577,16 @@ impl ServerState {
     /// configured, returns `true`.
     #[must_use]
     fn sync_wal(&mut self) -> bool {
-        if let Some(wal) = self.wal.as_mut()
-            && let Err(e) = wal.sync()
-        {
-            self.fail_wal("sync", e);
+        if let Some(wal) = self.wal.as_mut() {
+            match wal.sync() {
+                // Every delete written so far is durable: their bodies can go.
+                Ok(()) => {
+                    if let Some(bs) = &self.body_store {
+                        bs.delete_many(&std::mem::take(&mut self.bodies_to_free));
+                    }
+                }
+                Err(e) => self.fail_wal("sync", e),
+            }
         }
         !self.wal_failed
     }

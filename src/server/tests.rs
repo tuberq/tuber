@@ -3008,6 +3008,56 @@ fn an_idp_retry_is_answered_while_draining() {
     );
 }
 
+/// The TOAST id of job `id`'s body.
+fn toast_body(s: &ServerState, id: u64) -> crate::job::BodyId {
+    match s.jobs[&id].body {
+        BodyRef::External(body_id, _) => body_id,
+        _ => panic!("job {id}'s body isn't in TOAST"),
+    }
+}
+
+#[test]
+fn a_deleted_jobs_body_stays_in_toast_until_the_delete_is_synced() {
+    // TOAST compaction runs beside the engine and drops what's freed. Were
+    // the body freed at once, a crash before the delete reached the disk
+    // would bring the job back without it.
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = reopen(dir.path());
+    let c = register(&mut s);
+    s.handle_command(c, put_cmd(0, 0, 60, 300), Some(vec![b'a'; 300]));
+    s.handle_command(c, put_cmd(0, 0, 60, 300), Some(vec![b'b'; 300]));
+    let (one, two) = (toast_body(&s, 1), toast_body(&s, 2));
+    assert!(s.sync_wal());
+    let bs = Arc::clone(s.body_store.as_ref().unwrap());
+
+    assert_eq!(s.handle_command(c, Command::Delete { id: 1 }, None), Response::Deleted);
+    assert!(bs.contains_body(one), "freed before its delete was synced");
+    assert!(s.sync_wal());
+    assert!(!bs.contains_body(one));
+
+    // flush-tube's too.
+    s.handle_command(c, Command::FlushTube { tube: "default".into() }, None);
+    assert!(bs.contains_body(two));
+    assert!(s.sync_wal());
+    assert!(!bs.contains_body(two));
+}
+
+#[test]
+fn a_deleted_jobs_body_stays_in_toast_once_the_wal_has_failed() {
+    // The job's record may be on disk, its delete not: a restart can bring
+    // it back.
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = reopen(dir.path());
+    let c = register(&mut s);
+    s.handle_command(c, put_cmd(0, 0, 60, 300), Some(vec![b'a'; 300]));
+    let body = toast_body(&s, 1);
+    assert!(s.sync_wal());
+    s.wal.as_mut().unwrap().inject_io_failure();
+    s.handle_command(c, Command::Delete { id: 1 }, None);
+    assert!(!s.sync_wal());
+    assert!(s.body_store.as_ref().unwrap().contains_body(body));
+}
+
 #[test]
 fn an_idp_retry_is_answered_after_the_wal_fails() {
     // A put answered INTERNAL_ERROR was taken back, and this one's job is
