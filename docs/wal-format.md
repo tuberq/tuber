@@ -971,6 +971,12 @@ described above. Counted as `recovered-missing-bodies`.
 The two paths are independent. A single restart can produce nonzero
 counts on both if multiple distinct failures happened.
 
+A TOAST write that fails partway (a full disk) can leave part of its
+record past the segment's end, where the next write starts. It's cut off
+at once, and rotation cuts a segment to its end before sealing it, so a
+start never finds part of a record in a sealed segment, which it would
+refuse as damage.
+
 ## TOAST Version History
 
 | Version | Changes |
