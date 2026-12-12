@@ -584,8 +584,14 @@ struct ServerState {
     /// Set when a WAL write or fsync failed and the WAL was dropped. Puts
     /// are refused from then on — there is nowhere left to persist them —
     /// until a restart. Distinguishes "persistence lost" from "never
-    /// configured", which `wal == None` alone can't.
+    /// configured", which `wal == None` alone can't. A server exits instead
+    /// (`exit_on_wal_failure`), so only a state that serves no one
+    /// (`tuber check`, tests) carries on with it.
     wal_failed: bool,
+    /// What a WAL failure ends with in a server ([`run`]): the process exits
+    /// ([`exit_after_wal_failure`]), as PostgreSQL panics, and the restart
+    /// recovers from what's on disk. `None` where nothing serves.
+    exit_on_wal_failure: Option<fn() -> !>,
     /// External body store ("TOAST"). Present iff `wal` is — bodies live
     /// here when persistence is enabled, addressed by `BodyId` in the WAL's
     /// `FullJob` records (v5+).
@@ -768,6 +774,7 @@ impl ServerState {
             last_buried_at: 0,
             deferred_replies: Vec::new(),
             wal_failed: false,
+            exit_on_wal_failure: None,
             fd_budget,
             schedules: crate::schedule::Schedules::default(),
             staged_schedule_bytes: 0,
@@ -4614,21 +4621,35 @@ impl ServerState {
         self.remove_detached(id, &d);
     }
 
-    /// Drop the WAL after an I/O error and refuse puts until restart. The
-    /// fd isn't retried: after a failed fsync the kernel may have discarded
-    /// the dirty pages, so a later fsync on it can report success falsely.
+    /// Drop the WAL after an I/O error, then exit, in a server. The fd isn't
+    /// retried: after a failed fsync the kernel may have discarded the dirty
+    /// pages, so a later fsync on it can report success falsely. Nothing
+    /// written since the last sync can be trusted, so a server ends as a
+    /// crash would and restarts from what's on disk, as PostgreSQL does.
+    /// Where nothing serves, the state refuses puts instead.
     fn fail_wal(&mut self, op: &str, e: io::Error) {
-        tracing::error!("WAL {op} error: {e}; persistence lost, refusing puts until restart");
+        if self.exit_on_wal_failure.is_some() {
+            tracing::error!(
+                "WAL {op} error: {e}; exiting with status {EXIT_WAL_FAILED} to recover \
+                 from what's on disk"
+            );
+        } else {
+            tracing::error!("WAL {op} error: {e}; persistence lost, refusing puts until restart");
+        }
         // Strict mode: nothing in the buffer was acked, and the batch is
-        // about to be answered INTERNAL_ERROR, so keep it off the disk.
-        // Relaxed mode: the buffer holds acked writes, deletes among them,
-        // so the drop still flushes it, as far as the fd allows.
+        // about to be answered INTERNAL_ERROR, or not at all, so keep it off
+        // the disk. Relaxed mode: the buffer holds acked writes, deletes
+        // among them, so the drop still flushes it, as far as the fd allows:
+        // a deleted job needn't run again after the restart.
         if let Some(wal) = self.wal.take()
             && wal.sync_interval().is_zero()
         {
             wal.abandon();
         }
         self.wal_failed = true;
+        if let Some(exit) = self.exit_on_wal_failure {
+            exit();
+        }
     }
 
     /// True iff the WAL is dirty AND its sync-staleness SLA has elapsed.
@@ -5354,6 +5375,16 @@ impl Default for ServerConfig {
 /// The HTTP port, for `/metrics` and `/status`, is bound before the replay,
 /// so `/status` can say that's what it's doing. The replay holds this thread,
 /// so that takes a runtime with others.
+/// The status a server exits with when its WAL fails: `EX_IOERR`, from
+/// sysexits.h.
+pub const EXIT_WAL_FAILED: i32 = 74;
+
+/// End a server whose WAL failed ([`ServerState::fail_wal`]). A supervisor
+/// restarts it, and the start recovers from what's on disk.
+fn exit_after_wal_failure() -> ! {
+    std::process::exit(EXIT_WAL_FAILED)
+}
+
 pub async fn run(config: ServerConfig) -> io::Result<()> {
     let ServerConfig {
         addr,
@@ -5398,7 +5429,7 @@ pub async fn run(config: ServerConfig) -> io::Result<()> {
         }
     }
 
-    let state = build_state(StateConfig {
+    let mut state = build_state(StateConfig {
         max_job_size,
         max_job_bytes,
         max_storage_bytes,
@@ -5413,6 +5444,12 @@ pub async fn run(config: ServerConfig) -> io::Result<()> {
         wal_observer,
         segment_sizes: SegmentSizes::default(),
     })?;
+    // A write the start made failed (a schedule moved in, a cooldown
+    // rewritten): don't serve without the WAL.
+    if state.wal_failed {
+        return Err(io::Error::other("the WAL failed during startup"));
+    }
+    state.exit_on_wal_failure = Some(exit_after_wal_failure);
 
     let listener = Listener::bind(&addr, port).await?;
     let mut opts = format!(" max-job-size={max_job_size}");

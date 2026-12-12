@@ -38,10 +38,11 @@ Responses:
   `BAD_FORMAT`, so a client that reads only the first word raises that.
 - `DRAINING\r\n`
 - `NOT_DRAINING\r\n`
-- `INTERNAL_ERROR\r\n` — the job couldn't be persisted (`-b`). It won't run
-  now, but its record may have reached disk, so a restart can bring it back:
-  retry with an `idp:` key, which dedups against it if it does. Every put is
-  refused this way until restart once the WAL has failed.
+- `INTERNAL_ERROR\r\n` — the job's body couldn't be written (`-b`), and it
+  won't run. If the WAL can't be written or synced, the server exits instead
+  (status 74), closing the connection with no reply. Then the job's record
+  may have reached disk, and the restart may bring it back. Either way, retry
+  with an `idp:` key, which dedups against it if it does.
 
 #### Getting `<bytes>` wrong
 
@@ -103,9 +104,9 @@ Responses:
   `BAD_FORMAT CYCLE`, `JOB_TOO_BIG`, `INTERNAL_ERROR`).
 - `BAD_FORMAT\r\n`, `BAD_FORMAT CYCLE\r\n`, `JOB_TOO_BIG\r\n` or
   `EXPECTED_CRLF\r\n`, alone: the frame was refused whole, below.
-- `INTERNAL_ERROR\r\n`, alone: with `--sync-interval 0`, the batch's fsync
-  or one of its WAL writes failed, and none of its jobs will run. As for
-  `put`, retry with `idp:` keys.
+- No reply, if the WAL can't be written or synced: the server exits, as for
+  `put`, and some of the batch's jobs may be on disk. Retry with `idp:`
+  keys.
 
 **The first refusal stops the batch.** When a job is refused, the jobs after
 it aren't tried: `<n>` is less than `<count>`, the last line is the refusal,
@@ -174,14 +175,11 @@ Responses:
   `<bytes>` once the connection has sent `reserve-meta on` (below).
 - `TIMED_OUT\r\n`
 - `DEADLINE_SOON\r\n` — the connection has a reserved job whose TTR is about to expire (see below).
-- `INTERNAL_ERROR\r\n` (`-b`), for one of two reasons:
-  - The job's body couldn't be read from the body store, or isn't the body
-    the WAL wrote. The job is buried, so the next reserve moves on to
-    another; `peek-buried` and `kick` reach it.
-  - In strict mode (`--sync-interval 0`), the WAL fsync failed. The job stays
-    reserved to this connection, though its id wasn't sent, and goes back to
-    ready when its TTR runs out or the connection closes. Puts are refused
-    from then until restart.
+- `INTERNAL_ERROR\r\n` (`-b`): the job's body couldn't be read from the body
+  store, or isn't the body the WAL wrote. The job is buried, so the next
+  reserve moves on to another; `peek-buried` and `kick` reach it. (A server
+  whose WAL fails exits instead of answering, closing the connection; its
+  restart puts the job back to ready.)
 
 ### reserve-job \<id\>\r\n
 
@@ -410,8 +408,8 @@ first tick after it. An empty set removes all the owner's entries.
 
 Response: `SYNCED <added> <changed> <removed> <unchanged>\r\n`, or
 `ABORTED\r\n` if any `schedule-put` in the sync was refused (nothing
-changes), `OUT_OF_MEMORY\r\n`, `OUT_OF_STORAGE\r\n`, `INTERNAL_ERROR\r\n`
-(the new set is live but couldn't be persisted), `NOT_SYNCING\r\n`.
+changes), `OUT_OF_MEMORY\r\n`, `OUT_OF_STORAGE\r\n`, `NOT_SYNCING\r\n`. A
+server whose WAL fails to persist the set exits instead of answering.
 
 ### schedule-abort\r\n
 

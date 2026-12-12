@@ -2035,29 +2035,16 @@ async fn test_reserve_toast_read_failure_auto_buries_job() {
     c.ckresp("DELETED\r\n").await;
 }
 
-/// Scrape `/metrics` from a metrics server and return one series' value.
-async fn scrape_metric(metrics_port: u16, name: &str) -> Option<String> {
-    let mut s = TcpStream::connect(("127.0.0.1", metrics_port))
-        .await
-        .unwrap();
-    s.write_all(b"GET /metrics HTTP/1.1\r\nHost: t\r\n\r\n")
-        .await
-        .unwrap();
-    let mut resp = String::new();
-    s.read_to_string(&mut resp).await.unwrap();
-    resp.lines()
-        .find_map(|l| l.strip_prefix(name)?.strip_prefix(' ').map(str::to_string))
-}
-
 /// A WAL that runs out of disk must not leave the server acking puts it can
 /// no longer persist. It used to drop the WAL and carry on in memory: strict
 /// mode quietly became immediate acks, every later put got INSERTED, and a
-/// restart lost all of them. Nothing outside `stats` showed it.
+/// restart lost all of them. Then it refused puts until restarted by hand.
+/// Now it exits, as PostgreSQL does, and its restart recovers from the disk.
 ///
 /// Runs the server as a child process with every file capped at 64 KiB
 /// (RLIMIT_FSIZE), so the WAL segment hits EFBIG a few hundred puts in.
 #[tokio::test]
-async fn test_wal_disk_full_refuses_puts_and_loses_no_acked_job() {
+async fn test_wal_disk_full_exits_and_loses_no_acked_job() {
     let dir = tempfile::tempdir().unwrap();
     let wal_path = dir.path().to_path_buf();
 
@@ -2114,47 +2101,33 @@ async fn test_wal_disk_full_refuses_puts_and_loses_no_acked_job() {
         writer: write_half,
     };
 
-    let ml = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let metrics_port = ml.local_addr().unwrap().port();
-    tokio::spawn(tuber::metrics::serve_with_listener(
-        ml,
-        format!("127.0.0.1:{port}"),
-    ));
-    let enabled_before = scrape_metric(metrics_port, "tuber_binlog_enabled").await;
-    let failed_before = scrape_metric(metrics_port, "tuber_binlog_failed").await;
-
-    // Put until the disk fills, then keep going.
+    // Put until the disk fills: the put whose write fails gets no reply.
     let mut acked = Vec::new();
-    let mut first_refusal = None;
-    let mut after_refusal = Vec::new();
+    let mut closed_at = None;
     for i in 0..20_000 {
-        if first_refusal.is_some() && after_refusal.len() == 20 {
-            break;
-        }
         c.mustsend("put 0 0 60 1\r\nx\r\n").await;
-        let line = c.readline().await;
-        if let Some(id) = line.strip_prefix("INSERTED ") {
-            acked.push(id.trim().parse::<u64>().unwrap());
-        }
-        if first_refusal.is_none() {
-            if !line.starts_with("INSERTED") {
-                first_refusal = Some((i, line));
+        let mut line = String::new();
+        match c.reader.read_line(&mut line).await {
+            Ok(0) | Err(_) => {
+                closed_at = Some(i);
+                break;
             }
-        } else {
-            after_refusal.push(line);
+            Ok(_) => {}
         }
+        let id = line
+            .strip_prefix("INSERTED ")
+            .unwrap_or_else(|| panic!("put #{i}: {line:?}"));
+        acked.push(id.trim().parse::<u64>().unwrap());
     }
-    let (refused_at, refusal) = first_refusal.expect("the 64 KiB cap never failed a WAL write");
-    assert_eq!(refusal, "INTERNAL_ERROR\r\n", "put #{refused_at}");
-    let enabled_after = scrape_metric(metrics_port, "tuber_binlog_enabled").await;
-    let failed_after = scrape_metric(metrics_port, "tuber_binlog_failed").await;
+    let closed_at = closed_at.expect("the 64 KiB cap never failed a WAL write");
+    let status = child.wait().await.unwrap();
+    assert_eq!(
+        status.code(),
+        Some(tuber::server::EXIT_WAL_FAILED),
+        "the disk filled at put #{closed_at}"
+    );
 
-    unsafe {
-        libc::kill(child.id().unwrap() as i32, libc::SIGKILL);
-    }
-    child.wait().await.unwrap();
-
-    // Every job the server acked must survive the crash.
+    // Every job the server acked must survive.
     let srv = TestServer::start_with_wal(&wal_path).await;
     let mut c2 = srv.connect().await;
     let mut lost = Vec::new();
@@ -2168,24 +2141,10 @@ async fn test_wal_disk_full_refuses_puts_and_loses_no_acked_job() {
     }
     assert!(
         lost.is_empty(),
-        "{} of {} acked jobs were lost (the disk filled at put #{refused_at}); first lost ids: {:?}",
+        "{} of {} acked jobs were lost (the disk filled at put #{closed_at}); first lost ids: {:?}",
         lost.len(),
         acked.len(),
         &lost[..lost.len().min(5)],
-    );
-
-    // With the WAL gone the server keeps refusing puts, and says so.
-    assert!(
-        after_refusal.iter().all(|l| l == "INTERNAL_ERROR\r\n"),
-        "puts after the WAL failed: {after_refusal:?}"
-    );
-    assert_eq!(enabled_before.as_deref(), Some("1"));
-    assert_eq!(enabled_after.as_deref(), Some("0"));
-    assert_eq!(failed_before.as_deref(), Some("0"));
-    assert_eq!(
-        failed_after.as_deref(),
-        Some("1"),
-        "tells the failure from running without -b"
     );
 }
 

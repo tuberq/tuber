@@ -4560,6 +4560,50 @@ fn a_failed_relaxed_wal_still_flushes_acked_writes() {
     assert!(std::fs::metadata(wal_segment(dir.path())).unwrap().len() > synced);
 }
 
+/// A test's stand-in for [`exit_after_wal_failure`], which would end the
+/// test run.
+fn exited() -> ! {
+    panic!("exited after a WAL failure")
+}
+
+/// A server exits when its WAL fails, as PostgreSQL panics: nothing written
+/// since the last sync can be trusted, and its restart recovers from what's
+/// on disk.
+#[test]
+#[should_panic(expected = "exited after a WAL failure")]
+fn a_server_exits_when_its_wal_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = make_wal_state(dir.path(), Duration::ZERO);
+    s.exit_on_wal_failure = Some(exited);
+    let c = register(&mut s);
+    s.wal.as_mut().unwrap().inject_io_failure();
+    s.handle_command(c, put_cmd(0, 0, 60, 1), Some(b"a".to_vec()));
+    let _ = s.sync_wal();
+}
+
+/// And when a TOAST fsync fails, compaction's included, which the WAL has no
+/// part in: the tick's sync finds TOAST stopped.
+#[test]
+#[should_panic(expected = "exited after a WAL failure")]
+fn a_server_exits_when_a_toast_fsync_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = make_wal_state(dir.path(), Duration::from_millis(100));
+    let bs = Arc::new(crate::body_store::BodyStore::open(&dir.path().join("toast"), 4096).unwrap());
+    s.wal.as_mut().unwrap().set_body_store(Arc::clone(&bs));
+    s.body_store = Some(Arc::clone(&bs));
+    s.exit_on_wal_failure = Some(exited);
+
+    bs.write_body(&[7; 300]).unwrap();
+    bs.inject_faults(crate::body_store::Faults {
+        fsyncs: true,
+        failures: Some(1),
+        ..Default::default()
+    });
+    assert!(bs.fsync().is_err());
+    s.wal.as_mut().unwrap().note_toast_progress();
+    let _ = s.sync_wal();
+}
+
 /// `stats` output, as text.
 fn stats_text(s: &mut ServerState, c: u64) -> String {
     match s.handle_command(c, Command::Stats, None) {

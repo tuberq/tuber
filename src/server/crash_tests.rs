@@ -330,7 +330,9 @@ fn workload(d: &mut Driver, rng: &mut Rng, steps: usize) {
     d.commit();
 
     let mut n = 0;
-    while d.steps.begun < steps {
+    // A server exits when its WAL fails (`ServerState::fail_wal`): a crash
+    // there, and nothing after.
+    while d.steps.begun < steps && d.s.wal.is_some() {
         n += 1;
         // Its own draw, so a run without faults keeps its sequence. A failed
         // fsync stops TOAST and then the WAL for the rest of the run, so
