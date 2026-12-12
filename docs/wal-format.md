@@ -987,6 +987,10 @@ made. So a failed one leaves at most the new file, the newest, which the
 next rotation makes again and a start repairs, and nothing is written on
 in a segment older than the newest that a start would hold to its fsync.
 
+Compaction fsyncs before it removes a segment even when it moved nothing
+this time: one that failed after moving bodies left the index naming
+copies no fsync had covered.
+
 ## TOAST Version History
 
 | Version | Changes |

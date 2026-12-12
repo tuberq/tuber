@@ -1232,10 +1232,11 @@ impl BodyStore {
         // writes the new segment through would lose every body we just
         // migrated. Rotation mid-migration already fsyncs sealed
         // segments (`Inner::rotate`), so only the current write segment
-        // needs syncing here. Skip the syscall when nothing migrated.
-        if migrated > 0 {
-            self.fsync()?;
-        }
+        // needs syncing here. Even when this pass moved nothing: an earlier
+        // one that failed after moving bodies left the index pointing at
+        // copies it hadn't fsynced. `fsync` skips the syscall when nothing
+        // was written since the last one.
+        self.fsync()?;
 
         // Tear down the old segment: drop from map, account, unlink. Any
         // outstanding read holding `Arc<File>` keeps its FD valid through
@@ -1743,6 +1744,38 @@ mod tests {
                 .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
             assert_eq!(bs.read_body(id).unwrap(), [3; 600]);
         }
+    }
+
+    #[test]
+    fn a_compaction_retry_fsyncs_what_an_earlier_one_moved() {
+        // A compaction whose fsync failed had moved bodies already, so the
+        // index named copies no fsync covered. The retry found nothing left
+        // to move, skipped the fsync, and removed the segment.
+        let dir = tempfile::tempdir().unwrap();
+        let bs = BodyStore::open(dir.path(), 2048).unwrap();
+        bs.write_body(&[1; 300]).unwrap();
+        let dead = bs.write_body(&[2; 1600]).unwrap();
+        bs.write_body(&[3; 300]).unwrap();
+        assert_eq!(bs.segment_count(), 2);
+        bs.fsync().unwrap();
+        bs.delete(dead);
+        bs.inject_faults(Faults {
+            fsyncs: true,
+            failures: Some(1),
+            ..Faults::default()
+        });
+        assert!(bs.compact_segment(0).is_err());
+        bs.compact_segment(0).unwrap();
+        assert!(!segment_path(dir.path(), 0).exists());
+        let end = {
+            let inner = bs.inner.lock().unwrap();
+            let seq = inner.current_seq.unwrap();
+            DurablePoint {
+                seq,
+                offset: inner.segments[&seq].total_bytes,
+            }
+        };
+        assert_eq!(bs.synced_point(), Some(end), "the copy is fsynced");
     }
 
     #[test]
