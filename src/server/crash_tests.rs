@@ -18,6 +18,11 @@
 //! - **A restart after that finds the same**, and so does one after a crash
 //!   during the first.
 //!
+//! The same runs with TOAST's writes or its fsyncs failing now and then, as
+//! a full or failing disk's would ([`crate::body_store::Faults`]): a put is
+//! refused, a compaction gives up, or a sync fails and drops the WAL, and
+//! still the checks above hold, from the last step known durable.
+//!
 //! The workload is drawn from a seed, and so are the images tried at each
 //! point. `TUBER_CRASH_SEED`, `TUBER_CRASH_STEPS`, `TUBER_CRASH_IMAGES` (per
 //! point) and `TUBER_CRASH_AGAIN` (starts to crash during) change them, for a
@@ -130,10 +135,25 @@ struct Driver {
     history: Vec<View>,
     /// The jobs schedule ticks put, with the entry and the tick.
     fired: BTreeMap<u64, (String, String, jiff::Timestamp)>,
+    /// Which of TOAST's I/O may fail ([`crate::body_store::Faults`]): then a
+    /// sync or a compaction may fail too.
+    faults: Faults,
+    /// How many TOAST operations have failed.
+    failed: u32,
+}
+
+/// Which of TOAST's I/O a crash test makes fail now and then.
+#[derive(Clone, Copy, PartialEq)]
+enum Faults {
+    None,
+    /// Writes, a segment's creation included. The WAL carries on.
+    Writes,
+    /// fsyncs. One inside a WAL sync drops the WAL.
+    Fsyncs,
 }
 
 impl Driver {
-    fn start(dir: &Path, strict: bool) -> Driver {
+    fn start(dir: &Path, strict: bool, faults: Faults) -> Driver {
         let rec = Recorder::start(dir);
         let mut s = open(dir, strict).unwrap();
         let conn = register(&mut s);
@@ -146,6 +166,8 @@ impl Driver {
             steps: Steps::default(),
             history,
             fired: BTreeMap::new(),
+            faults,
+            failed: 0,
         }
     }
 
@@ -191,11 +213,30 @@ impl Driver {
         }
     }
 
-    /// fsync: every step so far is durable once it returns.
+    /// fsync: every step so far is durable once it returns. One that fails
+    /// drops the WAL, and nothing after is.
     fn sync(&mut self) {
-        assert!(self.s.sync_wal(), "the WAL failed");
-        self.steps.durable = self.steps.begun;
-        self.rec.set_steps(self.steps);
+        let synced = self.s.sync_wal();
+        assert!(synced || self.faults != Faults::None, "the WAL failed");
+        if synced && self.s.wal.is_some() {
+            self.steps.durable = self.steps.begun;
+            self.rec.set_steps(self.steps);
+        }
+    }
+
+    /// Make some of TOAST's next writes or fsyncs fail, as a disk that's
+    /// full or failing would.
+    fn fault(&mut self, rng: &mut Rng) {
+        let bs = Arc::clone(self.s.body_store.as_ref().unwrap());
+        self.failed += bs.faults_injected();
+        bs.inject_faults(crate::body_store::Faults {
+            writes: self.faults == Faults::Writes,
+            fsyncs: self.faults == Faults::Fsyncs,
+            after: rng.below(4) as u32,
+            failures: Some(1 + rng.below(3) as u32),
+            seed: rng.next(),
+            ..Default::default()
+        });
     }
 
     /// The engine's tick and what its loop does after it. Relaxed mode's
@@ -215,6 +256,7 @@ impl Driver {
     /// A pass of the TOAST compaction task. It runs beside the engine, so
     /// between any two of its steps, group commits included.
     fn compact_toast(&mut self) {
+        let faults = self.faults;
         self.step(|s, _| {
             let bs = Arc::clone(s.body_store.as_ref().unwrap());
             for _ in 0..16 {
@@ -223,7 +265,11 @@ impl Driver {
                 else {
                     break;
                 };
-                bs.compact_segment(seq).unwrap();
+                // The compaction task logs a failure and tries again later.
+                if let Err(e) = bs.compact_segment(seq) {
+                    assert!(faults != Faults::None, "{e}");
+                    break;
+                }
             }
         });
     }
@@ -235,7 +281,15 @@ impl Driver {
     fn fire(&mut self) {
         let entry = self.s.schedules.get("app", "tick").unwrap();
         let Some(t) = entry.next_fire else { return };
+        let wal = self.s.wal.is_some();
         self.step(|s, _| s.fire_due_schedules(t));
+        // A fire whose stamp couldn't be synced puts nothing and keeps the
+        // last stamp, but the stamp's record may be on disk: then a start
+        // takes the tick as fired, losing it, as a crash after the sync would.
+        if wal && self.s.wal.is_none() {
+            let item = Item::LastFire("app".into(), "tick".into());
+            self.history.last_mut().unwrap().insert(item, t.to_string());
+        }
         self.commit();
     }
 
@@ -277,6 +331,10 @@ fn workload(d: &mut Driver, rng: &mut Rng, steps: usize) {
     let mut n = 0;
     while d.steps.begun < steps {
         n += 1;
+        // Its own draw, so a run without faults keeps its sequence.
+        if d.faults != Faults::None && rng.below(8) == 0 {
+            d.fault(rng);
+        }
         match rng.below(100) {
             0..=14 => {
                 d.put(rng.below(3) as u32, 0, "", &body(n, 5 + rng.below(200)));
@@ -368,6 +426,9 @@ fn workload(d: &mut Driver, rng: &mut Rng, steps: usize) {
         }
     }
     d.rec.point("the end");
+    if let Some(bs) = d.s.body_store.as_ref() {
+        d.failed += bs.faults_injected();
+    }
 }
 
 /// What a start on an image found.
@@ -503,7 +564,7 @@ fn env(name: &str, default: u64) -> u64 {
 
 /// Run the workload, then start on what a crash at each of its points could
 /// leave, and on what a crash during some of those starts could.
-fn crash_test(strict: bool) {
+fn crash_test(strict: bool, faults: Faults) {
     let seed = env("TUBER_CRASH_SEED", 14);
     let steps = env("TUBER_CRASH_STEPS", 160) as usize;
     let per_point = env("TUBER_CRASH_IMAGES", 6) as usize;
@@ -511,9 +572,10 @@ fn crash_test(strict: bool) {
     let _fast = crate::crash_sim::skip_fsyncs();
 
     let dir = tempfile::tempdir().unwrap();
-    let mut d = Driver::start(dir.path(), strict);
+    let mut d = Driver::start(dir.path(), strict, faults);
     workload(&mut d, &mut rng, steps);
-    let Driver { s, rec, history, fired, .. } = d;
+    let Driver { s, rec, history, fired, failed, .. } = d;
+    assert!(failed > 0 || faults == Faults::None, "no TOAST operation failed");
     let points: Vec<CrashPoint> = rec.finish();
     drop(s);
 
@@ -591,9 +653,14 @@ fn crash_test(strict: bool) {
     }
 
     eprintln!(
-        "crash test ({}): {} steps, {} points, {} images ({} distinct), {} starts that \
+        "crash test ({}{}): {} steps, {} points, {} images ({} distinct), {} starts that \
          changed the disk, {} images of a crash during one",
         if strict { "strict" } else { "relaxed" },
+        match faults {
+            Faults::None => String::new(),
+            Faults::Writes => format!(", {failed} failed TOAST writes"),
+            Faults::Fsyncs => format!(", {failed} failed TOAST fsyncs"),
+        },
         history.len() - 1,
         points.len(),
         images_tried,
@@ -616,10 +683,30 @@ fn crash_test(strict: bool) {
 
 #[test]
 fn a_crash_in_strict_mode_keeps_every_answered_write() {
-    crash_test(true);
+    crash_test(true, Faults::None);
 }
 
 #[test]
 fn a_crash_in_relaxed_mode_keeps_every_synced_write() {
-    crash_test(false);
+    crash_test(false, Faults::None);
+}
+
+#[test]
+fn failing_toast_writes_in_strict_mode_lose_no_answered_write() {
+    crash_test(true, Faults::Writes);
+}
+
+#[test]
+fn failing_toast_writes_in_relaxed_mode_lose_no_synced_write() {
+    crash_test(false, Faults::Writes);
+}
+
+#[test]
+fn failing_toast_fsyncs_in_strict_mode_lose_no_answered_write() {
+    crash_test(true, Faults::Fsyncs);
+}
+
+#[test]
+fn failing_toast_fsyncs_in_relaxed_mode_lose_no_synced_write() {
+    crash_test(false, Faults::Fsyncs);
 }
