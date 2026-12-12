@@ -828,9 +828,13 @@ synchronisation point.
   bodies.
 - **Records ahead of their bodies** — the WAL's buffer reaches the file
   between syncs (the tick flushes it, a full one writes through), so a
-  crash can keep records whose bodies TOAST hadn't fsynced. Each sync
-  fsyncs TOAST and then writes a ToastMark, so those are past the newest
-  segment's last mark. Replay cuts the segment at the first `FullJob`
+  crash can keep records whose bodies TOAST hadn't fsynced. A sync
+  fsyncs TOAST and then writes a ToastMark, whenever TOAST moved or a
+  `FullJob` with a TOAST body was written since the last mark (a
+  compaction rewrite names a body already durable, and needs one too:
+  without it, a rewrite a sync covered looked unsynced, and once its job
+  was deleted and its body compacted away, a start cut the synced records
+  after it). So those are past the newest segment's last mark. Replay cuts the segment at the first `FullJob`
   there whose body is missing (`Wal::job_without_its_body`), dropping it
   and what follows, as with a torn tail: none of it was synced. Unreadable
   records past it are kept as `.corrupt` first. A missing body before the

@@ -71,9 +71,11 @@ fsync of their own, and losing the newest ones in a WAL torn tail is fine.
 
 The mark bounds the WAL's own unsynced records too. Its buffer reaches
 the file between syncs (the tick's flush, a full buffer), so a crash can
-keep a `FullJob` whose body TOAST hadn't fsynced. Every sync writes a mark
-after the TOAST fsync, so such a record is past the newest segment's last
-mark, and no sync covered it or anything after it. Replay cuts the segment
+keep a `FullJob` whose body TOAST hadn't fsynced. A sync writes a mark
+after the TOAST fsync whenever a `FullJob` with a TOAST body was written
+since the last one, a WAL compaction rewrite of an old job included, so
+such a record is past the newest segment's last mark, and no sync covered
+it or anything after it. Replay cuts the segment
 at the first one whose body is missing, quietly, as a torn tail
 (`Wal::job_without_its_body`, found by the crash tests, #14). Before the
 last mark, a missing body was fsynced once: its job is reaped as lost data.
