@@ -495,6 +495,11 @@ collected. The remaining ids are passed to `BodyStore::delete_many` to
 reclaim disk space — this is what makes a crash between TOAST fsync and
 runtime `BodyStore::delete` self-healing.
 
+The runtime delete waits for the WAL sync that makes the job's delete
+durable (`ServerState::bodies_to_free`, drained by `sync_wal`). TOAST
+compaction drops bodies no longer in the index, so a body freed sooner
+could be gone when a crash before that sync brings its job back.
+
 ### Legacy migration (`--migrate-wal`)
 
 When the newest WAL segment predates the current version, the server
