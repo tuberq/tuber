@@ -1951,6 +1951,12 @@ pub struct Wal {
     /// after each TOAST fsync, and every new segment repeats it after its
     /// id mark, so GC never takes the last one.
     toast_mark: Option<DurablePoint>,
+    /// A `FullJob` with a TOAST body was written since the last mark. A sync
+    /// writes a mark then even if TOAST hasn't moved (a compaction rewrite
+    /// names a body already durable), so a `FullJob` past the newest
+    /// segment's last mark is one no sync covered
+    /// ([`Wal::job_without_its_body`]).
+    body_refs_since_mark: bool,
     /// The schedules the last replay found, until taken.
     replayed_schedules: ReplayedSchedules,
     /// The settings in force, by what each is on, with the record holding
@@ -2089,6 +2095,7 @@ impl Wal {
             synced_ops: 0,
             body_store: None,
             toast_mark: None,
+            body_refs_since_mark: false,
             replayed_schedules: ReplayedSchedules::default(),
             settings: HashMap::new(),
             startup_changes: Vec::new(),
@@ -2143,7 +2150,7 @@ impl Wal {
             // makes durable. Written after the TOAST fsync returned, so a
             // mark on disk never names bytes a crash could still tear.
             if let Some(p) = point
-                && point != self.toast_mark
+                && (point != self.toast_mark || self.body_refs_since_mark)
             {
                 // Not `f.position()`: `fd` holds `f` mutably here.
                 let pos = Position {
@@ -2155,6 +2162,7 @@ impl Wal {
                 f.bytes_written += mark.len();
                 self.total_disk_bytes += mark.len() as u64;
                 self.toast_mark = point;
+                self.body_refs_since_mark = false;
                 if let Some(obs) = self.observer.as_mut() {
                     obs.on_record(pos, WalEvent::ToastMark(p));
                 }
@@ -2399,6 +2407,7 @@ impl Wal {
             let toast_mark = serialize_toast_mark(point);
             fd.write_all(&toast_mark)?;
             opening_bytes += toast_mark.len();
+            self.body_refs_since_mark = false;
         }
         // Make the header durable immediately. Without this, a crash any
         // time before the first sync leaves a 0-byte or partial file that
@@ -2553,6 +2562,9 @@ impl Wal {
     pub fn write_put(&mut self, job: &mut Job) -> io::Result<()> {
         self.max_job_id = self.max_job_id.max(job.id);
         let record = self.append(&serialize_full_job(job), WalEvent::Put { job: &*job })?;
+        if matches!(job.body, BodyRef::External(..)) {
+            self.body_refs_since_mark = true;
+        }
 
         // Update job's WAL tracking
         let old_seq = job.wal_seq();
@@ -2876,8 +2888,9 @@ impl Wal {
     /// whose body it lost, if one did. Its record and the ones after it were
     /// never synced: the buffer's writes reach the file before a sync (the
     /// tick's flush, a full buffer), but a sync fsyncs TOAST first and then
-    /// writes a mark, so a job past the segment's last [`WalRecord::ToastMark`]
-    /// is one no sync covered. Its body, appended to TOAST since that fsync,
+    /// writes a mark, whenever TOAST moved or a job with a TOAST body was
+    /// written since the last (`body_refs_since_mark`), so a job past the
+    /// segment's last [`WalRecord::ToastMark`] is one no sync covered. Its body, appended to TOAST since that fsync,
     /// may not have reached the disk with it. Before the last mark, a missing
     /// body was durable once, and is lost data (`build_state`'s reap).
     ///
@@ -5134,6 +5147,38 @@ mod tests {
             bs.synced_point(),
             "the latest mark wins"
         );
+    }
+
+    #[test]
+    fn test_a_restart_keeps_what_was_synced_after_a_rewritten_job() {
+        // Compaction rewrites a job's record into the newest segment, naming
+        // a body TOAST already has. Without a mark after it, the start took
+        // it for a record no sync covered, and once its job was deleted and
+        // its body compacted away, cut the segment there, dropping the
+        // synced delete and everything after it.
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let (mut wal, bs) = wal_with_body_store(dir.path());
+            let mut job = put_with_toast_body(&mut wal, &bs, 1);
+            wal.sync().unwrap();
+            wal.write_put(&mut job).unwrap();
+            wal.write_state_change(&mut job, None, 0, Duration::ZERO, 0, StateChangeReason::None)
+                .unwrap();
+            wal.sync().unwrap();
+            let BodyRef::External(body_id, _) = job.body else { unreachable!() };
+            bs.delete(body_id);
+            // Enough bodies to seal its segment, which compaction then
+            // empties and removes.
+            while bs.segment_count() < 2 {
+                bs.write_body(&[9; 300]).unwrap();
+            }
+            bs.compact_segment(0).unwrap();
+            assert!(!bs.contains_body(body_id));
+        }
+        let (mut wal, _bs) = wal_with_body_store(dir.path());
+        let (jobs, ..) = wal.replay().unwrap();
+        assert!(jobs.is_empty(), "the delete was synced");
+        assert!(wal.startup_changes().is_empty(), "{:?}", wal.startup_changes());
     }
 
     #[test]

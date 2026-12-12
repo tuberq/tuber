@@ -201,8 +201,10 @@ guarantee for a recovery class we never want to handle.
 The ordering is of fsyncs, not writes. The WAL's buffer reaches the file
 between syncs (the tick flushes it, and a full one writes through), and a
 crash can keep those bytes while losing bodies TOAST hadn't fsynced. That
-can only happen past the newest segment's last ToastMark: every sync
-fsyncs TOAST, then writes a mark. Those records were never synced, so
+can only happen past the newest segment's last ToastMark: a sync fsyncs
+TOAST, then writes a mark whenever a job with a TOAST body was written
+since the last one (a WAL compaction rewrite included, though its body was
+durable already). Those records were never synced, so
 replay cuts the segment at the first job there without its body, as it
 cuts a torn tail (`Wal::job_without_its_body`).
 
