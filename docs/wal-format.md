@@ -987,9 +987,14 @@ made. So a failed one leaves at most the new file, the newest, which the
 next rotation makes again and a start repairs, and nothing is written on
 in a segment older than the newest that a start would hold to its fsync.
 
-Compaction fsyncs before it removes a segment even when it moved nothing
-this time: one that failed after moving bodies left the index naming
-copies no fsync had covered.
+An fsync that fails stops TOAST until a restart, as a WAL I/O error drops
+the WAL: Linux can drop the pages it couldn't write and report the next
+fsync of the file done, so no later one is trusted. Every write, fsync and
+compaction is refused (`BodyStore::has_failed`), so compaction never
+removes a segment whose bodies it moved into copies a failed fsync covered,
+and the WAL's next sync fails, an idle WAL's too
+(`Wal::note_toast_progress`), which drops the WAL. Compaction fsyncs before
+it removes a segment even when it moved nothing on this pass.
 
 ## TOAST Version History
 
