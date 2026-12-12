@@ -169,6 +169,73 @@ struct Inner {
     index: HashMap<BodyId, BodyLocation>,
     /// The furthest point a completed fsync covered (`BodyStore::fsync`).
     synced: Option<DurablePoint>,
+    /// Test-only: I/O to fail on cue ([`BodyStore::inject_faults`]).
+    #[cfg(test)]
+    faults: Faults,
+}
+
+/// A kind of TOAST I/O that can be made to fail in tests ([`Faults`]).
+#[derive(Clone, Copy)]
+enum Op {
+    Write,
+    Fsync,
+}
+
+/// Test-only: TOAST I/O that fails on cue, as a full or failing disk's
+/// would ([`BodyStore::inject_faults`]). The WAL's equivalent is
+/// `Wal::inject_io_failure_after`.
+#[cfg(test)]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Faults {
+    /// Operations of the kinds chosen to let through before one fails.
+    pub after: u32,
+    /// How many fail before the disk works again. `None`: every one after.
+    pub failures: Option<u32>,
+    /// Fail writes, a segment's creation included. A failed write leaves
+    /// part of what it was writing, as a disk that fills partway through
+    /// does: how much is drawn from `seed`.
+    pub writes: bool,
+    /// Fail fsyncs, of a segment or of the directory.
+    pub fsyncs: bool,
+    pub seed: u64,
+    /// How many have failed.
+    pub injected: u32,
+}
+
+#[cfg(test)]
+impl Faults {
+    fn fails(&mut self, op: Op) -> bool {
+        let chosen = match op {
+            Op::Write => self.writes,
+            Op::Fsync => self.fsyncs,
+        };
+        if !chosen || self.failures == Some(0) {
+            return false;
+        }
+        if self.after > 0 {
+            self.after -= 1;
+            return false;
+        }
+        if let Some(n) = self.failures.as_mut() {
+            *n -= 1;
+        }
+        self.injected += 1;
+        true
+    }
+
+    /// How much of a failed write of `len` bytes reaches the file: any part
+    /// of it, short of all.
+    fn cut(&mut self, len: usize) -> usize {
+        self.seed = self.seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.seed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        ((z ^ (z >> 31)) % len.max(1) as u64) as usize
+    }
+}
+
+fn injected() -> io::Error {
+    io::Error::other("injected TOAST I/O failure")
 }
 
 pub struct BodyStore {
@@ -565,7 +632,15 @@ impl BodyStore {
             bodies_migrated_total: AtomicU64::new(0),
             bodies_dropped_corrupted: AtomicU64::new(0),
             fd_warning_emitted: AtomicBool::new(false),
-            inner: Mutex::new(Inner { segments, current_seq, next_seq, index, synced }),
+            inner: Mutex::new(Inner {
+                segments,
+                current_seq,
+                next_seq,
+                index,
+                synced,
+                #[cfg(test)]
+                faults: Faults::default(),
+            }),
         };
         // A restart with many existing segments can already be near the fd
         // limit before serving a single request.
@@ -626,6 +701,8 @@ impl BodyStore {
         }
 
         let current_seq = inner.current_seq.expect("rotation populates current_seq");
+        let header = encode_body_header(body_id, bytes.len() as u32, crc);
+        let fails = inner.failing_write(BODY_HEADER_SIZE + bytes.len());
         let seg = inner
             .segments
             .get_mut(&current_seq)
@@ -633,9 +710,24 @@ impl BodyStore {
         let header_offset = seg.total_bytes;
         let body_offset = header_offset + BODY_HEADER_SIZE as u64;
 
-        let header = encode_body_header(body_id, bytes.len() as u32, crc);
-        seg.file.write_all_at(&header, header_offset)?;
-        seg.file.write_all_at(bytes, body_offset)?;
+        let written = match fails {
+            // Test-only: a full disk takes part of the record.
+            Some(cut) => {
+                let record = [&header[..], bytes].concat();
+                (seg.file.write_all_at(&record[..cut], header_offset)).and(Err(injected()))
+            }
+            None => (seg.file.write_all_at(&header, header_offset))
+                .and_then(|()| seg.file.write_all_at(bytes, body_offset)),
+        };
+        if let Err(e) = written {
+            // Part of the record may be on disk past the segment's end, where
+            // the next write starts. Cut it off: should the next record be
+            // shorter, the rest would stay, and a start finds it as damage
+            // once the segment is sealed. Rotation cuts it too, should this
+            // fail.
+            let _ = seg.file.set_len(header_offset);
+            return Err(e.into());
+        }
 
         seg.total_bytes = body_offset + bytes.len() as u64;
         seg.live_bytes += bytes.len() as u64;
@@ -787,7 +879,7 @@ impl BodyStore {
         // Take the point before the fsync: bytes appended after it may or
         // may not make this one, so only what was written before counts.
         let (file, point) = {
-            let inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap();
             let Some((seq, seg)) = inner
                 .current_seq
                 .and_then(|seq| inner.segments.get(&seq).map(|seg| (seq, seg)))
@@ -803,12 +895,30 @@ impl BodyStore {
             if inner.synced == Some(point) {
                 return Ok(inner.synced);
             }
-            (Arc::clone(&seg.file), point)
+            let file = Arc::clone(&seg.file);
+            if inner.fails(Op::Fsync) {
+                return Err(injected().into());
+            }
+            (file, point)
         };
         fsync_file(&segment_path(&self.dir, point.seq), || file.sync_data())?;
         let mut inner = self.inner.lock().unwrap();
         inner.synced = inner.synced.max(Some(point));
         Ok(inner.synced)
+    }
+
+    /// Test-only: make TOAST's I/O fail as `faults` says, from now on.
+    #[cfg(test)]
+    pub(crate) fn inject_faults(&self, faults: Faults) {
+        self.inner.lock().unwrap().faults = faults;
+    }
+
+    /// Test-only: how many operations have failed since [`inject_faults`].
+    ///
+    /// [`inject_faults`]: BodyStore::inject_faults
+    #[cfg(test)]
+    pub(crate) fn faults_injected(&self) -> u32 {
+        self.inner.lock().unwrap().faults.injected
     }
 
     /// Give back the index room a burst of bodies left behind
@@ -1190,28 +1300,75 @@ impl BodyStore {
 }
 
 impl Inner {
+    /// Whether this `op` is to fail: only ever in tests ([`Faults`]).
+    #[cfg(test)]
+    fn fails(&mut self, op: Op) -> bool {
+        self.faults.fails(op)
+    }
+
+    #[cfg(not(test))]
+    fn fails(&mut self, _op: Op) -> bool {
+        false
+    }
+
+    /// Whether a write of `len` bytes is to fail, and if so how many of
+    /// them reach the file first: only ever in tests ([`Faults`]).
+    #[cfg(test)]
+    fn failing_write(&mut self, len: usize) -> Option<usize> {
+        self.fails(Op::Write).then(|| self.faults.cut(len))
+    }
+
+    #[cfg(not(test))]
+    fn failing_write(&mut self, _len: usize) -> Option<usize> {
+        None
+    }
+
     fn rotate(&mut self, dir: &Path) -> Result<(), BodyStoreError> {
         // Seal the previous segment durably before flipping current_seq —
         // otherwise its tail bytes may not survive a crash.
         if let Some(prev_seq) = self.current_seq
-            && let Some(prev) = self.segments.get(&prev_seq)
+            && self.segments.contains_key(&prev_seq)
         {
-            fsync_file(&segment_path(dir, prev_seq), || prev.file.sync_data())?;
+            let path = segment_path(dir, prev_seq);
+            let prev = &self.segments[&prev_seq];
+            // A write that failed may have left part of a record past the
+            // segment's end. Sealed, a start would find it as damage.
+            #[cfg(test)]
+            crate::crash_sim::before("cut", &path);
+            prev.file.set_len(prev.total_bytes)?;
+            if self.fails(Op::Fsync) {
+                return Err(injected().into());
+            }
+            let prev = &self.segments[&prev_seq];
+            fsync_file(&path, || prev.file.sync_data())?;
         }
 
         let seq = self.next_seq;
         self.next_seq += 1;
         let path = segment_path(dir, seq);
+        if self.fails(Op::Write) {
+            return Err(injected().into());
+        }
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(true)
             .open(&path)?;
+        if let Some(cut) = self.failing_write(FILE_HEADER_SIZE) {
+            file.write_all_at(&file_header()[..cut], 0)?;
+            return Err(injected().into());
+        }
         write_file_header(&mut file)?;
+        if self.fails(Op::Fsync) {
+            return Err(injected().into());
+        }
         fsync_file(&path, || file.sync_data())?;
         // Persist the dirent — an fsynced segment that vanishes from the
         // directory after a crash loses every acked body in it.
+        if self.fails(Op::Fsync) {
+            return Err(injected().into());
+        }
         fsync_dir(dir)?;
 
         self.segments.insert(
@@ -1308,12 +1465,16 @@ fn decode_body_header(h: &[u8; BODY_HEADER_SIZE]) -> (BodyId, u32, u32) {
     (body_id, len, crc)
 }
 
-fn write_file_header(file: &mut File) -> io::Result<()> {
-    use std::io::Write;
+fn file_header() -> [u8; FILE_HEADER_SIZE] {
     let mut buf = [0u8; FILE_HEADER_SIZE];
     buf[0..4].copy_from_slice(TOAST_MAGIC);
     buf[4..8].copy_from_slice(&TOAST_VERSION.to_le_bytes());
-    file.write_all(&buf)?;
+    buf
+}
+
+fn write_file_header(file: &mut File) -> io::Result<()> {
+    use std::io::Write;
+    file.write_all(&file_header())?;
     Ok(())
 }
 
@@ -1550,11 +1711,32 @@ mod tests {
         BodyStore::open(dir, 1024 * 1024).expect("open body store")
     }
 
-    /// A crash between rotate()'s file create and its header write leaves
-    /// a zero-byte segment. Regression test: open() adopted it bare, so
-    /// appends started at offset 0, the segment never got its TBOD header,
-    /// and the restart *after that* failed with BadMagic — the server
-    /// refused to start until the file was removed by hand.
+    #[test]
+    fn a_write_that_fails_partway_leaves_nothing_a_start_refuses() {
+        // A full disk can take part of a record. The next write starts where
+        // it did, so if that next body rotates, the part is left behind the
+        // end of a sealed segment.
+        for seed in 0..20 {
+            let dir = tempfile::tempdir().unwrap();
+            let bs = BodyStore::open(dir.path(), 1024).unwrap();
+            bs.write_body(&[1; 500]).unwrap();
+            bs.inject_faults(Faults {
+                writes: true,
+                failures: Some(1),
+                seed,
+                ..Faults::default()
+            });
+            assert!(bs.write_body(&[2; 400]).is_err());
+            assert_eq!(bs.faults_injected(), 1);
+            let id = bs.write_body(&[3; 600]).unwrap();
+            bs.fsync().unwrap();
+            drop(bs);
+            let bs = BodyStore::open(dir.path(), 1024)
+                .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+            assert_eq!(bs.read_body(id).unwrap(), [3; 600]);
+        }
+    }
+
     #[test]
     fn test_open_repairs_crash_artifact_empty_segment() {
         let tmp = TempDir::new().unwrap();
