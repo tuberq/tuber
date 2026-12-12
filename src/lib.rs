@@ -12,6 +12,8 @@ pub mod cmd_stats;
 pub mod cmd_tubes;
 pub mod cmd_work;
 pub mod con;
+#[cfg(test)]
+mod crash_sim;
 pub mod conn;
 // BUSL-1.1, not MIT: see ee/LICENSE.
 #[path = "../ee/mod.rs"]

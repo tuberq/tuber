@@ -370,7 +370,7 @@ impl BodyStore {
                 _ => Some(0),
             };
             let mut file = OpenOptions::new().read(true).write(true).open(&path)?;
-            let scan = scan_segment(&mut file, torn_from)?;
+            let scan = scan_segment(&mut file, &path, torn_from)?;
             if let Some((found, action)) = &scan.repaired {
                 startup_changes.push(StartupChange {
                     path: path.clone(),
@@ -395,8 +395,12 @@ impl BodyStore {
                 let aside = crate::wal::corrupt_sidecar_path(&path);
                 if damage.unusable {
                     drop(file);
+                    #[cfg(test)]
+                    crate::crash_sim::before("rename", &path);
                     match fs::rename(&path, &aside) {
                         Ok(()) => {
+                            #[cfg(test)]
+                            crate::crash_sim::renamed(&path, &aside);
                             tracing::error!(
                                 "TOAST: segment {:?} {}; moved to {:?} (--wal-skip-corrupt)",
                                 path,
@@ -438,8 +442,10 @@ impl BodyStore {
                 // left past a new record, where they could scan as a phantom
                 // body.
                 let file_len = file.metadata()?.len();
+                #[cfg(test)]
+                crate::crash_sim::before("cut", &path);
                 file.set_len(scan.consumed)?;
-                file.sync_data()?;
+                fsync_file(&path, || file.sync_data())?;
                 startup_changes.push(StartupChange {
                     path: path.clone(),
                     found: damage.what.clone(),
@@ -537,7 +543,7 @@ impl BodyStore {
         // until they're on disk. Older segments were fsynced at rotation.
         let synced = match segments.last_key_value() {
             Some((seq, seg)) => {
-                seg.file.sync_data()?;
+                fsync_file(&segment_path(dir, *seq), || seg.file.sync_data())?;
                 Some(DurablePoint {
                     seq: *seq,
                     offset: seg.total_bytes,
@@ -799,7 +805,7 @@ impl BodyStore {
             }
             (Arc::clone(&seg.file), point)
         };
-        file.sync_data()?;
+        fsync_file(&segment_path(&self.dir, point.seq), || file.sync_data())?;
         let mut inner = self.inner.lock().unwrap();
         inner.synced = inner.synced.max(Some(point));
         Ok(inner.synced)
@@ -1132,6 +1138,8 @@ impl BodyStore {
         self.total_bytes
             .fetch_sub(segment_total, Ordering::Relaxed);
         self.segment_count.fetch_sub(1, Ordering::Relaxed);
+        #[cfg(test)]
+        crate::crash_sim::before("remove", &path);
         if std::fs::remove_file(&path).is_ok() {
             // Persist the unlink; a resurrected segment after a crash
             // double-counts its bodies against the storage budget.
@@ -1188,7 +1196,7 @@ impl Inner {
         if let Some(prev_seq) = self.current_seq
             && let Some(prev) = self.segments.get(&prev_seq)
         {
-            prev.file.sync_data()?;
+            fsync_file(&segment_path(dir, prev_seq), || prev.file.sync_data())?;
         }
 
         let seq = self.next_seq;
@@ -1201,7 +1209,7 @@ impl Inner {
             .truncate(true)
             .open(&path)?;
         write_file_header(&mut file)?;
-        file.sync_data()?;
+        fsync_file(&path, || file.sync_data())?;
         // Persist the dirent — an fsynced segment that vanishes from the
         // directory after a crash loses every acked body in it.
         fsync_dir(dir)?;
@@ -1229,7 +1237,22 @@ fn segment_path(dir: &Path, seq: u64) -> PathBuf {
 /// POSIX only persists dirents when the directory itself is synced; an
 /// fsynced file can still vanish wholesale if its dirent never lands.
 pub(crate) fn fsync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    return crate::crash_sim::fsync_dir(dir, || File::open(dir)?.sync_all());
+    #[cfg(not(test))]
     File::open(dir)?.sync_all()
+}
+
+/// Run `fsync`, an fsync of `path`. A test's crash recorder sees each one
+/// ([`crate::crash_sim`]).
+pub(crate) fn fsync_file(path: &Path, fsync: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    #[cfg(test)]
+    return crate::crash_sim::fsync_file(path, fsync);
+    #[cfg(not(test))]
+    {
+        let _ = path;
+        fsync()
+    }
 }
 
 /// Copy `from` to `to`, fsyncing the copy and its directory, so `from` can
@@ -1241,8 +1264,15 @@ pub(crate) fn copy_durably(from: &Path, to: &Path) -> io::Result<()> {
     os.push(".tmp");
     let tmp = PathBuf::from(os);
     let copied = fs::copy(from, &tmp)
-        .and_then(|_| File::open(&tmp)?.sync_all())
-        .and_then(|()| fs::rename(&tmp, to));
+        .and_then(|_| {
+            fsync_file(&tmp, || File::open(&tmp)?.sync_all())?;
+            #[cfg(test)]
+            crate::crash_sim::before("rename", &tmp);
+            fs::rename(&tmp, to)?;
+            #[cfg(test)]
+            crate::crash_sim::renamed(&tmp, to);
+            Ok(())
+        });
     if let Err(e) = copied {
         let _ = fs::remove_file(&tmp);
         return Err(e);
@@ -1374,7 +1404,11 @@ fn short_segment_error(path: &Path, len: u64, recovery_point: u64) -> BodyStoreE
 /// the WAL's recovery point (0 without one). Damage from there on is a
 /// write cut short and is truncated here. Damage anywhere else is reported
 /// in `damage`, with the file left untouched.
-fn scan_segment(file: &mut File, torn_from: Option<u64>) -> Result<SegmentScan, BodyStoreError> {
+fn scan_segment(
+    file: &mut File,
+    path: &Path,
+    torn_from: Option<u64>,
+) -> Result<SegmentScan, BodyStoreError> {
     file.seek(SeekFrom::Start(0))?;
     let file_len = file.metadata()?.len();
     let tearable = |offset: u64| torn_from.is_some_and(|t| offset >= t);
@@ -1404,10 +1438,12 @@ fn scan_segment(file: &mut File, torn_from: Option<u64>) -> Result<SegmentScan, 
                 ChangeAction::HeaderRewritten,
             )
         });
+        #[cfg(test)]
+        crate::crash_sim::before("cut", path);
         file.set_len(0)?;
         file.seek(SeekFrom::Start(0))?;
         write_file_header(file)?;
-        file.sync_data()?;
+        fsync_file(path, || file.sync_data())?;
         return Ok(SegmentScan {
             entries: Vec::new(),
             consumed: FILE_HEADER_SIZE as u64,
@@ -1475,8 +1511,10 @@ fn scan_segment(file: &mut File, torn_from: Option<u64>) -> Result<SegmentScan, 
             file_len - offset,
             offset,
         );
+        #[cfg(test)]
+        crate::crash_sim::before("cut", path);
         file.set_len(offset)?;
-        file.sync_data()?;
+        fsync_file(path, || file.sync_data())?;
         repaired = damage.take().map(|what| {
             let dropped = file_len - offset;
             (

@@ -1732,7 +1732,11 @@ pub(crate) fn corrupt_sidecar_path(path: &Path) -> PathBuf {
 /// sidecar path on success.
 fn quarantine_corrupt_segment(path: &Path) -> io::Result<PathBuf> {
     let dest = corrupt_sidecar_path(path);
+    #[cfg(test)]
+    crate::crash_sim::before("rename", path);
     fs::rename(path, &dest)?;
+    #[cfg(test)]
+    crate::crash_sim::renamed(path, &dest);
     Ok(dest)
 }
 
@@ -2155,7 +2159,7 @@ impl Wal {
                     obs.on_record(pos, WalEvent::ToastMark(p));
                 }
             }
-            Self::flush_and_fsync(fd)?;
+            Self::flush_and_fsync(fd, &f.path)?;
         }
         self.record_sync();
         self.dirty = false;
@@ -2401,7 +2405,7 @@ impl Wal {
         // the next replay flags as corrupt ("bad header ... quarantined")
         // even though it never held a record — a crash-looping server
         // then mints one spurious .corrupt sidecar per restart.
-        Self::flush_and_fsync(&mut fd)?;
+        Self::flush_and_fsync(&mut fd, &path)?;
 
         self.files.push_back(WalFile {
             seq,
@@ -2444,10 +2448,11 @@ impl Wal {
             .unwrap_or(true)
     }
 
-    /// Flush the userland buffer of `fd` and fsync the inner file.
-    fn flush_and_fsync(fd: &mut BufWriter<File>) -> io::Result<()> {
+    /// Flush the userland buffer of `fd` and fsync the inner file, which is
+    /// `path`.
+    fn flush_and_fsync(fd: &mut BufWriter<File>, path: &Path) -> io::Result<()> {
         fd.flush()?;
-        fd.get_ref().sync_all()
+        crate::body_store::fsync_file(path, || fd.get_ref().sync_all())
     }
 
     /// Record that a sync happened, updating tracking state. Only called
@@ -2498,7 +2503,7 @@ impl Wal {
         if let Some(f) = self.files.back_mut()
             && let Some(mut fd) = f.fd.take()
         {
-            Self::flush_and_fsync(&mut fd)?;
+            Self::flush_and_fsync(&mut fd, &f.path)?;
             self.record_sync();
         }
         self.create_next_file()
@@ -2954,9 +2959,11 @@ impl Wal {
             lost.at,
             dropped,
         );
+        #[cfg(test)]
+        crate::crash_sim::before("cut", path);
         let f = OpenOptions::new().write(true).open(path)?;
         f.set_len(lost.at as u64)?;
-        f.sync_data()?;
+        crate::body_store::fsync_file(path, || f.sync_data())?;
         data.truncate(lost.at);
         if let Some(f) = self.files.iter_mut().find(|f| f.seq == seq) {
             f.bytes_written = lost.at;
@@ -3134,6 +3141,8 @@ impl Wal {
                     // takes the quarantine path below, preserving the
                     // evidence and logging at ERROR.
                     if data.len() < HEADER_SIZE && *seq == newest_seq {
+                        #[cfg(test)]
+                        crate::crash_sim::before("remove", path);
                         match fs::remove_file(path) {
                             Ok(()) => {
                                 // Make the removal durable before this start
@@ -3480,8 +3489,12 @@ impl Wal {
                                 ce
                             ),
                         }
+                        #[cfg(test)]
+                        crate::crash_sim::before("cut", path);
                         if let Ok(f) = OpenOptions::new().write(true).open(path)
-                            && let Err(te) = f.set_len(offset as u64).and_then(|()| f.sync_data())
+                            && let Err(te) = f.set_len(offset as u64).and_then(|()| {
+                                crate::body_store::fsync_file(path, || f.sync_data())
+                            })
                         {
                             tracing::warn!("WAL: failed to truncate {:?}: {}", path, te);
                         }
@@ -3576,6 +3589,8 @@ impl Wal {
                 break;
             }
             let path = self.files.front().unwrap().path.clone();
+            #[cfg(test)]
+            crate::crash_sim::before("remove", &path);
             if let Err(e) = fs::remove_file(&path) {
                 tracing::warn!("WAL: failed to remove {:?}: {}", path, e);
                 break;

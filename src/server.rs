@@ -4799,6 +4799,24 @@ struct StateConfig<'a> {
     fd_budget: Arc<FdBudget>,
     status: Arc<Status>,
     wal_observer: Option<Box<dyn WalObserver>>,
+    segment_sizes: SegmentSizes,
+}
+
+/// How big WAL and TOAST segments grow before the next is started. Smaller
+/// in tests, so a short workload rotates, compacts and collects them.
+#[derive(Clone, Copy, Debug)]
+struct SegmentSizes {
+    wal: usize,
+    toast: u64,
+}
+
+impl Default for SegmentSizes {
+    fn default() -> Self {
+        SegmentSizes {
+            wal: crate::wal::DEFAULT_MAX_FILE_SIZE,
+            toast: crate::body_store::DEFAULT_SEGMENT_SIZE,
+        }
+    }
 }
 
 impl Default for StateConfig<'_> {
@@ -4822,6 +4840,7 @@ impl Default for StateConfig<'_> {
             fd_budget: Arc::new(FdBudget::new(Some(0))),
             status: Arc::default(),
             wal_observer: None,
+            segment_sizes: SegmentSizes::default(),
         }
     }
 }
@@ -4924,6 +4943,7 @@ fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
         fd_budget,
         status,
         wal_observer,
+        segment_sizes,
     } = cfg;
     let progress = status.progress.clone();
     let mut state = ServerState::new(
@@ -4958,7 +4978,7 @@ fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
         let mut wal = Wal::open(
             dir,
             crate::wal::WalConfig {
-                max_file_size: None,
+                max_file_size: Some(segment_sizes.wal),
                 sync_interval,
                 skip_corrupt: wal_skip_corrupt,
             },
@@ -5013,7 +5033,7 @@ fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
         tracing::info!("TOAST: scanning body store at {:?}", toast_dir);
         let body_store = Arc::new(BodyStore::open_with_progress(
             &toast_dir,
-            crate::body_store::DEFAULT_SEGMENT_SIZE,
+            segment_sizes.toast,
             wal_skip_corrupt,
             wal.read_toast_mark(),
             &progress,
@@ -5391,6 +5411,7 @@ pub async fn run(config: ServerConfig) -> io::Result<()> {
         fd_budget: Arc::clone(&fd_budget),
         status: Arc::clone(&status),
         wal_observer,
+        segment_sizes: SegmentSizes::default(),
     })?;
 
     let listener = Listener::bind(&addr, port).await?;
@@ -6863,3 +6884,5 @@ mod tick;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod crash_tests;
