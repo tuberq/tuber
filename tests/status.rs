@@ -136,6 +136,16 @@ impl Client {
         self.0.read_line(&mut reply).unwrap();
         reply.trim_end().to_string()
     }
+
+    /// The body of a reply that's `OK <bytes>` and then the body, as
+    /// `stats`'s is.
+    fn body(&mut self, command: &str) -> String {
+        let head = self.send(command);
+        let bytes: usize = head.strip_prefix("OK ").unwrap().parse().unwrap();
+        let mut body = vec![0; bytes + 2];
+        self.0.read_exact(&mut body).unwrap();
+        String::from_utf8(body).unwrap()
+    }
 }
 
 #[test]
@@ -314,6 +324,45 @@ fn a_server_out_of_storage_is_100_percent_full() {
     assert!((99.0..=100.0).contains(&storage), "{body}");
     assert_eq!(field(&body, "percent_full"), field(&body, "storage_percent"));
     assert_eq!(field(&body, "refused_15m"), Some("1"), "{body}");
+}
+
+/// A server says which generation its WAL is, so a monitor watching two can
+/// tell when both serve after a promotion. A promotion leaves a newer segment
+/// of a higher generation, which every later segment keeps; a header raised
+/// by hand stands in for one here.
+#[test]
+fn a_server_says_which_generation_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let wal = dir.path().join("wal");
+    let args = ["-b", wal.to_str().unwrap(), "-s", "1g"];
+    let server = start(dir.path(), command(dir.path(), &args));
+    server.wait_until_primary();
+    let (_, body) = server.http("GET /status");
+    assert_eq!(field(&body, "generation"), Some("0"), "{body}");
+    drop(server);
+
+    let newest = std::fs::read_dir(&wal)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.to_string_lossy().contains("/binlog."))
+        .max()
+        .unwrap();
+    // The generation is the header's third u32, after the magic and the
+    // version.
+    let segment = std::fs::OpenOptions::new().write(true).open(&newest);
+    let segment = segment.unwrap();
+    std::os::unix::fs::FileExt::write_at(&segment, &3u32.to_le_bytes(), 8).unwrap();
+    drop(segment);
+
+    let server = start(dir.path(), command(dir.path(), &args));
+    server.wait_until_primary();
+    let (_, body) = server.http("GET /status");
+    assert_eq!(field(&body, "generation"), Some("3"), "{body}");
+    let stats = server.connect().body("stats\r\n");
+    assert!(stats.contains("\nbinlog-generation: 3\n"), "{stats}");
+    let (_, metrics) = server.http("GET /metrics");
+    let gauge = "\ntuber_binlog_generation 3\n";
+    assert!(metrics.contains(gauge), "{metrics}");
 }
 
 /// It asks the engine itself, not through the queue's listener, so a server

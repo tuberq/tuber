@@ -1550,6 +1550,7 @@ async fn test_stats_format_complete() {
         "binlog-failed:",
         "binlog-file-count:",
         "binlog-total-bytes:",
+        "binlog-generation:",
         "rusage-maxrss:",
         "draining:",
         "id:",
@@ -1641,6 +1642,10 @@ async fn test_stats_format_complete() {
     assert!(
         body.contains("binlog-total-bytes: 0"),
         "binlog-total-bytes should be 0 when WAL disabled"
+    );
+    assert!(
+        body.contains("binlog-generation: 0"),
+        "binlog-generation should be 0 when WAL disabled"
     );
 
     // rusage-maxrss should be a non-negative integer

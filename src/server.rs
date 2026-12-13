@@ -938,6 +938,7 @@ impl ServerState {
                 .storage_in_use()
                 .map(|(used, limit)| status::percent(used, limit)),
             refused: self.recent_refusals.total(self.uptime_minutes()),
+            generation: self.wal.as_ref().map(|wal| wal.generation()),
         }
     }
 
@@ -3851,6 +3852,7 @@ impl ServerState {
              binlog-failed: {}\n\
              binlog-file-count: {}\n\
              binlog-total-bytes: {}\n\
+             binlog-generation: {}\n\
              toast-total-bytes: {}\n\
              toast-live-bytes: {}\n\
              toast-segments: {}\n\
@@ -3954,6 +3956,7 @@ impl ServerState {
             self.wal_failed,
             binlog_file_count,
             binlog_total_bytes,
+            self.wal.as_ref().map(|wal| wal.generation()).unwrap_or(0),
             toast_total_bytes,
             toast_live_bytes,
             toast_segments,

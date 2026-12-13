@@ -50,6 +50,9 @@ pub(super) struct Health {
     pub(super) storage_percent: Option<f64>,
     /// Jobs refused in the last [`RECENT_MINUTES`] for want of either.
     pub(super) refused: u64,
+    /// The WAL's generation, which a promotion bumps (`Wal::generation`).
+    /// `None` without `-b`.
+    pub(super) generation: Option<u32>,
 }
 
 /// How full something is: at 100, there's no room for another job.
@@ -136,6 +139,11 @@ impl Report {
         } else {
             Self::new(SERVING, "primary")
         };
+        // Two servers answering `primary` with different generations means
+        // a promotion while the old primary still served: a split.
+        if let Some(generation) = health.generation {
+            report.add("generation", &generation.to_string());
+        }
         let (memory, storage) = (health.memory_percent, health.storage_percent);
         // The one that fills first is the one that matters.
         let full = memory.into_iter().chain(storage).reduce(f64::max);
@@ -273,6 +281,28 @@ mod tests {
         assert_eq!(
             Report::of(Health::default()).json,
             r#"{"state":"primary","refused_15m":0}"#
+        );
+    }
+
+    /// Right after the state, since it says which server this is, and only
+    /// with `-b`.
+    #[test]
+    fn it_says_which_generation_it_is() {
+        let health = Health {
+            generation: Some(2),
+            ..Default::default()
+        };
+        assert_eq!(
+            Report::of(health).json,
+            r#"{"state":"primary","generation":2,"refused_15m":0}"#
+        );
+        let draining = Health {
+            draining: true,
+            ..health
+        };
+        assert_eq!(
+            Report::of(draining).json,
+            r#"{"state":"draining","generation":2,"refused_15m":0}"#
         );
     }
 

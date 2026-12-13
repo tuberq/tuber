@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+**Every server says its WAL's generation**: `generation` in `/status`, `binlog-generation` in `stats` and `tuber_binlog_generation` in `/metrics`. It's 0 for now. Promoting a standby will raise it, when replication comes, so a monitor watching two servers can tell when both serve. A check that matches the whole of `/status`'s body, rather than its `state`, needs updating; without `-b` the body is unchanged.
+
 **A server whose disk fails exits, with status 74, so run tuber under something that restarts it** (Docker's `--restart`, systemd's `Restart=`). If a write or fsync to the WAL fails, or an fsync to the body store does, tuber used to drop the WAL and carry on, refusing puts until someone restarted it. Now it exits, and the restart recovers from what's on disk, as after a crash. PostgreSQL does the same: after a failed fsync, Linux may drop the data it couldn't write and report the next fsync done, so nothing since the last good one can be trusted, and only a restart from the disk is safe. [More](README.md#when-the-disk-fails).
 
 So `/status` no longer reports `binlog-failed`, and `binlog-failed` in `stats` (`tuber_binlog_failed` in `/metrics`) stays false. Alert on the restart instead.

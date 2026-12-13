@@ -140,7 +140,7 @@ With `--metrics-port`, `GET /status` on that port says more. It answers from the
 A load balancer needs only the code. A monitor can match the state, as the body is JSON:
 
 ```json
-{"state":"primary","percent_full":21.1,"memory_percent":21.1,"storage_percent":8.5,"refused_15m":0}
+{"state":"primary","generation":0,"percent_full":21.1,"memory_percent":21.1,"storage_percent":8.5,"refused_15m":0}
 {"state":"starting","step":"reading WAL","percent":42}
 ```
 
@@ -151,6 +151,7 @@ A queue that's full (`OUT_OF_MEMORY`, `OUT_OF_STORAGE`) is still `primary`: its 
 | `percent_full` | How full tuber is. At 100, it refuses jobs | It's over 80, say, or at this rate will soon be 100 |
 | `memory_percent`, `storage_percent` | The same, for `--max-jobs-size` and `--max-storage-bytes`. `percent_full` is the higher. One with no limit is left out | |
 | `refused_15m` | Jobs refused in the last 15 minutes for being full. Clients that didn't try again have lost them | It's over 0 |
+| `generation` | The WAL's generation, which promoting a standby raises (replication, not yet released). Left out without `-b`. Also `binlog-generation` in `stats`, `tuber_binlog_generation` in `/metrics` | Two servers both answer `primary` |
 
 `percent_full` is about tuber's own limits, so a disk that fills with other things can still fail the WAL first. Watch the disk too.
 
