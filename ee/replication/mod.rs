@@ -8,8 +8,9 @@
 //! boundary between the MIT and BUSL code, and a move to a separate crate
 //! mechanical. `ee/tests/boundary.rs` holds it: the build fails otherwise.
 //!
-//! Design: `ee/docs/replication.md`. The load-bearing
-//! decisions, briefly:
+//! Design: `git show 2517dbe:ee/docs/replication.md`. A file mirror is to
+//! replace this (`ee/docs/replication.md`). The load-bearing decisions,
+//! briefly:
 //!
 //! - **Stream = WAL, verbatim.** Every frame carries a WAL record at its
 //!   WAL position; catch-up (a [`tuber::wal::WalReader`] scan) and the
