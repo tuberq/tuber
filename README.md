@@ -134,8 +134,7 @@ With `--metrics-port`, `GET /status` on that port says more. It answers from the
 | **503**: not serving, but nothing's wrong | `starting` | Wait. Restarting would begin the load again |
 | | `draining` | Nothing, if you asked for it (`drain`, or `SIGUSR1`). `undrain` ends it |
 | | `stopping` | Wait for it to exit |
-| **500**: broken | `binlog-failed` | Not seen from a server any more: one whose disk fails exits ([why](#when-the-disk-fails)) |
-| | `stuck` | Restart, if it stays stuck. The process is up, but its engine hasn't answered for a second |
+| **500**: broken | `stuck` | Restart, if it stays stuck. The process is up, but its engine hasn't answered for a second |
 
 A load balancer needs only the code. A monitor can match the state, as the body is JSON:
 

@@ -384,24 +384,13 @@ async fn gather_metrics(beanstalk_addr: &str) -> io::Result<String> {
         &stats,
         "mem-retained-bytes",
     );
-    // `stats` reports this as true/false; Prometheus needs a number. With
-    // `-b` set, 0 means a WAL write or fsync failed and puts are being
-    // refused until restart — alert on it.
+    // `stats` reports this as true/false; Prometheus needs a number.
     prom_bool_gauge(
         &mut out,
         "tuber_binlog_enabled",
-        "1 while the WAL is persisting jobs; 0 without -b, or after a WAL I/O error",
+        "1 while the WAL is persisting jobs; 0 without -b",
         &stats,
         "binlog-enabled",
-    );
-    // Tells a failed WAL apart from running without -b, which
-    // tuber_binlog_enabled alone can't: alert on 1 without knowing the config.
-    prom_bool_gauge(
-        &mut out,
-        "tuber_binlog_failed",
-        "1 after a WAL I/O error, while puts are refused until restart",
-        &stats,
-        "binlog-failed",
     );
     prom_gauge(
         &mut out,

@@ -4,7 +4,7 @@
 
 **A server whose disk fails exits, with status 74, so run tuber under something that restarts it** (Docker's `--restart`, systemd's `Restart=`). If a write or fsync to the WAL fails, or an fsync to the body store does, tuber used to drop the WAL and carry on, refusing puts until someone restarted it. Now it exits, and the restart recovers from what's on disk, as after a crash. PostgreSQL does the same: after a failed fsync, Linux may drop the data it couldn't write and report the next fsync done, so nothing since the last good one can be trusted, and only a restart from the disk is safe. [More](README.md#when-the-disk-fails).
 
-So `/status` no longer reports `binlog-failed`, and `binlog-failed` in `stats` (`tuber_binlog_failed` in `/metrics`) stays false. Alert on the restart instead.
+So `binlog-failed` is gone: from `/status`, from `stats`, and as `tuber_binlog_failed` from `/metrics`. A server can't be in that state now. Alert on the restart instead. `binlog-enabled` (`tuber_binlog_enabled` in `/metrics`) is now false only without `-b`.
 
 **A restart reads the WAL from the disk.** After a failed write, Linux keeps the data it couldn't write in its cache, marked as written, until a reboot. A restart without a reboot, like the one after the exit above, read that data, trusted it, and wrote after it. The next reboot found the hole. tuber refused to start, and starting past the damage lost most of the jobs acknowledged since the restart. Now a start fsyncs each WAL and TOAST file and drops it from the cache before reading it, and `tuber check` does the same. Found on a disk made to fail its writes (dm-flakey), on ext4 with and without its journal and on btrfs. [More](docs/wal-format.md#starting-after-a-failed-write).
 
