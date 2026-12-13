@@ -2076,6 +2076,9 @@ impl Wal {
         fs::create_dir_all(dir)?;
 
         let lock_fd = Self::acquire_lock(dir)?;
+        // Read the segments from the disk, not from pages a failed write left
+        // in the cache.
+        crate::page_cache::drop_cached(dir, FILE_PREFIX)?;
 
         let mut wal = Wal {
             dir: dir.to_path_buf(),

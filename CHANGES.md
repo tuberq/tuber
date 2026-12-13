@@ -6,6 +6,8 @@
 
 So `/status` no longer reports `binlog-failed`, and `binlog-failed` in `stats` (`tuber_binlog_failed` in `/metrics`) stays false. Alert on the restart instead.
 
+**A restart reads the WAL from the disk.** After a failed write, Linux keeps the data it couldn't write in its cache, marked as written, until a reboot. A restart without a reboot, like the one after the exit above, read that data, trusted it, and wrote after it. The next reboot found the hole. tuber refused to start, and starting past the damage lost most of the jobs acknowledged since the restart. Now a start fsyncs each WAL and TOAST file and drops it from the cache before reading it, and `tuber check` does the same. Found on a disk made to fail its writes (dm-flakey), on ext4 with and without its journal and on btrfs. [More](docs/wal-format.md#starting-after-a-failed-write).
+
 ## v0.28.0
 
 **Upgrading from 0.27.0 needs nothing,** unless you have a check that matches the whole of `/status`'s body, rather than its `state`: the body now has more fields (below). The WAL (v10) and TOAST (v2) formats are unchanged.

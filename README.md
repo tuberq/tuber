@@ -760,6 +760,8 @@ If a write or fsync to the WAL fails, or an fsync to the body store does, tuber 
 
 It doesn't try again. After a failed fsync, Linux may drop the data it couldn't write and report the next fsync of the file done, so nothing written since the last good one can be trusted. PostgreSQL exits for the same reason ([`data_sync_retry`](https://www.postgresql.org/docs/current/runtime-config-error-handling.html)). If the disk is broken, the restart fails, or exits again.
 
+The restart reads the WAL from the disk, not from Linux's page cache. After a failed write, Linux can keep the data it couldn't write in the cache, marked as written, until a reboot. A restart that read it would trust data that isn't on disk.
+
 ### Put
 
 ```bash

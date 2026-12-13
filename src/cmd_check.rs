@@ -467,6 +467,10 @@ fn remove_copy() {
 /// segments are copied before TOAST's. The top folder's `lock` stays behind.
 /// Returns the bytes copied.
 fn copy_dir(from: &Path, to: &Path, top: bool) -> io::Result<u64> {
+    // Copy what a start would read: the disk, not pages a failed write left
+    // in the cache (`page_cache`). A copy that isn't a clone is read
+    // through the cache.
+    crate::page_cache::drop_cached(from, "")?;
     let mut bytes = 0;
     let mut folders = Vec::new();
     let mut entries: Vec<_> = fs::read_dir(from)?.collect::<Result<_, _>>()?;

@@ -625,6 +625,39 @@ approximates that behaviour while still syncing on clean shutdown.
 When `sync_interval` is shorter than the engine's 100 ms tick, the tick
 shortens to match so fsyncs don't back up behind tick cadence.
 
+### Starting after a failed write
+
+After a failed writeback, Linux keeps the pages it couldn't write in the
+page cache and marks them clean. We tested this on ext4, with and without its
+journal, and on btrfs; Rebello et al. (USENIX ATC '20) found XFS does the
+same. A process restarted without a reboot reads those pages, though they
+never reached the disk, and a supervisor restarting a server that exited 74
+is such a restart.
+
+So before a start reads a WAL or TOAST segment, it fsyncs the segment and
+drops its cached pages (`posix_fadvise(POSIX_FADV_DONTNEED)`,
+`src/page_cache.rs`), and reads what the disk has. An fsync error stops the
+start. That fsync also reports, once, a failed write that no process was told
+about. `tuber check` does the same to the directory it copies.
+
+Without this, on dm-flakey (a device failing its writes for about 2 s), the
+restart served every acknowledged job, including those whose writes had
+failed, and appended after them:
+
+- **TOAST:** the restart keeps appending to the newest TOAST segment. After
+  the reboot that segment read zeros before its recovery point, so the start
+  refused. Starting with `--wal-skip-corrupt` lost about 95 % of the jobs
+  acknowledged after the restart.
+- **WAL:** the restart starts a new segment, so a failed WAL write left the
+  hole in an older segment, which also stops the start.
+
+With it, the restart loses what a crash at the failure would (in interval
+mode, what was acknowledged since the last sync), and nothing after.
+
+ext4 with a journal goes read-only, and needs a remount, only once a journal
+commit fails: about 5 s into a failure, or sooner if a start writes during it.
+A shorter failure leaves the same hole.
+
 ## File Management
 
 ### Segmentation and Rotation
