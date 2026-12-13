@@ -22,6 +22,7 @@ pub mod heap;
 pub mod histogram;
 pub mod job;
 pub mod metrics;
+pub mod mirror;
 pub mod net;
 pub mod page_cache;
 pub mod progress;

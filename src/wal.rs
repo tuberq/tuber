@@ -1861,6 +1861,10 @@ struct WalFile {
     fd: Option<BufWriter<File>>,
     refs: u64,
     bytes_written: usize,
+    /// How many of its bytes are fsynced, for a standby's manifest
+    /// ([`Wal::durable_segments`]). A segment found at startup is durable
+    /// whole: opening fsyncs it, and replay's cuts fsync too.
+    durable: u64,
     /// Value of `Wal::ops_written` when `refs` last dropped to zero.
     /// GC only unlinks the file once `synced_ops` has caught up — the
     /// records that superseded this file's contents (migration FullJobs,
@@ -1969,6 +1973,9 @@ pub struct Wal {
     /// Optional tap on the write path; see [`WalObserver`]. Absent in
     /// normal operation — a `None` check is the whole hot-path cost.
     observer: Option<Box<dyn WalObserver>>,
+    /// Where a standby's sender gets each segment GC removes
+    /// ([`crate::mirror`]). `None` without one.
+    mirror: Option<Arc<crate::mirror::Hub>>,
     /// Lineage this process writes; stamped into the header of every
     /// segment it creates. See [`Wal::promote`].
     generation: u32,
@@ -2104,6 +2111,7 @@ impl Wal {
             startup_changes: Vec::new(),
             progress: Progress::default(),
             observer: None,
+            mirror: None,
             generation: 0,
             lock_fd: Some(lock_fd),
             #[cfg(test)]
@@ -2171,6 +2179,7 @@ impl Wal {
                 }
             }
             Self::flush_and_fsync(fd, &f.path)?;
+            f.durable = f.bytes_written as u64;
         }
         self.record_sync();
         self.dirty = false;
@@ -2318,6 +2327,7 @@ impl Wal {
                 fd: None,
                 refs: 0,
                 bytes_written: bytes,
+                durable: bytes as u64,
                 zero_refs_at_op: 0,
             });
             self.total_disk_bytes += bytes as u64;
@@ -2428,6 +2438,7 @@ impl Wal {
             fd: Some(fd),
             refs: 0,
             bytes_written: opening_bytes,
+            durable: opening_bytes as u64,
             zero_refs_at_op: 0,
         });
         self.total_disk_bytes += opening_bytes as u64;
@@ -2519,9 +2530,26 @@ impl Wal {
             && let Some(mut fd) = f.fd.take()
         {
             Self::flush_and_fsync(&mut fd, &f.path)?;
+            f.durable = f.bytes_written as u64;
             self.record_sync();
         }
         self.create_next_file()
+    }
+
+    /// Each segment, oldest first, and how far it's fsynced: the WAL's part
+    /// of a standby's manifest ([`crate::mirror::Manifest`]).
+    pub fn durable_segments(&self) -> Vec<crate::mirror::Durable> {
+        (self.files.iter())
+            .map(|f| crate::mirror::Durable {
+                seq: f.seq,
+                len: f.durable,
+            })
+            .collect()
+    }
+
+    /// Hand each segment GC removes to `hub` first, for a standby's sender.
+    pub fn set_mirror(&mut self, hub: Arc<crate::mirror::Hub>) {
+        self.mirror = Some(hub);
     }
 
     /// The lineage this WAL writes. Segments stamped with a lower value
@@ -2986,6 +3014,7 @@ impl Wal {
         data.truncate(lost.at);
         if let Some(f) = self.files.iter_mut().find(|f| f.seq == seq) {
             f.bytes_written = lost.at;
+            f.durable = lost.at as u64;
         }
         self.total_disk_bytes = self.total_disk_bytes.saturating_sub(dropped as u64);
         self.startup_changes.push(StartupChange {
@@ -3510,12 +3539,18 @@ impl Wal {
                         }
                         #[cfg(test)]
                         crate::crash_sim::before("cut", path);
-                        if let Ok(f) = OpenOptions::new().write(true).open(path)
-                            && let Err(te) = f.set_len(offset as u64).and_then(|()| {
-                                crate::body_store::fsync_file(path, || f.sync_data())
-                            })
-                        {
-                            tracing::warn!("WAL: failed to truncate {:?}: {}", path, te);
+                        match OpenOptions::new().write(true).open(path).and_then(|f| {
+                            f.set_len(offset as u64)?;
+                            crate::body_store::fsync_file(path, || f.sync_data())
+                        }) {
+                            Ok(()) => {
+                                if let Some(f) = self.files.iter_mut().find(|f| f.seq == *seq) {
+                                    f.durable = offset as u64;
+                                }
+                            }
+                            Err(te) => {
+                                tracing::warn!("WAL: failed to truncate {:?}: {}", path, te)
+                            }
                         }
                         // In the newest, what a crash leaves (replay can't
                         // tell a torn tail from damage there).
@@ -3607,7 +3642,15 @@ impl Wal {
             if !unlinkable {
                 break;
             }
-            let path = self.files.front().unwrap().path.clone();
+            let (path, seq, durable) = {
+                let f = self.files.front().unwrap();
+                (f.path.clone(), f.seq, f.durable)
+            };
+            // A standby's sender may not have sent it all yet.
+            if let Some(hub) = &self.mirror {
+                let open = || File::open(&path).map(Arc::new);
+                hub.removing(crate::mirror::Store::Wal, seq, durable, open);
+            }
             #[cfg(test)]
             crate::crash_sim::before("remove", &path);
             if let Err(e) = fs::remove_file(&path) {
@@ -6322,6 +6365,78 @@ mod tests {
             count_before_gc,
             wal.file_count()
         );
+    }
+
+    fn deleted_job(wal: &mut Wal, id: u64) {
+        let mut job = make_test_job(id, b"body");
+        external_body(&mut job);
+        wal.write_put(&mut job).unwrap();
+        let reason = StateChangeReason::None;
+        (wal.write_state_change(&mut job, None, 0, Duration::ZERO, 0, reason)).unwrap();
+    }
+
+    /// A standby's manifest names only fsynced bytes: a new segment's
+    /// opening records until a sync, then as far as the sync reached, and a
+    /// sealed one whole.
+    #[test]
+    fn test_durable_segments_name_only_fsynced_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wal = Wal::open(dir.path(), WalConfig::with_max_file_size(300)).unwrap();
+        let on_disk = |seq| fs::metadata(segment_path(dir.path(), seq)).unwrap().len();
+        let mut job = make_test_job(1, b"body");
+        external_body(&mut job);
+        wal.write_put(&mut job).unwrap();
+        let [first] = wal.durable_segments()[..] else {
+            panic!("one segment")
+        };
+        assert!(first.len >= HEADER_SIZE as u64);
+        let unsynced = wal.files[0].bytes_written as u64;
+        assert!(first.len < unsynced, "the put isn't synced");
+
+        wal.sync().unwrap();
+        assert_eq!(wal.durable_segments()[0].len, on_disk(first.seq));
+        while wal.file_count() < 3 {
+            deleted_job(&mut wal, 2);
+        }
+        let segments = wal.durable_segments();
+        for sealed in &segments[..2] {
+            assert_eq!(sealed.len, on_disk(sealed.seq), "rotation fsyncs it whole");
+        }
+        let newest = segments[2];
+        assert!(newest.len <= wal.files[2].bytes_written as u64);
+        wal.sync().unwrap();
+        assert_eq!(wal.durable_segments()[2].len, on_disk(newest.seq));
+    }
+
+    /// GC gives a standby's sender each segment before removing it, so one
+    /// whose standby doesn't have it whole can still send it.
+    #[test]
+    fn test_gc_hands_each_segment_it_removes_to_a_standby() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wal = Wal::open(dir.path(), WalConfig::with_max_file_size(64)).unwrap();
+        let hub = crate::mirror::Hub::new();
+        let tap = hub.tap();
+        wal.set_mirror(Arc::clone(&hub));
+        for id in 1..=3 {
+            deleted_job(&mut wal, id);
+        }
+        wal.sync().unwrap();
+        let read = |seq| fs::read(segment_path(dir.path(), seq)).unwrap();
+        let before: HashMap<u64, (u64, Vec<u8>)> = (wal.durable_segments().iter())
+            .map(|d| (d.seq, (d.len, read(d.seq))))
+            .collect();
+        wal.gc();
+        let removed = tap.take_removed();
+        assert!(!removed.is_empty());
+        for r in removed {
+            assert_eq!(r.store, crate::mirror::Store::Wal);
+            assert!(!segment_path(dir.path(), r.seq).exists());
+            let (len, bytes) = &before[&r.seq];
+            assert_eq!(r.len, *len);
+            let mut read = vec![0; r.len as usize];
+            std::os::unix::fs::FileExt::read_exact_at(&*r.file, &mut read, 0).unwrap();
+            assert_eq!(&read, bytes);
+        }
     }
 
     /// GC must not unlink a file whose superseding records (compaction

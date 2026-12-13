@@ -18,6 +18,13 @@
 //! - **A restart after that finds the same**, and so does one after a crash
 //!   during the first.
 //!
+//! Each run mirrors itself too, as a standby would: at each manifest it
+//! publishes ([`crate::mirror`]), the directory that manifest describes is
+//! taken, from the files or from the segments handed over before their
+//! removal, and started on in the same way. A start there must also change
+//! nothing on disk: a manifest names only fsynced bytes, which end on a
+//! record, so there's no torn tail to cut.
+//!
 //! The same runs with TOAST's writes or its fsyncs failing now and then, as
 //! a full or failing disk's would ([`crate::body_store::Faults`]): a put is
 //! refused, a compaction gives up, or a sync fails and drops the WAL, and
@@ -31,6 +38,7 @@
 
 use super::*;
 use crate::crash_sim::{CrashPoint, Image, Recorder, Rng, Steps};
+use crate::mirror::{Hub, Manifest, Removed, Store, Tap};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
@@ -140,6 +148,13 @@ struct Driver {
     faults: Faults,
     /// How many TOAST operations have failed.
     failed: u32,
+    /// The mirror: the manifests published, the segments handed over, and
+    /// the directory each manifest described, with the steps then.
+    dir: PathBuf,
+    manifests: tokio::sync::watch::Receiver<Arc<Manifest>>,
+    tap: Arc<Tap>,
+    removed: HashMap<(Store, u64), Removed>,
+    mirrored: Vec<(Steps, Image)>,
 }
 
 /// Which of TOAST's I/O a crash test makes fail now and then.
@@ -159,7 +174,11 @@ impl Driver {
         let mut s = open(dir, strict).unwrap();
         let conn = register(&mut s);
         let history = vec![view(&s)];
-        Driver {
+        let hub = Hub::new();
+        let tap = hub.tap();
+        let manifests = hub.subscribe();
+        s.attach_mirror(hub);
+        let mut d = Driver {
             s,
             conn,
             rec,
@@ -169,7 +188,52 @@ impl Driver {
             fired: BTreeMap::new(),
             faults,
             failed: 0,
+            dir: dir.to_path_buf(),
+            manifests,
+            tap,
+            removed: HashMap::new(),
+            mirrored: Vec::new(),
+        };
+        d.mirror();
+        d
+    }
+
+    /// If a manifest was published, take the directory it describes, as a
+    /// standby's sender would send it: each segment to where it's durable,
+    /// from the file or, if it's been removed since, from what was handed
+    /// over before.
+    fn mirror(&mut self) {
+        for r in self.tap.take_removed() {
+            self.removed.insert((r.store, r.seq), r);
         }
+        if !self.manifests.has_changed().unwrap() {
+            return;
+        }
+        let m = Arc::clone(&self.manifests.borrow_and_update());
+        let mut files = Vec::new();
+        for store in [Store::Wal, Store::Toast] {
+            for seg in m.segments(store) {
+                let name = match store {
+                    Store::Wal => format!("binlog.{:06}", seg.seq),
+                    Store::Toast => format!("toast/body.{:06}", seg.seq),
+                };
+                let mut bytes = vec![0; seg.len as usize];
+                match fs::File::open(self.dir.join(&name)) {
+                    Ok(f) => std::os::unix::fs::FileExt::read_exact_at(&f, &mut bytes, 0),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        let r = (self.removed.get(&(store, seg.seq)))
+                            .unwrap_or_else(|| panic!("{name} was removed, not handed over"));
+                        std::os::unix::fs::FileExt::read_exact_at(&*r.file, &mut bytes, 0)
+                    }
+                    Err(e) => Err(e),
+                }
+                .unwrap_or_else(|e| {
+                    panic!("manifest {} names {} of {name}: {e}", m.number, seg.len)
+                });
+                files.push((PathBuf::from(name), bytes));
+            }
+        }
+        self.mirrored.push((self.steps, Image::of_files(files)));
     }
 
     fn step<R>(&mut self, f: impl FnOnce(&mut ServerState, u64) -> R) -> R {
@@ -178,6 +242,7 @@ impl Driver {
         let before: BTreeSet<u64> = self.s.jobs.keys().copied().collect();
         let r = f(&mut self.s, self.conn);
         self.history.push(view(&self.s));
+        self.mirror();
         // Only the schedule puts into its tube: by `fire`, or by a tick
         // whose clock passed its time.
         let last_fire = self.s.schedules.get("app", "tick").and_then(|e| e.last_fire);
@@ -223,6 +288,7 @@ impl Driver {
             self.steps.durable = self.steps.begun;
             self.rec.set_steps(self.steps);
         }
+        self.mirror();
     }
 
     /// Make some of TOAST's next writes or fsyncs fail, as a disk that's
@@ -582,7 +648,7 @@ fn crash_test(strict: bool, faults: Faults) {
     let dir = tempfile::tempdir().unwrap();
     let mut d = Driver::start(dir.path(), strict, faults);
     workload(&mut d, &mut rng, steps);
-    let Driver { s, rec, history, fired, failed, .. } = d;
+    let Driver { s, rec, history, fired, failed, mirrored, .. } = d;
     assert!(failed > 0 || faults == Faults::None, "no TOAST operation failed");
     let points: Vec<CrashPoint> = rec.finish();
     drop(s);
@@ -626,6 +692,25 @@ fn crash_test(strict: bool, faults: Faults) {
         }
     }
 
+    // What a standby held at each manifest: a start there finds what a crash
+    // could have left, and cuts nothing.
+    for (steps, image) in &mirrored {
+        let got = tried
+            .entry(image.key())
+            .or_insert_with(|| recover(image, strict));
+        let mut verdict = match got {
+            Ok(got) => judge(*steps, got, &history, &fired),
+            Err(failure) => vec![failure.clone()],
+        };
+        if got.as_ref().is_ok_and(|g| g.changed_disk) {
+            verdict.push(("a start on a manifest changed the disk", String::new()));
+        }
+        let at = format!("a manifest in steps {}..={}", steps.durable, steps.begun);
+        for failure in verdict {
+            fail(failure, at.clone(), image);
+        }
+    }
+
     // A crash during a start that changed something on disk: the start after
     // it must find the same.
     let mut again_tried = 0;
@@ -662,7 +747,7 @@ fn crash_test(strict: bool, faults: Faults) {
 
     eprintln!(
         "crash test ({}{}): {} steps, {} points, {} images ({} distinct), {} starts that \
-         changed the disk, {} images of a crash during one",
+         changed the disk, {} images of a crash during one, {} manifests",
         if strict { "strict" } else { "relaxed" },
         match faults {
             Faults::None => String::new(),
@@ -675,6 +760,7 @@ fn crash_test(strict: bool, faults: Faults) {
         tried.len(),
         to_crash_again.len(),
         again_tried,
+        mirrored.len(),
     );
     if !failures.is_empty() {
         let total: usize = failures.values().map(|(n, _)| n).sum();

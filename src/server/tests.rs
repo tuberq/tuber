@@ -1757,6 +1757,7 @@ fn cooldowns_restored_from_the_wal_still_end_on_time() {
         fd_budget: Arc::new(FdBudget::new(Some(0))),
         status: Arc::default(),
         wal_observer: None,
+        mirror: None,
         segment_sizes: SegmentSizes::default(),
     })
     .unwrap();
@@ -4836,6 +4837,7 @@ fn reopen(dir: &std::path::Path) -> ServerState {
         fd_budget: Arc::new(FdBudget::new(Some(0))),
         status: Arc::default(),
         wal_observer: None,
+        mirror: None,
         segment_sizes: SegmentSizes::default(),
     })
     .unwrap()
