@@ -406,6 +406,15 @@ async fn gather_metrics(beanstalk_addr: &str) -> io::Result<String> {
         &stats,
         "binlog-total-bytes",
     );
+    // A promotion bumps it, so two servers that both serve with different
+    // ones are a split brain.
+    prom_gauge(
+        &mut out,
+        "tuber_binlog_generation",
+        "The WAL's generation, which a promotion bumps; 0 without -b",
+        &stats,
+        "binlog-generation",
+    );
     prom_gauge(
         &mut out,
         "tuber_jobs_size_bytes",
