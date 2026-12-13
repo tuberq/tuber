@@ -120,13 +120,17 @@ while the sender is busy, it skips to the newest. With nothing new to send,
 it repeats the latest manifest's number once a second, so the standby can tell
 an idle primary from a dead link.
 
-**The sender holds a read handle for every segment** from when it's created
-until the standby has it whole or has removed it. On Unix an unlinked file can
+**A segment is handed to the sender before it's removed.** Just before WAL GC
+or TOAST compaction removes a segment, it gives the open file to each
+connected sender, which keeps it until its standby has the segment whole, or
+lets it go at once if the standby has it already. On Unix an unlinked file can
 still be read through a handle opened before, so the sender can always finish
 a segment the primary has since removed, or send one whole that was created
 and removed between two manifests. So within one connection the standby gets
 every segment, in order, never part of one. When the standby disconnects, the
-sender lets go of the handles, and the disk space they held.
+sender lets go of the handles, and the disk space they held. A segment that
+can't be handed over (its file wouldn't open) is one the sender can't send:
+it drops the standby, which comes back as after an outage.
 
 **A standby can't fill the primary's disk.** A removed segment the sender
 still holds keeps its space, and `--max-storage-bytes` doesn't count it: the
@@ -425,10 +429,10 @@ With primary → A → B:
 **tuber's side (MIT).**
 
 - The engine publishes each manifest on a watch channel the `ee/` code
-  subscribes to through `ServerConfig`, and hands it a read handle for each
-  new segment.
-- The WAL tracks where its last fsync reached, and keeps a read handle for
-  each segment.
+  subscribes to through `ServerConfig` (`src/mirror.rs`: `Hub`), after each
+  WAL sync and on each tick, so GC's removals reach an idle standby.
+- Each store says how far each segment is fsynced (`durable_segments`), and
+  hands a segment it removes to each sender's `Tap` first.
 - The receiver's fsyncs go through the stores' own helpers
   (`body_store::fsync_file` and `fsync_dir`, made public), so the crash
   simulator records the standby's images too.
@@ -446,6 +450,10 @@ generation in the segment header, and `Wal::promote`, stay.
 
 ## Tests
 
+- **Every manifest's directory starts** (built: each crash-test run mirrors
+  itself). At each manifest, take the directory it describes, from the files
+  or the segments handed over, and start on it with the crash tests' checks.
+  The start must change nothing on disk.
 - **Every image of the standby starts.** Run the crash tests' workload with a
   mirror attached in-process. At each of the standby's fsyncs and removals,
   take every image the crash simulator would and start on it. Check that it
