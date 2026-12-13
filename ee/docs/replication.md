@@ -1,10 +1,10 @@
 # Replication: a standby that mirrors the files
 
 > **Status: design, not built. 2026-12-13.** Dan agreed the direction on
-> 2026-12-11. This replaces the record-streaming design this file held until
-> then (`git show 2517dbe:ee/docs/replication.md`). The code in
-> `ee/replication/` still implements that design, and goes when the mirror
-> lands.
+> 2026-12-11, and settled its questions on 2026-12-13 (Decisions, below).
+> This replaces the record-streaming design this file held until then
+> (`git show 2517dbe:ee/docs/replication.md`). The code in `ee/replication/`
+> still implements that design, and goes when the mirror lands.
 
 ## Summary
 
@@ -212,7 +212,7 @@ copies everything. That covers:
 - a standby whose primary started with `--wal-skip-corrupt` and cut fsynced
   data;
 - a standby pointed at the wrong primary, if their segment numbers overlap
-  (Open questions, below).
+  (Decisions, below).
 
 **Versions.** The standby writes the bytes as they come, but it has to be able
 to start on them. The handshake checks that the standby's tuber reads the
@@ -232,15 +232,16 @@ only a stopped server, or a filesystem snapshot, gives an exact copy.
 tuber server -b /data --metrics-port 9100 --follow primary:11310
 ```
 
-`--follow` (a proposed name) runs the receiver instead of the server, with the
+`--follow` runs the receiver instead of the server, with the
 same image and flags. It:
 
 - holds the directory's `lock` exclusively, so neither a server nor
   `tuber check` runs on it meanwhile;
 - keeps the queue port closed, so a client with both addresses only ever
   reaches the primary;
-- answers `/status` on the metrics port: 503, state `standby`, and how far
-  behind it is;
+- answers `/status` on the metrics port: 503, state `standby`, how far it has
+  applied (a WAL segment and offset), how far behind it is, and the newest
+  generation it holds;
 - keeps a `mirror` file in the directory: whom it follows, the last manifest
   it applied, whether its copy is complete and promotable, and the apply in
   progress (above).
@@ -249,12 +250,14 @@ A start without `--follow` on a directory with a `mirror` file refuses unless
 given `--promote` (Failover, below). A standby restarted with the wrong flags
 can't start handing out old jobs.
 
-**A check start, now and then.** Every hour or so, between manifests, the
-receiver copies its directory to scratch and runs on it the same start as
-`tuber check`. The result goes in `/status` and `/metrics`, and Pedant alerts
-if it fails. This stands in for the proof a replaying standby gives by
-running. The scratch copy needs as much free disk as the data, less where the
-filesystem can clone.
+**A check start, now and then.** Every hour by default, between manifests,
+the receiver copies its directory into `mirror-check/` inside it and runs on
+the copy the same start as `tuber check`, then removes it. The result goes in
+`/status` and `/metrics`, and Pedant alerts if it fails. This stands in for
+the proof a replaying standby gives by running. The copy needs as much free
+disk as the data, less where the filesystem can clone. Inside the data
+directory it needs no other mount; a receiver that starts, and a promote,
+remove one a crash left behind.
 
 The mirror copies only segments, `binlog.*` and `toast/body.*`: not `lock`,
 `.corrupt` copies or the `mirror` file.
@@ -264,6 +267,10 @@ The mirror copies only segments, `binlog.*` and `toast/body.*`: not `lock`,
 `--replication-listen <addr>`, the flag the record stream used, stays hidden
 while this is experimental. It takes one standby at a time (more later:
 below).
+
+Every server reports its generation, the highest in its WAL's segment
+headers: `generation` in `/status`, `binlog-generation` in `stats`, and
+`tuber_binlog_generation` in `/metrics` (Split brain, below).
 
 The primary's `/status` stays 200 `primary`, and gains a `mirror` object:
 whether a standby is connected, the last manifest it acknowledged, the bytes
@@ -290,13 +297,17 @@ The steps:
 
 1. **Fence the old primary**: stop it, and keep it stopped. Its containers use
    `restart: unless-stopped`, so a host that comes back would start handing
-   out old jobs. Generations can detect a split; only fencing prevents one.
+   out old jobs. If you can't reach it to stop it, fence it from outside:
+   power it off, or cut its network, through the hosting provider. **No
+   fence, no failover**: a primary you can't reach may still be serving
+   clients that can (Split brain, below).
 2. **Promote the standby**: restart it with `--promote` instead of `--follow`.
    The start refuses if the `mirror` file says the copy is incomplete or not
    promotable. Otherwise it first finishes or undoes an apply in progress, as
    a restarted receiver would. It bumps the generation (`Wal::promote`) before
    the queue port opens, so nothing is answered under the old one, removes
-   the `mirror` file, and serves.
+   the `mirror` file, and serves. On a directory without a `mirror` file,
+   `--promote` is an ordinary start, so it can stay in the configuration.
 3. **Move the clients** to it, by DNS or configuration. A client with both
    addresses finds it unaided, since a fenced primary's port is closed.
 4. **Make the old primary a standby** once it's fixed:
@@ -332,6 +343,41 @@ whose jobs it holds. A tick the old primary fired but hadn't sent fires again.
 Its jobs from the old primary were lost with everything else not sent, unless
 a worker had already run them, in which case the tick runs twice.
 
+## Split brain
+
+Two primaries at once each hand out jobs the other also has, so both run
+them. A delete on one leaves its job on the other, to run again. Puts the old
+primary answered during the split are lost when it's fenced and resynced.
+Running a job again is within at-least-once, as after a crash; losing an
+answered put isn't.
+
+What guards against it:
+
+- **A person fails over, and fences first** (Failover, above). No fence, no
+  failover.
+- **A standby can't serve by mistake.** Its queue port is closed, and a start
+  on its directory refuses without `--promote`.
+- **Generations show it.** `--promote` bumps the generation before the new
+  primary answers anything, and every server reports its own (On the primary,
+  above). A monitor polling both hosts alerts when both answer `primary`.
+
+**The gap is a partition.** If you, Pedant and the standby can't reach the
+primary, but some clients can, you can't stop it, and a promotion makes two
+primaries. Fence it through the provider, or don't fail over.
+
+**A lease closes the gap** (Later). Three voters, the primary, the standby and
+a small third machine: the primary serves only while two of the three have
+renewed its lease within the last few seconds, and the standby may be
+promoted only once that lease has run out. A cut-off primary then stops by
+itself, and a promotion is safe without a fence, by hand or not. It costs a
+third machine, and a primary that loses both of the others stops serving.
+
+**Clients could check generations too.** A client given both addresses uses
+the one with the higher generation, and refuses any server below the highest
+it has seen. That keeps clients from drifting back to an old primary that
+returns, but not from using a cut-off one, since a client sees only its side
+of a partition. Only tuber's own clients would do it (Later).
+
 ## More standbys, and standbys of standbys
 
 Neither is in the first build, and nothing above rules either out.
@@ -351,8 +397,8 @@ without touching the others. What changes:
   every fsync, and TOAST reaches past every `ToastMark`), and only adds
   segments after. A standby ahead of the one promoted holds records the new
   primary never had, so it's refused and needs `--resync`.
-- **A standby's `/status` says how far it has applied** as a WAL position,
-  segment and offset, which compares across standbys.
+- **To find the one furthest ahead**, compare the standbys' `/status`: each
+  says how far it has applied, as a WAL segment and offset.
 - **Point the others at the new primary soon.** One still following the old
   primary would follow it again if it came back.
 
@@ -389,6 +435,8 @@ With primary → A → B:
 - `--promote`, and refusing a `mirror` file without it, are the server's: the
   start itself doesn't refuse, so `tuber check` still checks a standby's
   directory.
+- The generation in `/status`, `stats` and `/metrics`, which needs no
+  standby, so it can go first.
 
 **`ee/` (BUSL).** The sender, the receiver and the wire format.
 
@@ -418,31 +466,51 @@ generation in the segment header, and `Wal::promote`, stay.
 
 ## Later
 
-- **The `replaced` state.** A primary given its standby's address asks it at
-  startup whether it has been promoted, and if so refuses to serve (`/status`:
-  503 `replaced`). A backstop for fencing, not a substitute.
+- **The `replaced` state.** A primary given its peers' addresses asks each at
+  startup, through `/status`, for the newest generation it holds. If any
+  holds a newer one than its own, it refuses to serve (`/status`: 503
+  `replaced`). The promoted standby knows, and so does a standby that follows
+  it. If none answers, it starts: otherwise a primary couldn't restart while
+  its standbys were down. Asking every few seconds as well would stop a
+  cut-off primary once the network heals. A backstop for fencing, not a
+  substitute.
+- **A rewind** instead of `--resync`, as `pg_rewind` does. A standby ahead of
+  the promoted one, or the old primary, cuts each segment back to the new
+  primary's length where the bytes before match, and removes the segments the
+  new primary doesn't have. One with a number the new primary also has, but
+  an older generation, is from the old line, and goes too. It discards only
+  what the new primary never had, which the failover lost anyway.
+- **`--promote` checks the other standbys**, given their addresses, and
+  refuses if one is further ahead, unless forced.
+- **Clients check the generation** (Split brain, above).
 - **Synchronous mode**: answer a put only once the standby has it. Nothing
   acknowledged is lost, and each put costs a round trip.
 - **TLS with pinned keys** (`docs/future/tls-key-pinning.md`), for a link off
   a trusted network. Tailscale already encrypts one.
-- **Automatic failover**: a lease, with a third machine to break ties, as
-  Patroni does.
+- **The lease** (Split brain, above), as Patroni does, and with it
+  **automatic failover**.
+- **Promoting by a command**, such as a `POST`, once the link has
+  authentication. Until then, anything that could reach the port could
+  promote.
 - **Replay on the standby**, if a start turns out too slow.
 
-## Open questions
+## Decisions
 
-1. **A flag or a subcommand?** `tuber server --follow` (above) keeps one image,
-   one set of flags and `/status` on the same port, and promotion is a change
-   of flag. A `tuber mirror` subcommand would keep the receiver out of the
+Settled 2026-12-13:
+
+1. **A flag, not a subcommand.** `tuber server --follow` keeps one image, one
+   set of flags and `/status` on the same port, and promotion is a change of
+   flag. A `tuber mirror` subcommand would have kept the receiver out of the
    server's code.
-2. **How to promote?** A restart with `--promote` (above) adds no new way in.
-   A signal, or a `POST` to the metrics port, would avoid editing the
-   standby's configuration in an emergency, but anything that can reach that
-   port could then promote it.
-3. **How often to run the check start**, and where its scratch copy goes.
-4. **A directory id?** Without one, a standby pointed at the wrong primary is
-   refused only where their segment numbers overlap. Otherwise it quietly
-   becomes a copy of that primary, unpromotable until it's done. A random id
-   written once beside `lock`, and checked in the handshake, would refuse it.
-   I'd leave it out until it's needed: the operator names the primary, and
-   nothing is lost on the primary's side.
+2. **Promote by restarting with `--promote`.** It adds no new way in. A
+   signal or a `POST` would avoid editing the standby's configuration in an
+   emergency, but anything that could reach the port could promote it, so
+   commands wait for authentication (Later).
+3. **The check start runs hourly**, in `mirror-check/` (Running a standby,
+   above).
+4. **No directory id, for now.** Without one, a standby pointed at the wrong
+   primary is refused only where their segment numbers overlap. Otherwise it
+   quietly becomes a copy of that primary, unpromotable until it's done. A
+   random id written once beside `lock`, and checked in the handshake, would
+   refuse it. It can wait: the operator names the primary, and nothing is lost
+   on the primary's side.
