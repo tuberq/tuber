@@ -66,8 +66,8 @@ Safety").
 The third word was `flags` through v9: reserved, written as 0 and ignored on
 read. It now holds the replication generation. `Wal::promote` bumps it and
 rolls onto a segment stamped with the new value, so segments written before
-the latest promotion can be told apart (`ee/docs/replication.md`, "Cutover and
-generations"). Reusing the word needed no version bump, since every earlier
+the latest promotion can be told apart (`ee/docs/replication.md`,
+"Failover"). Reusing the word needed no version bump, since every earlier
 segment already reads as generation 0, the right answer for a log that has
 never been promoted. If a segment's generation is lower than an earlier
 segment's, replay logs an ERROR and replays it anyway. The word is taken, so

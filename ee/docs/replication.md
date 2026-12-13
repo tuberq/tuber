@@ -1,209 +1,380 @@
-# Replication and fast failover (design notes)
+# Replication: a standby that mirrors the files
 
-Status: design discussion, not implemented. Captured 2026-07-25.
+> **Status: design, not built. 2026-12-13.** Dan agreed the direction on
+> 2026-12-11. This replaces the record-streaming design this file held until
+> then (`git show 2517dbe:ee/docs/replication.md`). The code in
+> `ee/replication/` still implements that design, and goes when the mirror
+> lands.
 
-Goal: a single host does the work, but the WAL and TOAST are available on
-another host and cutover is fast. The model borrowed throughout is Postgres
-streaming replication — logical record shipping, replay on the standby,
-generation numbers (PG "timelines") for split-brain detection.
+## Summary
 
-## The WAL is already a complete logical replication log
+A standby keeps a copy of the primary's WAL and TOAST files. The primary sends
+it each segment's bytes, but only as far as they are fsynced, and the standby
+writes them in the order that keeps its copy startable. Failing over is an
+ordinary `tuber server` start on the copy.
 
-The starting worry was that extension metadata (`idp:`/`grp:`/`aft:`/`con:`)
-and per-job counters might not replicate cleanly. Inspection says otherwise —
-everything durable is already in the record formats:
+In PostgreSQL's terms this is physical replication. The standby is closer to
+`pg_receivewal` than to a hot standby: it stores bytes and replays nothing
+until it's promoted. As with a PG physical standby, it doesn't compact; the
+primary does, and the standby copies the result.
 
-- `FullJob` records carry idempotency key + TTL, group, after-group,
-  concurrency key + limit, and the `reserve_ct`/`timeout_ct` counters
-  (src/wal.rs, v7 payload layout).
-- Reserves are logged: every reserve writes a `StateChange` with
-  `StateChangeReason::Reserve` (src/server.rs, cmd_reserve path), and replay
-  increments the per-job counters per record.
-- Idempotency tombstones are embedded in delete `StateChange` records
-  (`expiry_epoch_secs`) and recovered on replay with expiry honored.
-- Delayed jobs replay with their *remaining* delay (v7 `change_epoch_secs`).
+To begin with:
 
-What deliberately does not survive replay, and why that's correct for
-failover:
+- one standby per primary;
+- the primary answers clients without waiting for the standby (asynchronous);
+- a person decides to fail over and runs one command;
+- the standby serves no jobs and no stats, only `/status`.
 
-- **Reservation leases.** Replay maps `Reserved → Ready` and clears
-  `reserver_id`. On failover the worker's TCP connection died with the
-  primary, so the lease is void and the job must be redeliverable. Same
-  at-least-once contract TTR already imposes; workers see a mass TTR expiry
-  (and `touch-all`'s count-drift detection surfaces it to batch workers).
-- **Connection state** (use/watch/reserve-mode/weights, waiting lists) —
-  dies with the connections; clients re-issue `use`/`watch` on reconnect.
-- **Tube pause** — `pause`/`unpause_at` are in-memory only. A paused tube
-  unpauses on failover. Honest gap; could become a WAL record type if it
-  matters.
-- **Cumulative tube/global stats** — reset on failover. Cosmetic.
-- **The last `--sync-interval` window (~100 ms) of un-fsynced records** —
-  already accepted for local crash; replication adds shipping lag on top.
+## Why files, not records
 
-## Three tiers
+The earlier design streamed WAL records, and the standby was to apply each to
+files of its own. The primary's half was built. Tested against 0.26.0, it:
 
-**Tier 0 — cold standby, ordered file mirroring, zero code changes.**
-Both stores are append-only segment files; a dumb tailer/rsync works.
-Cutover = start tuber on the standby, normal replay runs. Replay time is
-bounded: `--max-storage-bytes` caps WAL + TOAST and compaction keeps the
-live ratio up. Mirror ordering must respect the same invariant
-`pre_sync_body_store` enforces locally: **copy TOAST before WAL, deletions
-last** (orphan bodies on the standby are safe; dangling references are not).
-Concretely: rsync `toast/` first, then `binlog.*`, then a separate delete
-pass. A torn tail on the live segment is safe — replay truncates and
-preserves a `.corrupt` copy.
+- **stopped on a burst.** Records went through a 4,096-record queue. 20
+  `put-batch`es of 1,000 overflowed it, and replication stopped until the
+  primary restarted.
+- **ran ahead of the primary.** Records went out before they were fsynced.
+  After a `kill -9`, the replica had deleted a job the primary still had.
+- **missed deletes.** A WAL segment collected while the replica was away took
+  its delete records with it, so those jobs would have run again after a
+  failover.
 
-**Tier 1 — warm standby with continuous replay.** A replica mode: start
-against the mirrored dir, replay, keep tailing new records into in-memory
-state, don't serve clients (or stats only). Promotion is a signal.
-Near-instant cutover; main change is making `Wal::replay` resumable.
+Each could be fixed, but each comes from keeping a second history in step
+with the WAL: in a queue, ahead of the fsyncs, or rebuilt from segments GC may
+have taken. A mirror sends the files themselves, only as far as they're
+fsynced, and leaves the standby less to get right:
 
-**Tier 2 — streaming replication** (the rest of this document). Best RPO,
-most code.
+| Send | What the standby must get right |
+|---|---|
+| Commands, as clients sent them | Every decision, at the same moment as the primary |
+| WAL records (the earlier design) | Applying each decision once, in order |
+| Files (this design) | Writing bytes to disk, in order |
 
-## Streaming design: one stream, logical records, bodies inline
+The earlier design turned mirroring down because TOAST compaction copies live
+bodies into new segments, which a mirror then sends again. The record stream
+re-sent bodies too: each WAL compaction rewrites a job's record, and the sender
+read the body back and sent it again (three times each in one test). A mirror
+re-sends at most about as many TOAST bytes as were put: compaction takes a
+segment only when less than half of it is live, so each byte it copies frees
+more than a byte that was put once. WAL compaction re-sends about 100 bytes for
+each job it moves.
 
-Physical byte-mirroring of segment files is the wrong shape: TOAST
-compaction rewrites live bodies into new segments and deletes old ones, so
-physical shipping must replicate compaction events and re-ships bodies that
-already crossed the wire; the replica can never compact independently.
+What mirroring costs:
 
-Logical shipping instead: the stream carries the WAL record sequence —
-`FullJob` records *with body bytes inlined*, `StateChange` records as-is.
-The replica applies each record through the same path a local operation
-takes: append the body to *its own* TOAST, get its own `BodyId`, write its
-own WAL record, update in-memory state. Files diverge byte-wise; logical
-state is identical. `BodyId`s are internal references, never exposed to
-clients, so divergence is harmless.
+- **Failover takes a start.** 1.7M jobs started in 2.9 s on a Mac with the
+  files cached (0.26.0). Since #43 a start reads from the disk, not the cache,
+  so this needs measuring on misc01.
+- **Nothing proves the copy can be read until it's started.** A replaying
+  standby would find bad data as it went. So the standby runs a check start on
+  a scratch copy now and then (Running a standby, below).
+- **The standby serves nothing**: no stats, no reads.
+- **Dead bytes go too.** The standby holds what the primary holds, garbage not
+  yet compacted included, so it needs as much disk.
 
-Why logical wins:
+## The rule everything rests on
 
-- **Bodies cross the wire exactly once**, at put time. Compaction stays a
-  local concern on each side.
-- **The TOAST-before-WAL sync-ordering invariant comes for free** — the
-  body is *in* the record, so the replica cannot apply a reference before
-  it has the bytes.
-- **The wire format already exists.** v3/v4 records are inline-body
-  `FullJob` records, and replay already migrates inline bodies into TOAST.
-  The replication apply loop is that migration move running continuously.
+**At every moment, the standby's directory is one a crash of the primary could
+have left.** A start on it is then a crash recovery, which #14's tests check
+from every point a crash could leave (`src/server/crash_tests.rs`,
+`tests/sigkill.rs`).
 
-Mechanics:
+Three things follow:
 
-- **Tap point:** tee logical records into a channel where
-  `record_state_change` / the FullJob write happens. The sender inlines
-  body bytes for FullJob records.
-- **Positions (LSN equivalent):** `(segment seq, byte offset)` on the
-  primary's WAL. Every streamed record is tagged with its position. The
-  replica acks applied positions — lag monitoring now, optional synchronous
-  ack mode later ("don't ack the put until the replica acked the record").
-- **Catch-up:** a replica reconnecting with a position gets a file-based
-  scan — the primary reads its own WAL from that position, resolves bodies
-  via the TOAST index, inlines, sends. Same record shape as the live tee;
-  the replica can't tell the difference.
-- **Stream content is the WAL, verbatim, in both phases.** Catch-up streams
-  mostly FullJobs but also whatever StateChanges survive in live segments —
-  do not filter to puts only, or counters and buried/delayed states come out
-  wrong for jobs whose state changed after their FullJob was written.
-  `touch` appears in neither phase because it never enters the WAL (nothing
-  durable changes; leases void at promotion anyway). Reserve records are
-  ~40 bytes — ship them; "stream = WAL" is a better invariant than "WAL
-  minus some record types".
+1. **Only fsynced bytes are sent.** Anything else, a crash of the primary
+   could lose, and the standby would hold what the primary doesn't.
+2. **TOAST before the WAL, removals last.** The standby must never hold a WAL
+   record whose body it lacks, nor remove a segment before it holds what made
+   removing it safe on the primary.
+3. **Segments in order.** A start takes every segment but the newest as whole,
+   so the standby finishes and fsyncs a segment before it creates the next.
 
-## Bootstrap is catch-up from position 0
+## What the primary sends
 
-PG needs base backups because its WAL is a truncated history. Tuber's WAL
-is log-structured *storage*: segments are deleted only when every record in
-them is dead (superseded jobs are rewritten as migration FullJobs in the
-tail — the `decref_file` bookkeeping). Replaying the current segment set
-from the oldest live segment reconstructs complete state, so **the WAL is
-permanently its own base backup**. A new replica joins with position 0 and
-gets the standard catch-up scan starting at the oldest segment. One
-mechanism; bootstrap is its degenerate case. It also ships less than a file
-copy would: only live bodies are resolved and sent, never
-dead-but-uncompacted garbage.
+After each WAL sync, the engine publishes a **manifest**: for every WAL and
+TOAST segment, its number and how far it's durable. A sealed segment is
+durable to its end, since rotation fsyncs it. The current WAL segment is
+durable to where its last fsync reached, and the current TOAST segment to its
+synced point (`BodyStore::synced_point`). Each manifest is numbered, one more
+than the last.
 
-Details that make the catch-up → live handoff clean:
+The engine builds the manifest right after the sync: the WAL's part first,
+then TOAST's, read under TOAST's lock. That order makes it safe:
 
-- **Position-based dedup on the replica** (drop records ≤ last applied
-  position). Subscribe to the live tee *first*, then scan files up to where
-  the subscription began; overlap is harmless by construction. Needed
-  because records are not idempotent to reapply (a duplicate Reserve would
-  double-increment `reserve_ct`).
-- **Pin the segment being scanned** (refcount hold). A segment deleted
-  before the scanner reaches it is fine — its live jobs were migrated into
-  tail FullJobs, and apply already skips StateChanges for unknown job ids.
-  Body lookups during the scan go through the BodyStore index, not raw
-  offsets, so TOAST compaction moving a body mid-scan resolves to the new
-  location.
-- **A replica joining at position 0 wipes its local WAL/TOAST first.**
-  Leftover state is from an old generation; the handshake forces the full
-  resync.
+- **The WAL's marks name only TOAST bytes the manifest covers.** A `ToastMark`
+  names how far TOAST was fsynced before the WAL sync that wrote it, and
+  TOAST's part is read after.
+- **A TOAST segment the manifest leaves out was safe to remove.** Compaction
+  unlinks a segment once its live bodies are copied into the current segment
+  and fsynced, so the manifest's TOAST point covers the copies. The bodies it
+  didn't copy had been freed, and a body is freed only once its job's delete
+  is fsynced (`ServerState::free_body`), so the manifest's WAL covers the
+  delete.
+- **A WAL segment the manifest leaves out was safe to remove.** GC unlinks a
+  segment only once the records superseding it are fsynced (`Wal::gc`).
 
-## Cutover and generations
+The sender reads the bytes from the files, not from a queue the engine fills.
+A standby that can't keep up falls behind, which `/status` shows, but nothing
+overflows and the primary never waits. If several manifests are published
+while the sender is busy, it skips to the newest. With nothing new to send,
+it repeats the latest manifest's number once a second, so the standby can tell
+an idle primary from a dead link.
 
-The generation number (PG timeline) bumps as the first durable act of an
-**explicit promotion step** — never as a side effect of the first client
-write. Bump-on-write leaves a window where a promoted-but-idle node still
-identifies as generation N, which is exactly the ambiguity generations
-exist to kill.
+**The sender holds a read handle for every segment** from when it's created
+until the standby has it whole or has removed it. On Unix an unlinked file can
+still be read through a handle opened before, so the sender can always finish
+a segment the primary has since removed, or send one whole that was created
+and removed between two manifests. So within one connection the standby gets
+every segment, in order, never part of one. When the standby disconnects, the
+sender lets go of the handles, and the disk space they held.
 
-Cutover sequence:
+## How the standby applies a manifest
 
-1. **Fence the old primary first.** Kill the process, pull the VIP, or
-   firewall the port — before promotion, not after. Generations *detect*
-   divergence; fencing *prevents* it. v1 fencing is an operator action or
-   health-check script; consensus does not belong inside tuber.
-2. **Promote the replica.** Stop the apply loop, drain the stream buffer,
-   durably record generation N+1 — a small sidecar file (timeline-history
-   equivalent) plus a stamp in the header of the next WAL segment opened.
-   Only after that fsync does the client listener open. Crash-during-
-   promotion is then unambiguous: restart replays local WAL, finds N+1,
-   knows it is a primary.
-3. **No state-conversion step, by design.** The replica applies the stream
-   with replay semantics throughout (Reserve bumps `reserve_ct`, job stays
-   Ready), so at promotion every job is already in its post-failover state.
-   Jobs mid-reservation on the dead primary are immediately reservable —
-   leases void, at-least-once, same as a local restart.
-4. **Clients follow the VIP/DNS flip**, reconnect, re-issue
-   `use`/`watch`/`reserve-mode`. Indistinguishable from a server restart to
-   standard beanstalkd clients.
-5. **The old primary rejoins as a replica.** Handshake with generation N
-   against a gen-N+1 primary is refused; it must wipe and bootstrap from
-   position 0.
+The standby holds manifest *a* and gets manifest *b*. It:
 
-The invariant underneath: **generation N+1 must be durable on the new
-primary before any client write lands.** Fencing style, VIP mechanics, and
-salvage are swappable per deployment; that ordering is what guarantees two
-divergent WALs are distinguishable after the fact.
+1. **Appends TOAST.** For each TOAST segment, oldest first: the bytes from
+   where it has them to where *b* says the segment is durable, or to its end
+   for a segment *b* no longer lists. It fsyncs each segment before creating
+   the next, and the directory after creating one.
+2. **Appends the WAL** in the same way.
+3. **Removes what *b* doesn't list**: WAL segments first, oldest first, then
+   TOAST segments. Each removal is followed by a directory fsync.
+4. **Acknowledges *b*.**
 
-**Schedules cross over with the jobs.** The stream carries `ScheduleSet` and
-`ScheduleFired`, so at promotion each entry's last fire is the last one the old
-primary shipped. A tick's `ScheduleFired` is synced before its jobs are put,
-and records ship in WAL order. So the replica never holds a tick's jobs without
-its `ScheduleFired`, and once promoted it never fires again a tick whose jobs
-it already holds. A tick the old primary fired but didn't ship is unknown to
-the replica, which fires it again. The old primary's jobs for it are lost with
-the unshipped records, unless a worker had already run them, in which case the
-tick runs twice. That's the schedule side of the RPO below. **Acceptance test
-when replica mode lands:** promote a replica fed a stream that includes a
-`ScheduleFired`, run a tick past that fire, and check nothing is put for it.
+At each step the directory is one a crash of the primary could have left:
 
-## RPO and the salvage tool
+- **During step 1**, TOAST holds bodies no WAL record names yet, which a start
+  reclaims as orphans.
+- **During step 2**, the WAL can end partway through a record, which a start
+  cuts as a torn tail, or between two of the primary's syncs, as after any
+  crash.
+- **During step 3**, the standby still holds whole segments the primary has
+  removed, as the primary does after a crash between a compaction or GC and
+  its unlink. The WAL ones go first, and oldest first, so what's left is never
+  an older WAL segment without the newer ones that hold its jobs' deletes.
 
-Async shipping means records the old primary fsynced but never shipped
-(last ~sync-interval plus stream lag) are lost from the cluster on
-failover. Acked puts inside that window can be lost — document it plainly.
+**A failed write or fsync stops the receiver** (exit 74, as the server does,
+#42), since Linux may keep bytes in the cache that never reached the disk.
+Before each apply, the receiver records in its `mirror` file (below) how long
+each segment is, and fsyncs it. After step 2 it records that the appends are
+done. A receiver that starts and finds an apply whose appends weren't recorded
+as done cuts each segment back to its recorded length, removes any segment the
+apply created, and reads its files from the disk (`page_cache::drop_cached`,
+#43). The failed bytes go, and the primary sends them again. If the appends
+were recorded as done, it finishes the removals.
 
-Tuber-specific improvement: before wiping, a rejoin tool can scan the old
-primary's WAL tail *past* the replica's last-acked position and re-put the
-orphaned jobs against the new primary. For jobs carrying `idp:` keys the
-salvage is safely idempotent — the new primary's tombstones and dedup
-window absorb overlap — so the effective RPO for idempotent producers
-becomes "nothing lost unless both disks die."
+## Joining, reconnecting and diverging
 
-## Recommended path
+**A new standby** starts with an empty directory, so its first manifest is
+every segment from byte 0. Until it has applied one whole, its `mirror` file
+says it's incomplete, and it can't be promoted. No base backup is needed: the
+WAL keeps only segments with something live in them, so the current files are
+the whole state.
 
-Start with Tier 0 (an ops script, not a feature), measure real replay time
-at production job counts, and only build the warm-standby / streaming modes
-if that number is too slow. The storage budget caps replay time even for
-pathological backlogs.
+**On every connection**, the standby says what it holds: each segment's number
+and length, and a CRC of its last 4 KiB. The primary checks that each is the
+start of its own segment of that number, then sends from there.
+
+**After an outage**, the primary may have removed segments the standby holds
+part of, or created and removed some it never saw. It can't send them, so
+from step 2 of that apply until its removals are done, the standby's directory
+isn't a crash image: an old WAL segment missing its end, or followed by a gap,
+could be missing deletes. The receiver marks the directory not promotable for
+that apply. Within one connection this can't happen (handles, above).
+
+**A standby that doesn't match** is refused, naming the segment and why. The
+operator restarts its receiver with `--resync`, which empties its directory and
+copies everything. That covers:
+
+- an old primary rejoining after a failover, whose newest records were never
+  sent;
+- a standby whose primary started with `--wal-skip-corrupt` and cut fsynced
+  data;
+- a standby pointed at the wrong primary, if their segment numbers overlap
+  (Open questions, below).
+
+**Versions.** The standby writes the bytes as they come, but it has to be able
+to start on them. The handshake checks that the standby's tuber reads the
+primary's WAL and TOAST versions, and refuses it otherwise. So upgrade the
+standby first, as with PG.
+
+**A copy by hand**, such as a backup of a running server, has no manifest to
+go by. Copy the WAL before TOAST, as `tuber check` does, so the TOAST copied
+after holds the bodies the WAL copy names. This file used to say the opposite,
+and a copy made that way didn't start. Even in this order, a copy can miss a
+body if its job is deleted and its segment compacted away while the copy runs;
+only a stopped server, or a filesystem snapshot, gives an exact copy.
+
+## Running a standby
+
+```
+tuber server -b /data --metrics-port 9100 --follow primary:11310
+```
+
+`--follow` (a proposed name) runs the receiver instead of the server, with the
+same image and flags. It:
+
+- holds the directory's `lock` exclusively, so neither a server nor
+  `tuber check` runs on it meanwhile;
+- keeps the queue port closed, so a client with both addresses only ever
+  reaches the primary;
+- answers `/status` on the metrics port: 503, state `standby`, and how far
+  behind it is;
+- keeps a `mirror` file in the directory: whom it follows, the last manifest
+  it applied, whether its copy is complete and promotable, and the apply in
+  progress (above).
+
+A start without `--follow` on a directory with a `mirror` file refuses unless
+given `--promote` (Failover, below). A standby restarted with the wrong flags
+can't start handing out old jobs.
+
+**A check start, now and then.** Every hour or so, between manifests, the
+receiver copies its directory to scratch and runs on it the same start as
+`tuber check`. The result goes in `/status` and `/metrics`, and Pedant alerts
+if it fails. This stands in for the proof a replaying standby gives by
+running. The scratch copy needs as much free disk as the data, less where the
+filesystem can clone.
+
+The mirror copies only segments, `binlog.*` and `toast/body.*`: not `lock`,
+`.corrupt` copies or the `mirror` file.
+
+## On the primary
+
+`--replication-listen <addr>`, the flag the record stream used, stays hidden
+while this is experimental. It takes one standby at a time.
+
+The primary's `/status` stays 200 `primary`, and gains a `mirror` object:
+whether a standby is connected, the last manifest it acknowledged, and its
+lag: how long ago the primary published the oldest manifest the standby
+hasn't acknowledged, or zero if none. That is measured on the primary's clock
+alone. `/metrics` has the same as gauges. The
+standby's state never changes the primary's `/status` code.
+
+## Failover
+
+**Restart tuber when tuber is the problem; fail over only when the machine
+is.** A restart on the same disk loses less than a failover does.
+
+| What you see | Do |
+|---|---|
+| `/status` says `stuck`, or doesn't answer while the host is up | Restart |
+| The server exited 74 (a disk error) | Restart. If it happens again, the disk is bad: fail over |
+| `starting` | Wait: it's loading |
+| Crashes on every start | Fix the cause. The standby holds the same jobs and would crash the same way |
+| Host or disk gone | Fail over |
+
+The steps:
+
+1. **Fence the old primary**: stop it, and keep it stopped. Its containers use
+   `restart: unless-stopped`, so a host that comes back would start handing
+   out old jobs. Generations can detect a split; only fencing prevents one.
+2. **Promote the standby**: restart it with `--promote` instead of `--follow`.
+   The start refuses if the `mirror` file says the copy is incomplete or not
+   promotable. Otherwise it first finishes or undoes an apply in progress, as
+   a restarted receiver would. It bumps the generation (`Wal::promote`) before
+   the queue port opens, so nothing is answered under the old one, removes
+   the `mirror` file, and serves.
+3. **Move the clients** to it, by DNS or configuration. A client with both
+   addresses finds it unaided, since a fenced primary's port is closed.
+4. **Make the old primary a standby** once it's fixed:
+   `--follow <new primary> --resync`.
+
+## What a failover loses
+
+**Whatever the primary had fsynced and the standby hadn't applied.** Normally
+that's the last sync interval and a round trip. It's more if the standby was
+behind, which `/status` shows. Acknowledged puts can be among it, in strict
+mode too, since the primary doesn't wait for the standby.
+
+What's lost is the newest, never something in between: the standby's WAL is
+a prefix of the primary's. A lost put takes every later put with it, and
+a lost delete brings its job back, to run again (at least once, as after a
+crash).
+
+As after any restart:
+
+- **Reservations end.** Their jobs are ready again, since the workers'
+  connections died with the primary.
+- **Connection state ends**: `use`, `watch`, `reserve-mode`. Clients send them
+  again when they reconnect.
+- **Stats start again from zero**, and `con-set` intervals, which live only in
+  memory, are lost.
+- **Time runs on the standby's clock.** Delays, TTRs, `idp:` cooldowns and
+  schedules are stored as times, so keep both hosts' clocks synced.
+
+**Schedules.** A tick's `ScheduleFired` record is fsynced before its jobs are
+put, and the standby holds a prefix of the WAL. So it never holds a tick's jobs
+without its `ScheduleFired`, and once promoted it doesn't fire again a tick
+whose jobs it holds. A tick the old primary fired but hadn't sent fires again.
+Its jobs from the old primary were lost with everything else not sent, unless
+a worker had already run them, in which case the tick runs twice.
+
+## Code
+
+**tuber's side (MIT).**
+
+- The engine publishes each manifest on a watch channel the `ee/` code
+  subscribes to through `ServerConfig`, and hands it a read handle for each
+  new segment.
+- The WAL tracks where its last fsync reached, and keeps a read handle for
+  each segment.
+- The receiver's fsyncs go through the stores' own helpers
+  (`body_store::fsync_file` and `fsync_dir`, made public), so the crash
+  simulator records the standby's images too.
+- `--promote`, and refusing a `mirror` file without it, are the server's: the
+  start itself doesn't refuse, so `tuber check` still checks a standby's
+  directory.
+
+**`ee/` (BUSL).** The sender, the receiver and the wire format.
+
+**What goes.** The record stream: `ee/replication/` as it is (sender, ship,
+wire, follower), its tests, and the `WalObserver` tap in `src/wal.rs`. The
+generation in the segment header, and `Wal::promote`, stay.
+
+## Tests
+
+- **Every image of the standby starts.** Run the crash tests' workload with a
+  mirror attached in-process. At each of the standby's fsyncs and removals,
+  take every image the crash simulator would and start on it. Check that it
+  opens, that its jobs are the primary's as of some sync, and that everything
+  the standby acknowledged is there.
+- **Link and receiver failures.** Drop the link mid-segment and mid-manifest,
+  kill the receiver at each step of an apply, and fail its writes and fsyncs.
+  Keep the standby away through WAL GC and TOAST compaction, then reconnect
+  it.
+- **Real binaries**, as `tests/sigkill.rs` does: SIGKILL the primary under
+  load, promote the standby, and check that its jobs are a prefix of what the
+  primary answered, within the lag.
+- **Refusals.** A standby of another primary, an old primary rejoining, and a
+  primary started with `--wal-skip-corrupt` are each refused, and `--resync`
+  recovers each. A start without `--promote` on a standby's directory refuses.
+
+## Later
+
+- **The `replaced` state.** A primary given its standby's address asks it at
+  startup whether it has been promoted, and if so refuses to serve (`/status`:
+  503 `replaced`). A backstop for fencing, not a substitute.
+- **Synchronous mode**: answer a put only once the standby has it. Nothing
+  acknowledged is lost, and each put costs a round trip.
+- **TLS with pinned keys** (`docs/future/tls-key-pinning.md`), for a link off
+  a trusted network. Tailscale already encrypts one.
+- **Automatic failover**: a lease, with a third machine to break ties, as
+  Patroni does.
+- **Replay on the standby**, if a start turns out too slow.
+
+## Open questions
+
+1. **A flag or a subcommand?** `tuber server --follow` (above) keeps one image,
+   one set of flags and `/status` on the same port, and promotion is a change
+   of flag. A `tuber mirror` subcommand would keep the receiver out of the
+   server's code.
+2. **How to promote?** A restart with `--promote` (above) adds no new way in.
+   A signal, or a `POST` to the metrics port, would avoid editing the
+   standby's configuration in an emergency, but anything that can reach that
+   port could then promote it.
+3. **How often to run the check start**, and where its scratch copy goes.
+4. **A directory id?** Without one, a standby pointed at the wrong primary is
+   refused only where their segment numbers overlap. Otherwise it quietly
+   becomes a copy of that primary, unpromotable until it's done. A random id
+   written once beside `lock`, and checked in the handshake, would refuse it.
+   I'd leave it out until it's needed: the operator names the primary, and
+   nothing is lost on the primary's side.
