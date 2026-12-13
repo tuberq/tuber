@@ -20,7 +20,8 @@ primary does, and the standby copies the result.
 
 To begin with:
 
-- one standby per primary;
+- one standby per primary (more, and standbys of standbys, can come later:
+  below);
 - the primary answers clients without waiting for the standby (asynchronous);
 - a person decides to fail over and runs one command;
 - the standby serves no jobs and no stats, only `/status`.
@@ -126,6 +127,27 @@ a segment the primary has since removed, or send one whole that was created
 and removed between two manifests. So within one connection the standby gets
 every segment, in order, never part of one. When the standby disconnects, the
 sender lets go of the handles, and the disk space they held.
+
+**A standby can't fill the primary's disk.** A removed segment the sender
+still holds keeps its space, and `--max-storage-bytes` doesn't count it: the
+stores stop counting a segment when they remove it. A standby that falls far
+behind, or hangs without disconnecting, would keep every segment removed
+since, until the disk filled and the primary stopped (exit 74). So the sender
+drops a standby when either:
+
+- **the removed segments it holds pass a cap**: `--mirror-max-held` (a
+  proposed name), 1 GiB by default, sixteen TOAST segments. Leave that much
+  disk free beyond `--max-storage-bytes`.
+- **it hears nothing from the standby for 30 seconds.** The receiver sends an
+  acknowledgement or a keepalive at least once a second, mid-apply too. A
+  connection to a standby whose process has hung would otherwise never fail:
+  its kernel keeps answering that its buffer is full, and the sender waits.
+
+Dropping a standby lets go of its handles. The primary logs a warning and
+counts the drop in `/metrics`. The standby reconnects as after an outage
+(below), and can't be promoted until it has caught up. PostgreSQL added
+`max_slot_wal_keep_size` (version 13) for the same reason: a replication slot
+could keep WAL until the primary's disk filled.
 
 ## How the standby applies a manifest
 
@@ -240,14 +262,16 @@ The mirror copies only segments, `binlog.*` and `toast/body.*`: not `lock`,
 ## On the primary
 
 `--replication-listen <addr>`, the flag the record stream used, stays hidden
-while this is experimental. It takes one standby at a time.
+while this is experimental. It takes one standby at a time (more later:
+below).
 
 The primary's `/status` stays 200 `primary`, and gains a `mirror` object:
-whether a standby is connected, the last manifest it acknowledged, and its
-lag: how long ago the primary published the oldest manifest the standby
-hasn't acknowledged, or zero if none. That is measured on the primary's clock
-alone. `/metrics` has the same as gauges. The
-standby's state never changes the primary's `/status` code.
+whether a standby is connected, the last manifest it acknowledged, the bytes
+of removed segments its sender holds, and its lag: how long ago the primary
+published the oldest manifest the standby hasn't acknowledged, or zero if
+none. That is measured on the primary's clock alone. `/metrics` has the same
+as gauges, and counts the standbys dropped. The standby's state never changes
+the primary's `/status` code.
 
 ## Failover
 
@@ -308,6 +332,48 @@ whose jobs it holds. A tick the old primary fired but hadn't sent fires again.
 Its jobs from the old primary were lost with everything else not sent, unless
 a worker had already run them, in which case the tick runs twice.
 
+## More standbys, and standbys of standbys
+
+Neither is in the first build, and nothing above rules either out.
+PostgreSQL has both: several senders per primary, and cascading replication
+since 9.2.
+
+**More than one standby.** Each gets its own sender, with its own handles, cap
+and timeout. The engine publishes each manifest once and every sender reads
+it, so the primary still waits for none of them, and a slow standby is dropped
+without touching the others. What changes:
+
+- **`/status`'s `mirror` object** becomes a list, one entry per standby.
+- **Failover promotes the standby furthest ahead**, then restarts the others
+  with `--follow <new primary>`. Each of them holds the start of the promoted
+  one's files, so it joins as after an outage, without `--resync`: a promote
+  start on a whole manifest cuts nothing (the WAL ends on a record boundary at
+  every fsync, and TOAST reaches past every `ToastMark`), and only adds
+  segments after. A standby ahead of the one promoted holds records the new
+  primary never had, so it's refused and needs `--resync`.
+- **A standby's `/status` says how far it has applied** as a WAL position,
+  segment and offset, which compares across standbys.
+- **Point the others at the new primary soon.** One still following the old
+  primary would follow it again if it came back.
+
+**Standbys of standbys.** A standby's directory is a crash image each time it
+finishes an apply, and the manifest it just applied describes its files
+exactly. So, given `--replication-listen`, its receiver can publish that
+manifest to a sender of its own, as the engine does on the primary, opening
+each segment as it creates it. The sender is the same code. It publishes
+nothing while catching up after an outage, until that apply's removals are
+done.
+
+With primary → A → B:
+
+- **Losing the primary** means promoting A, and B is already following it.
+- **Losing A** means pointing B at the primary, which it joins as after an
+  outage.
+- **B is a link further behind**, so it's never the one to promote while A is
+  there.
+- **The primary sends once**, however many hang off A. That's what it's for
+  when the standbys are far away; one nearby standby doesn't need it.
+
 ## Code
 
 **tuber's side (MIT).**
@@ -340,7 +406,9 @@ generation in the segment header, and `Wal::promote`, stay.
 - **Link and receiver failures.** Drop the link mid-segment and mid-manifest,
   kill the receiver at each step of an apply, and fail its writes and fsyncs.
   Keep the standby away through WAL GC and TOAST compaction, then reconnect
-  it.
+  it. Stop the receiver (SIGSTOP), and hold it back past the cap: each time
+  the primary drops it, its disk use comes back down, and the standby catches
+  up once it's let go.
 - **Real binaries**, as `tests/sigkill.rs` does: SIGKILL the primary under
   load, promote the standby, and check that its jobs are a prefix of what the
   primary answered, within the lag.
