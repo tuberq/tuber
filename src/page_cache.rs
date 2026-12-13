@@ -1,0 +1,79 @@
+//! A start reads its segments from the disk, not from the page cache.
+//!
+//! After a failed writeback, Linux keeps the pages it couldn't write and
+//! marks them clean. A process restarted without a reboot then reads data
+//! that never reached the disk. A server that exits 74 after a failed fsync
+//! is restarted in exactly that way, by its supervisor. Its start would
+//! trust WAL records and TOAST bodies that aren't on the disk, append after
+//! them, and leave a hole for the next reboot to find. In a TOAST segment
+//! the hole comes before the recovery point. In the WAL it lands in what is
+//! by then an older segment. Either way the start after the reboot refuses
+//! to run, and starting past the hole loses everything written after it
+//! (`docs/wal-format.md`, "Starting after a failed write"). So before a
+//! start reads a segment, [`drop_cached`] makes the cache match the disk.
+
+use std::io;
+use std::path::Path;
+
+/// Write out, then drop from the page cache, every file in `dir` whose name
+/// starts with `prefix` (`""` for every file), so the next read of them
+/// comes from the disk.
+///
+/// - The fsync writes out pages still waiting for the disk.
+///   `POSIX_FADV_DONTNEED` drops only pages already written, and for the
+///   rest only starts the write. A sealed segment whose write then failed
+///   would never be fsynced again, so nothing would report it. The fsync
+///   also reports, once, a failed write that no one has been told about,
+///   for example one the previous process died before syncing. That start
+///   refuses. The next start, the error having been reported, reads what
+///   the disk has.
+/// - `POSIX_FADV_DONTNEED` then drops the file's pages, including those a
+///   failed writeback left marked clean. A filesystem that refuses the
+///   advice gets a warning, not a refusal.
+///
+/// A missing `dir` is fine: it's a first start. The call does nothing
+/// outside Linux, which is where the failed writeback has been seen;
+/// macOS has no `posix_fadvise`.
+pub fn drop_cached(dir: &Path, prefix: &str) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::fs::{self, File};
+        use std::os::fd::AsRawFd;
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        for entry in entries {
+            let entry = entry?;
+            if !entry.file_type()?.is_file()
+                || !entry.file_name().to_string_lossy().starts_with(prefix)
+            {
+                continue;
+            }
+            let path = entry.path();
+            let context = |what: &str, e: io::Error| {
+                io::Error::new(e.kind(), format!("{what} {}: {e}", path.display()))
+            };
+            let file = File::open(&path).map_err(|e| context("opening", e))?;
+            file.sync_all().map_err(|e| context("fsync", e))?;
+            // SAFETY: `file` is open for the duration of the call.
+            let rc =
+                unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+            if rc != 0 {
+                // The fsync, not this, is what says the disk is failing.
+                // A filesystem that won't take the advice is read as before.
+                tracing::warn!(
+                    "{}; reading it through the page cache",
+                    context(
+                        "dropping the cached pages of",
+                        io::Error::from_raw_os_error(rc)
+                    )
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (dir, prefix);
+    Ok(())
+}

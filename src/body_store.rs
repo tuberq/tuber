@@ -374,6 +374,9 @@ impl BodyStore {
         progress: &Progress,
     ) -> Result<Self, BodyStoreError> {
         fs::create_dir_all(dir)?;
+        // Read the segments from the disk, not from pages a failed write left
+        // in the cache.
+        crate::page_cache::drop_cached(dir, TOAST_FILE_PREFIX)?;
 
         let mut seqs: Vec<u64> = Vec::new();
         for entry in fs::read_dir(dir)? {
