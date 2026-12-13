@@ -272,6 +272,38 @@ The mirror copies only segments, `binlog.*` and `toast/body.*`: not `lock`,
 while this is experimental. It takes one standby at a time (more later:
 below).
 
+**The link starts as an HTTP request.** The standby opens it with
+
+```
+GET /mirror HTTP/1.1
+Host: primary.example.com
+Connection: Upgrade
+Upgrade: tuber-mirror
+```
+
+and the primary answers `101 Switching Protocols`. From then on both sides
+send the mirror's binary frames on the same socket, as a client's upgraded
+connection becomes the line protocol (`docs/auth.md`). The frames don't depend
+on it. It's there so the link comes in through tuber's HTTP front, as clients
+will:
+
+- **TLS** comes from a proxy in front, such as Caddy: `--follow
+  https://primary.example.com` speaks TLS to it, as tuber's client will, and
+  a bare `primary:11310` doesn't. tuber's server does none itself. Tailscale
+  already encrypts a link.
+- **Authentication** comes when tuber's HTTP front has it: following becomes a
+  permission a group grants, as with clients' commands, and promoting by a
+  `POST` can sit beside it (Later). Until then, anything that can reach the
+  port can follow, and read every job, so keep it on a trusted network.
+
+A refused upgrade (`401`, `403`) is the standby's configuration, not an
+outage: it logs an error, reports it in `/status`, and tries again slowly. A
+proxy's reload may close upgraded connections, as Caddy's does by default;
+the standby reconnects as after an outage. Each side hands the reader that
+read the headers, buffer and all, to the frames: a new one would lose the
+bytes that arrived with the headers. Whether the link keeps its own listener
+once tuber has an HTTP front, or shares the clients', is for that design.
+
 Every server reports its generation, the highest in its WAL's segment
 headers: `generation` in `/status`, `binlog-generation` in `stats`, and
 `tuber_binlog_generation` in `/metrics` (Split brain, below).
@@ -442,7 +474,8 @@ With primary → A → B:
 - The generation in `/status`, `stats` and `/metrics`, which needs no
   standby, so it can go first.
 
-**`ee/` (BUSL).** The sender, the receiver and the wire format.
+**`ee/` (BUSL).** The sender, the receiver, the wire format, and the HTTP
+upgrade that opens the link.
 
 **What goes.** The record stream: `ee/replication/` as it is (sender, ship,
 wire, follower), its tests, and the `WalObserver` tap in `src/wal.rs`. The
@@ -493,13 +526,13 @@ generation in the segment header, and `Wal::promote`, stay.
 - **Clients check the generation** (Split brain, above).
 - **Synchronous mode**: answer a put only once the standby has it. Nothing
   acknowledged is lost, and each put costs a round trip.
-- **TLS with pinned keys** (`docs/future/tls-key-pinning.md`), for a link off
-  a trusted network. Tailscale already encrypts one.
+- **Authentication on the link**, once tuber's HTTP front has it
+  (On the primary, above).
 - **The lease** (Split brain, above), as Patroni does, and with it
   **automatic failover**.
-- **Promoting by a command**, such as a `POST`, once the link has
-  authentication. Until then, anything that could reach the port could
-  promote.
+- **Promoting by a command**, a `POST` through the same HTTP front, allowed
+  to a group, once it has authentication. Until then, anything that could
+  reach the port could promote.
 - **Replay on the standby**, if a start turns out too slow.
 
 ## Decisions
@@ -522,3 +555,6 @@ Settled 2026-12-13:
    random id written once beside `lock`, and checked in the handshake, would
    refuse it. It can wait: the operator names the primary, and nothing is lost
    on the primary's side.
+5. **The link is an HTTP upgrade**, so it gets TLS from a proxy now, and
+   authentication, with permissions by group, when tuber's HTTP front does
+   (On the primary, above). A raw TCP link would have needed its own of each.
