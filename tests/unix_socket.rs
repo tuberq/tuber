@@ -371,30 +371,36 @@ fn the_log_says_where_it_listens_and_which_flags_it_ignores() {
 #[test]
 fn metrics_are_served_for_a_unix_socket_server() {
     let (_dir, socket) = socket_dir();
-    // Free now, though another process could take it before the server does.
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .unwrap()
-        .port();
-    let _server = Server::start(&socket, &["--metrics-port", &port.to_string()]);
+    let listen = format!("unix:{}", socket.display());
+    // Port 0, so the system picks a port no other test can have; the log
+    // says which. A port found free beforehand could be taken in between.
+    let args = ["server", "-V", "-l", &listen, "--metrics-port", "0"];
+    let mut child = tuber(socket.parent().unwrap(), &args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let port: u16 = lines
+        .by_ref()
+        .map_while(Result::ok)
+        .find_map(|line| {
+            let (_, rest) = line.split_once("metrics endpoint on 127.0.0.1:")?;
+            rest.split('/').next()?.parse().ok()
+        })
+        .expect("the server never said where its metrics port is");
+    // Keep the pipe drained so the server never blocks on a log line.
+    std::thread::spawn(move || lines.for_each(drop));
+    let _server = Server(child);
+    // `/metrics` is a 503 until the queue listens.
+    assert!(eventually(|| answers(&socket)), "nothing answers");
 
-    let scrape = || -> std::io::Result<String> {
-        let mut conn = std::net::TcpStream::connect(("127.0.0.1", port))?;
-        conn.set_read_timeout(Some(Duration::from_secs(5)))?;
-        conn.write_all(b"GET /metrics HTTP/1.1\r\nHost: t\r\n\r\n")?;
-        let mut reply = String::new();
-        conn.read_to_string(&mut reply)?;
-        Ok(reply)
-    };
-    let mut reply = scrape();
-    for _ in 0..100 {
-        if reply.is_ok() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-        reply = scrape();
-    }
-    let reply = reply.unwrap();
+    let mut conn = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    conn.write_all(b"GET /metrics HTTP/1.1\r\nHost: t\r\n\r\n")
+        .unwrap();
+    let mut reply = String::new();
+    conn.read_to_string(&mut reply).unwrap();
     assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
     assert!(reply.contains("tuber_tcp_keepalive_seconds 0"), "{reply}");
 }
