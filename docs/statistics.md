@@ -128,7 +128,6 @@ Only meaningful when persistence is enabled with `-b`:
 | Field | Description |
 |---|---|
 | `binlog-enabled` | `true` while the WAL is persisting jobs, `false` without `-b`. Exported as `tuber_binlog_enabled` (1/0). |
-| `binlog-failed` | Always `false` from a server: one whose WAL write or fsync fails exits with status 74 ([why](../README.md#when-the-disk-fails)), where it used to go on refusing puts with this `true`. Exported as `tuber_binlog_failed` (1/0). |
 | `binlog-oldest-index` | Oldest WAL segment number |
 | `binlog-current-index` | Current WAL segment number |
 | `binlog-max-size` | Maximum WAL file size |

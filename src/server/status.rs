@@ -41,7 +41,6 @@ enum Phase {
 /// What the engine says of itself.
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct Health {
-    pub(super) binlog_failed: bool,
     pub(super) draining: bool,
     /// How much of `--max-jobs-size` is used, as [`percent`]. `None` when
     /// there's no limit.
@@ -132,9 +131,7 @@ impl Report {
     /// state or its code: its workers still need it, to empty it, and a
     /// restart wouldn't.
     fn of(health: Health) -> Self {
-        let mut report = if health.binlog_failed {
-            Self::new(BROKEN, "binlog-failed")
-        } else if health.draining {
+        let mut report = if health.draining {
             Self::new(NOT_SERVING, "draining")
         } else {
             Self::new(SERVING, "primary")
@@ -341,27 +338,6 @@ mod tests {
         }
         assert_eq!(count.total(199), 15);
         assert_eq!(count.0.len(), 15);
-    }
-
-    #[tokio::test]
-    async fn a_failed_wal_matters_more_than_draining() {
-        let status = Status::default();
-        let (tx, mut rx) = mpsc::channel(8);
-        status.serving(&tx);
-        tokio::spawn(async move {
-            while let Some(msg) = rx.recv().await {
-                if let EnginePayload::Health { reply_tx } = msg.payload {
-                    let _ = reply_tx.send(Health {
-                        binlog_failed: true,
-                        draining: true,
-                        ..Default::default()
-                    });
-                }
-            }
-        });
-        let report = status.report().await;
-        assert_eq!(report.code, 500);
-        assert!(report.json.contains(r#""state":"binlog-failed""#));
     }
 
     #[tokio::test]

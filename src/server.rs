@@ -929,7 +929,6 @@ impl ServerState {
 
     fn health(&self) -> Health {
         Health {
-            binlog_failed: self.wal_failed,
             draining: self.drain_mode,
             memory_percent: self
                 .max_job_bytes
@@ -3849,7 +3848,6 @@ impl ServerState {
              binlog-records-written: 0\n\
              binlog-max-size: {}\n\
              binlog-enabled: {}\n\
-             binlog-failed: {}\n\
              binlog-file-count: {}\n\
              binlog-total-bytes: {}\n\
              binlog-generation: {}\n\
@@ -3953,7 +3951,6 @@ impl ServerState {
             self.wal.as_ref().map(|w| w.records_migrated()).unwrap_or(0),
             binlog_max_size,
             if self.wal.is_some() { "true" } else { "false" },
-            self.wal_failed,
             binlog_file_count,
             binlog_total_bytes,
             self.wal.as_ref().map(|wal| wal.generation()).unwrap_or(0),
