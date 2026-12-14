@@ -112,8 +112,20 @@ fn validate_token(kind: &str, s: &str) -> io::Result<()> {
 }
 
 impl TuberClient {
-    /// Connect to `addr`: `host:port`, or `unix:<path>`.
+    /// Connect to `addr`: `host:port`, `unix:<path>`, or
+    /// `http://host[:port][/path]`, a server's `--http-port` or a proxy in
+    /// front of one, where it asks to upgrade to tuber first.
     pub async fn connect(addr: &str) -> io::Result<Self> {
+        if let Some(http) = net::http_addr(addr) {
+            let http = http?;
+            let stream = TcpStream::connect(&http.connect).await?;
+            stream.set_nodelay(true)?;
+            let (reader, writer) = stream.into_split();
+            let mut reader = BufReader::new(Box::new(reader) as Reader);
+            let mut writer: Writer = Box::new(writer);
+            crate::http::request_upgrade(&mut reader, &mut writer, &http.host, &http.path).await?;
+            return Ok(Self { reader, writer });
+        }
         let (reader, writer): (Reader, Writer) = match net::unix_path(addr) {
             Some(path) => {
                 let (reader, writer) = net::connect_unix(path).await?.into_split();
@@ -483,13 +495,13 @@ pub fn parse_yaml_list(yaml: &str) -> Vec<String> {
 /// first. `TUBER_URL` is what the Ruby gem reads, `TUBER_ADDR` what
 /// tuber-cli/tuber-tui read before they adopted `TUBER_URL`, and
 /// `BEANSTALKD_URL` the beanstalkd convention. Despite the names, each holds a
-/// bare `[host][:port]` or `unix:<path>`, not a URL.
+/// bare `[host][:port]` or `unix:<path>`, or else an `http://` URL.
 pub const ADDR_ENV_VARS: [&str; 3] = ["TUBER_URL", "TUBER_ADDR", "BEANSTALKD_URL"];
 
 /// The address a client subcommand dials: `flag` if given, else the first
 /// non-empty var in [`ADDR_ENV_VARS`] (looked up through `env`), else
 /// `localhost:11300`. Accepts `host:port`, `host` (port 11300), or `:port`
-/// (localhost), as tuber-cli does, or `unix:<path>`.
+/// (localhost), as tuber-cli does, or `unix:<path>` or `http://...`.
 pub fn resolve_addr(flag: Option<&str>, env: impl Fn(&str) -> Option<String>) -> String {
     let given = flag.map(str::to_string).or_else(|| {
         ADDR_ENV_VARS
@@ -502,7 +514,7 @@ pub fn resolve_addr(flag: Option<&str>, env: impl Fn(&str) -> Option<String>) ->
     } else if let Some(port) = given.strip_prefix(':') {
         format!("localhost:{port}")
     } else if given.contains(':') {
-        // `host:port` or `unix:<path>`.
+        // `host:port`, `unix:<path>` or `http://...`.
         given.to_string()
     } else {
         format!("{given}:11300")
@@ -541,6 +553,14 @@ mod tests {
         }
         let url = env(&[("TUBER_URL", "unix:tmp/tuber.sock")]);
         assert_eq!(resolve_addr(None, &url), "unix:tmp/tuber.sock");
+    }
+
+    #[test]
+    fn resolve_addr_leaves_an_http_url_as_it_is() {
+        let none = env(&[]);
+        for addr in ["http://q.example.com", "http://q:11301/tuber"] {
+            assert_eq!(resolve_addr(Some(addr), &none), addr);
+        }
     }
 
     #[test]

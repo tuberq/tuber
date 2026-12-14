@@ -182,6 +182,15 @@ impl Status {
         *self.phase.lock().unwrap() = Phase::Stopping;
     }
 
+    /// The engine, while the server serves, for a connection from the HTTP
+    /// front: `None` while it starts or stops, or once the engine is gone.
+    pub(super) fn engine(&self) -> Option<mpsc::Sender<EngineMsg>> {
+        match &*self.phase.lock().unwrap() {
+            Phase::Serving(engine) => engine.upgrade(),
+            Phase::Starting | Phase::Stopping => None,
+        }
+    }
+
     pub async fn report(&self) -> Report {
         let engine = match &*self.phase.lock().unwrap() {
             Phase::Starting => return Report::starting(self.progress.get()),
@@ -229,6 +238,18 @@ mod tests {
                 r#"{"state":"starting","step":"restoring jobs"}"#,
             ]
         );
+    }
+
+    /// The HTTP front gets the engine only while the server serves.
+    #[test]
+    fn the_engine_is_lent_only_while_serving() {
+        let status = Status::default();
+        assert!(status.engine().is_none(), "starting");
+        let (tx, _rx) = mpsc::channel(1);
+        status.serving(&tx);
+        assert!(status.engine().is_some(), "serving");
+        status.stopping();
+        assert!(status.engine().is_none(), "stopping");
     }
 
     #[tokio::test]

@@ -279,6 +279,17 @@ pub struct ServerArgs {
     #[arg(long, env = "TUBER_METRICS_LISTEN")]
     pub metrics_listen: Option<String>,
 
+    /// Let clients connect over HTTP on this port: a GET /tuber that
+    /// upgrades to the protocol, for a proxy in front to add TLS to
+    #[arg(long, env = "TUBER_HTTP_PORT")]
+    pub http_port: Option<u16>,
+
+    /// Address the --http-port listens on [default: the -l address, or
+    /// 127.0.0.1 if that's a Unix socket]. Can be unix:<path>, which needs
+    /// no --http-port.
+    #[arg(long, env = "TUBER_HTTP_LISTEN")]
+    pub http_listen: Option<String>,
+
     /// Instance name
     #[arg(long, env = "TUBER_NAME", value_parser = parse_name)]
     pub name: Option<String>,
@@ -330,8 +341,9 @@ enum Commands {
         #[arg(long)]
         rate: Option<String>,
 
-        /// Server address: [host][:port] or unix:<path> [default:
-        /// $TUBER_URL, $TUBER_ADDR, $BEANSTALKD_URL, then localhost:11300]
+        /// Server address: [host][:port], unix:<path> or
+        /// http://host[:port][/path] [default: $TUBER_URL, $TUBER_ADDR,
+        /// $BEANSTALKD_URL, then localhost:11300]
         #[arg(short = 'a', long)]
         addr: Option<String>,
     },
@@ -342,16 +354,18 @@ enum Commands {
         #[arg(short = 't', long)]
         tube: Option<String>,
 
-        /// Server address: [host][:port] or unix:<path> [default:
-        /// $TUBER_URL, $TUBER_ADDR, $BEANSTALKD_URL, then localhost:11300]
+        /// Server address: [host][:port], unix:<path> or
+        /// http://host[:port][/path] [default: $TUBER_URL, $TUBER_ADDR,
+        /// $BEANSTALKD_URL, then localhost:11300]
         #[arg(short = 'a', long)]
         addr: Option<String>,
     },
 
     /// List all tubes with job counts
     Tubes {
-        /// Server address: [host][:port] or unix:<path> [default:
-        /// $TUBER_URL, $TUBER_ADDR, $BEANSTALKD_URL, then localhost:11300]
+        /// Server address: [host][:port], unix:<path> or
+        /// http://host[:port][/path] [default: $TUBER_URL, $TUBER_ADDR,
+        /// $BEANSTALKD_URL, then localhost:11300]
         #[arg(short = 'a', long)]
         addr: Option<String>,
     },
@@ -362,8 +376,9 @@ enum Commands {
         #[arg(short = 'o', long)]
         owner: Option<String>,
 
-        /// Server address: [host][:port] or unix:<path> [default:
-        /// $TUBER_URL, $TUBER_ADDR, $BEANSTALKD_URL, then localhost:11300]
+        /// Server address: [host][:port], unix:<path> or
+        /// http://host[:port][/path] [default: $TUBER_URL, $TUBER_ADDR,
+        /// $BEANSTALKD_URL, then localhost:11300]
         #[arg(short = 'a', long)]
         addr: Option<String>,
     },
@@ -384,8 +399,9 @@ enum Commands {
         #[arg(short = 'j', long, default_value_t = 1)]
         parallel: usize,
 
-        /// Server address: [host][:port] or unix:<path> [default:
-        /// $TUBER_URL, $TUBER_ADDR, $BEANSTALKD_URL, then localhost:11300]
+        /// Server address: [host][:port], unix:<path> or
+        /// http://host[:port][/path] [default: $TUBER_URL, $TUBER_ADDR,
+        /// $BEANSTALKD_URL, then localhost:11300]
         #[arg(short = 'a', long)]
         addr: Option<String>,
     },
@@ -491,6 +507,8 @@ fn server_config(args: ServerArgs, server: &ArgMatches) -> ServerConfig {
         verbose: _,
         metrics_port,
         metrics_listen,
+        http_port,
+        http_listen,
         name,
     } = args;
 
@@ -562,6 +580,8 @@ fn server_config(args: ServerArgs, server: &ArgMatches) -> ServerConfig {
         },
         metrics_port,
         metrics_listen,
+        http_port,
+        http_listen,
         name,
         max_connections,
         // 0 means disabled, matching the other 0-is-no-limit knobs.

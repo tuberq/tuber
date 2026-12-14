@@ -3,6 +3,13 @@
 beanstalkd uses a text-based protocol over TCP. Commands and responses are
 terminated by `\r\n`. Job bodies are raw bytes of the declared length.
 
+A tuber started with `--http-port` also takes it over HTTP. The client sends
+`GET /tuber HTTP/1.1` with `Connection: Upgrade` and `Upgrade: tuber`, and
+after the server's `101 Switching Protocols` the connection carries the same
+commands and replies, from the byte after the response's blank line. Anything
+the client sends hard behind its request, such as a first command, is read as
+the protocol. See the README's [HTTP](../README.md#http).
+
 ## Producer Commands
 
 ### put \<pri\> \<delay\> \<ttr\> \<bytes\> [tags...]\r\n\<body\>\r\n

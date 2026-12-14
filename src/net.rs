@@ -23,6 +23,56 @@ pub async fn connect_unix(path: &Path) -> io::Result<UnixStream> {
         .map_err(|e| io::Error::new(e.kind(), format!("unix:{}: {e}", path.display())))
 }
 
+/// An `http://` address a client dials: a server's `--http-port`, or a proxy
+/// in front of one.
+#[derive(Debug, PartialEq, Eq)]
+pub struct HttpAddr {
+    /// The `host:port` to connect to: port 80 if the address has none.
+    pub connect: String,
+    /// The host, and port if any, as given, for the `Host` header.
+    pub host: String,
+    /// Where to ask for the upgrade: [`crate::http::TUBER_PATH`], unless the
+    /// address has a path.
+    pub path: String,
+}
+
+/// The `http://` address in `addr`, or `None` if it isn't one. `https://` is
+/// refused for now: the client has no TLS.
+pub fn http_addr(addr: &str) -> Option<io::Result<HttpAddr>> {
+    if addr.starts_with("https://") {
+        return Some(Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{addr}: tuber's client can't speak TLS yet, so use http://"),
+        )));
+    }
+    let rest = addr.strip_prefix("http://")?;
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    if authority.is_empty() || authority.contains('@') {
+        return Some(Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{addr}: expected http://host[:port][/path]"),
+        )));
+    }
+    // A port follows the last colon, unless that's inside an IPv6 address's
+    // brackets.
+    let has_port = authority
+        .rfind(':')
+        .is_some_and(|i| !authority[i..].contains(']'));
+    let connect = match has_port {
+        true => authority.to_string(),
+        false => format!("{authority}:80"),
+    };
+    let path = match path {
+        "" | "/" => crate::http::TUBER_PATH,
+        path => path,
+    };
+    Some(Ok(HttpAddr {
+        connect,
+        host: authority.to_string(),
+        path: path.to_string(),
+    }))
+}
+
 /// What the server accepts connections on.
 pub enum Listener {
     Tcp(TcpListener),
@@ -183,6 +233,46 @@ fn file_id(path: &Path) -> Option<FileId> {
 mod tests {
     use super::*;
     use std::sync::Barrier;
+
+    fn http(addr: &str) -> HttpAddr {
+        http_addr(addr).unwrap().unwrap()
+    }
+
+    #[test]
+    fn an_http_address_names_where_to_connect_and_what_to_ask_for() {
+        let addr = http("http://q.example.com:8080");
+        assert_eq!(addr.connect, "q.example.com:8080");
+        assert_eq!(addr.host, "q.example.com:8080");
+        assert_eq!(addr.path, "/tuber");
+
+        let addr = http("http://q.example.com/");
+        assert_eq!(addr.connect, "q.example.com:80");
+        assert_eq!(addr.host, "q.example.com");
+        assert_eq!(addr.path, "/tuber");
+
+        assert_eq!(
+            http("http://q.example.com/queue/tuber").path,
+            "/queue/tuber"
+        );
+        assert_eq!(http("http://[::1]").connect, "[::1]:80");
+        assert_eq!(http("http://[::1]:11301").connect, "[::1]:11301");
+    }
+
+    #[test]
+    fn other_addresses_are_not_http_ones() {
+        for addr in ["localhost:11300", "unix:/run/tuber.sock", "q.example.com"] {
+            assert!(http_addr(addr).is_none(), "{addr}");
+        }
+        for addr in [
+            "https://q.example.com",
+            "http://",
+            "http:///tuber",
+            "http://u@q",
+        ] {
+            let refused = http_addr(addr).unwrap().unwrap_err();
+            assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "{addr}");
+        }
+    }
 
     /// Of several servers started at once on the socket file a killed one
     /// left, one gets it. Two could: one removed the file the other had just

@@ -5366,6 +5366,12 @@ pub struct ServerConfig {
     /// Address the metrics endpoint listens on; `None` = the `addr` one, or
     /// loopback when that's a Unix socket.
     pub metrics_listen: Option<String>,
+    /// Port of the HTTP front, where a client upgrades to the protocol
+    /// ([`crate::http`]); `None` = none, unless `http_listen` is a Unix socket.
+    pub http_port: Option<u16>,
+    /// Address the HTTP front listens on, which can be `unix:<path>`; `None` =
+    /// the `addr` one, or loopback when that's a Unix socket.
+    pub http_listen: Option<String>,
     /// Instance name, echoed in logs and `stats`.
     pub name: Option<String>,
     /// Connection ceiling; `None` derives one from the fd rlimit.
@@ -5399,6 +5405,8 @@ impl Default for ServerConfig {
             loss_policy: LossPolicy::default(),
             metrics_port: None,
             metrics_listen: None,
+            http_port: None,
+            http_listen: None,
             name: None,
             max_connections: None,
             conn_idle_timeout: None,
@@ -5444,6 +5452,8 @@ pub async fn run(config: ServerConfig) -> io::Result<()> {
         loss_policy,
         metrics_port,
         metrics_listen,
+        http_port,
+        http_listen,
         name,
         max_connections,
         conn_idle_timeout,
@@ -5452,10 +5462,16 @@ pub async fn run(config: ServerConfig) -> io::Result<()> {
         mirror,
     } = config;
     let on_unix_socket = net::unix_path(&addr).is_some();
+    let http_front = http_front_addr(&addr, http_port, http_listen.as_deref())?;
+    // Keepalive is for TCP connections, which either listener can take.
+    let takes_tcp = !on_unix_socket
+        || http_front
+            .as_ref()
+            .is_some_and(|(http_addr, _)| net::unix_path(http_addr).is_none());
     let fd_budget = Arc::new(
         FdBudget::new(max_connections)
             .with_idle_timeout(conn_idle_timeout)
-            .with_tcp_keepalive(tcp_keepalive.filter(|_| !on_unix_socket)),
+            .with_tcp_keepalive(tcp_keepalive.filter(|_| takes_tcp)),
     );
     let status = Arc::new(Status::default());
     let mut metrics_addr = None;
@@ -5473,6 +5489,25 @@ pub async fn run(config: ServerConfig) -> io::Result<()> {
             }
             Err(e) => tracing::error!("metrics server can't listen on {listen}:{mp}: {e}"),
         }
+    }
+    // Before the WAL is read too, so its `/status` can say that's what's
+    // happening; `/tuber` is refused until the server serves. Unlike the
+    // metrics port, one that can't listen stops the start: clients connect
+    // there.
+    let mut http_front_task = None;
+    let mut http_front_at = None;
+    if let Some((http_addr, http_port)) = &http_front {
+        let listener = Listener::bind(http_addr, *http_port).await?;
+        http_front_at = Some(match &listener {
+            Listener::Tcp(l) => l.local_addr()?.to_string(),
+            Listener::Unix(_) => http_addr.clone(),
+        });
+        let front = HttpFront {
+            status: Arc::clone(&status),
+            fd_budget: Arc::clone(&fd_budget),
+            max_job_size,
+        };
+        http_front_task = Some(tokio::spawn(serve_http_front(listener, Arc::new(front))));
     }
 
     let mut state = build_state(StateConfig {
@@ -5522,7 +5557,7 @@ pub async fn run(config: ServerConfig) -> io::Result<()> {
     // deliberate choice.
     match fd_budget.tcp_keepalive() {
         Some(d) => opts.push_str(&format!(" tcp-keepalive={}s", d.as_secs())),
-        None if on_unix_socket => {}
+        None if !takes_tcp => {}
         None => opts.push_str(" tcp-keepalive=off"),
     }
     // Always logged too, as both are on by default.
@@ -5541,6 +5576,9 @@ pub async fn run(config: ServerConfig) -> io::Result<()> {
     }
     if let Some(metrics_addr) = metrics_addr {
         opts.push_str(&format!(" metrics={metrics_addr}"));
+    }
+    if let Some(at) = &http_front_at {
+        opts.push_str(&format!(" http={at}"));
     }
     // Where `/metrics` dials this server.
     status.set_queue_addr(match &listener {
@@ -5565,7 +5603,133 @@ pub async fn run(config: ServerConfig) -> io::Result<()> {
         );
     }
 
-    serve(listener, state, max_job_size).await
+    let served = serve(listener, state, max_job_size).await;
+    // Answering `stopping` until here. Closed and awaited, so a Unix socket's
+    // file is removed before the process exits.
+    if let Some(task) = http_front_task {
+        task.abort();
+        let _ = task.await;
+    }
+    served
+}
+
+/// Where the HTTP front listens, if anywhere: `listen`, which can be a
+/// `unix:<path>`, or else the queue's address, or loopback if that's a Unix
+/// socket, at `port`. A TCP address needs the port.
+fn http_front_addr(
+    queue_addr: &str,
+    port: Option<u16>,
+    listen: Option<&str>,
+) -> io::Result<Option<(String, u16)>> {
+    match (listen, port) {
+        (Some(listen), _) if net::unix_path(listen).is_some() => Ok(Some((listen.to_string(), 0))),
+        (Some(listen), Some(port)) => Ok(Some((listen.to_string(), port))),
+        (Some(listen), None) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("--http-listen {listen} needs an --http-port, unless it's a unix: socket"),
+        )),
+        (None, Some(port)) => {
+            let host = match net::unix_path(queue_addr) {
+                Some(_) => "127.0.0.1",
+                None => queue_addr,
+            };
+            Ok(Some((host.to_string(), port)))
+        }
+        (None, None) => Ok(None),
+    }
+}
+
+/// What the HTTP front needs of the server. It runs from before the WAL is
+/// read, so it has no engine of its own: it asks `status` for it, which has
+/// one only while the server serves.
+struct HttpFront {
+    status: Arc<Status>,
+    fd_budget: Arc<FdBudget>,
+    max_job_size: u32,
+}
+
+/// Accept connections on the HTTP front ([`crate::http`]), until aborted.
+/// They count toward the same connection ceiling as the queue's.
+async fn serve_http_front(listener: Listener, front: Arc<HttpFront>) {
+    let mut last_refuse_warn: Option<std::time::Instant> = None;
+    loop {
+        let conn = match listener.accept().await {
+            Ok(conn) => conn,
+            // Such as being out of file descriptors, which passes. Giving up
+            // would leave the front closed for good.
+            Err(e) => {
+                tracing::warn!("the HTTP front can't accept a connection: {e}");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        };
+        if !front.fd_budget.try_acquire() {
+            if last_refuse_warn.is_none_or(|t| t.elapsed() >= ACCEPT_WARN_INTERVAL) {
+                last_refuse_warn = Some(std::time::Instant::now());
+                tracing::warn!(
+                    peer = %conn,
+                    max = front.fd_budget.max_connections().unwrap_or(0),
+                    "HTTP connection refused: at the connection ceiling",
+                );
+            }
+            continue;
+        }
+        if let Conn::Tcp(socket, peer) = &conn {
+            let _ = socket.set_nodelay(true);
+            if let Some(idle) = front.fd_budget.tcp_keepalive()
+                && let Err(e) = set_tcp_keepalive(socket, idle)
+            {
+                tracing::debug!(peer = %peer, "could not enable TCP keepalive: {e}");
+            }
+        }
+        let front = Arc::clone(&front);
+        tokio::spawn(async move {
+            match conn {
+                Conn::Tcp(socket, _) => {
+                    let (reader, writer) = socket.into_split();
+                    http_connection(reader, writer, &front).await;
+                }
+                Conn::Unix(socket) => {
+                    let (reader, writer) = socket.into_split();
+                    http_connection(reader, writer, &front).await;
+                }
+            }
+            front.fd_budget.release();
+        });
+    }
+}
+
+/// One connection on the HTTP front: an upgrade to the protocol while the
+/// server serves (`503` while it starts or stops), or `/status` or
+/// `/metrics`, answered as the metrics port does. The reader that read the
+/// upgrade goes on to the protocol, with what's in its buffer.
+async fn http_connection<R, W>(reader: R, mut writer: W, front: &HttpFront)
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut reader = BufReader::new(reader);
+    match crate::http::accept(&mut reader, &mut writer).await {
+        crate::http::Request::Tuber => {
+            let Some(engine_tx) = front.status.engine() else {
+                let refused = crate::http::unavailable();
+                let _ = writer.write_all(refused.as_bytes()).await;
+                return;
+            };
+            if crate::http::switch(&mut writer).await.is_ok() {
+                let idle_timeout = front.fd_budget.idle_timeout();
+                handle_connection(reader, writer, engine_tx, front.max_job_size, idle_timeout)
+                    .await;
+            }
+        }
+        crate::http::Request::Other(request_line) => {
+            let answered = crate::metrics::respond(&request_line, &front.status, &mut writer);
+            if let Err(e) = answered.await {
+                tracing::debug!("HTTP request error: {e}");
+            }
+        }
+        crate::http::Request::Done => {}
+    }
 }
 
 /// Run the server with a pre-bound listener. Used by tests and benches that
@@ -5594,6 +5758,26 @@ pub async fn run_with_listener(
         name,
     )
     .await
+}
+
+/// Test-only: [`run_with_listener`] with no WAL, and an HTTP front on
+/// `http`, where clients upgrade to the protocol ([`crate::http`]). The front
+/// answers from the start, so `/tuber` may be a `503` until the server serves.
+pub async fn run_with_http_listener(listener: TcpListener, http: TcpListener) -> io::Result<()> {
+    let state = build_state(StateConfig {
+        max_job_size: crate::job::JOB_DATA_SIZE_LIMIT_DEFAULT,
+        ..Default::default()
+    })?;
+    // Where `/metrics` dials this server, as `run` sets it.
+    let queue_addr = listener.local_addr()?.to_string();
+    state.status.set_queue_addr(queue_addr);
+    let front = HttpFront {
+        status: Arc::clone(&state.status),
+        fd_budget: Arc::clone(&state.fd_budget),
+        max_job_size: crate::job::JOB_DATA_SIZE_LIMIT_DEFAULT,
+    };
+    tokio::spawn(serve_http_front(Listener::Tcp(http), Arc::new(front)));
+    serve(listener, state, crate::job::JOB_DATA_SIZE_LIMIT_DEFAULT).await
 }
 
 /// Like [`run_with_listener`] but with explicit memory and storage budgets.
@@ -6211,10 +6395,12 @@ async fn serve(
                     match conn {
                         Conn::Tcp(socket, _) => {
                             let (reader, writer) = socket.into_split();
+                            let reader = BufReader::new(reader);
                             handle_connection(reader, writer, tx, max_job_size, idle_timeout).await;
                         }
                         Conn::Unix(socket) => {
                             let (reader, writer) = socket.into_split();
+                            let reader = BufReader::new(reader);
                             handle_connection(reader, writer, tx, max_job_size, idle_timeout).await;
                         }
                     }
@@ -6699,8 +6885,10 @@ async fn write_all_vectored<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+/// Serve the protocol on a connection. `reader` is buffered by the caller, so
+/// one from the HTTP front keeps what arrived behind its request.
 async fn handle_connection<R, W>(
-    reader: R,
+    mut reader: BufReader<R>,
     mut writer: W,
     engine_tx: mpsc::Sender<EngineMsg>,
     max_job_size: u32,
@@ -6711,7 +6899,6 @@ async fn handle_connection<R, W>(
 {
     let conn_id = NEXT_CONN_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-    let mut reader = BufReader::new(reader);
     // Read raw bytes, not a String: beanstalkd's protocol is byte-oriented, so
     // a non-UTF-8 command line must be answered with UNKNOWN_COMMAND rather than
     // dropping the connection (which a String read would do, since read_line

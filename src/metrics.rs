@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
 /// Max bytes accepted for a single request line / header line. Prevents a
@@ -108,7 +108,16 @@ async fn handle_http(socket: tokio::net::TcpStream, status: &Status) -> io::Resu
         }
     };
 
-    if let Some(head_only) = asks_for_status(&request_line) {
+    respond(&request_line, status, &mut writer).await
+}
+
+/// Answer a request for `/status` or `/metrics`, and `404` for anything else,
+/// on this port or on the HTTP front ([`crate::http`]).
+pub async fn respond<W>(request_line: &str, status: &Status, writer: &mut W) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    if let Some(head_only) = asks_for_status(request_line) {
         let report = status.report().await;
         let code = match report.code {
             200 => "200 OK",

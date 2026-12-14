@@ -120,6 +120,18 @@ async fn supervise_worker(
                     return Ok(());
                 }
                 crate::errln!("worker {worker_id}: connect failed: {e}");
+                // Refused for its credential (a 401 or 403 from an HTTP
+                // front), or an address or tube that can't work: trying again
+                // changes nothing, and ten tries over minutes would bury why.
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidInput
+                ) {
+                    return Err(io::Error::new(
+                        e.kind(),
+                        format!("worker {worker_id}: {e}; not trying again"),
+                    ));
+                }
                 failures += 1;
                 if failures >= MAX_CONSECUTIVE_FAILURES {
                     return Err(io::Error::other(format!(
