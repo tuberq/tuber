@@ -111,6 +111,11 @@ async fn supervise_worker(
                         if *shutdown_rx.borrow() {
                             return Ok(());
                         }
+                        // Connecting succeeds again each time, which resets
+                        // `failures`, so without this it would never stop.
+                        if no_use_retrying(&e) {
+                            return Err(not_again(worker_id, "session ended", e));
+                        }
                         crate::errln!("worker {worker_id}: session ended: {e}");
                     }
                 }
@@ -119,19 +124,10 @@ async fn supervise_worker(
                 if *shutdown_rx.borrow() {
                     return Ok(());
                 }
-                crate::errln!("worker {worker_id}: connect failed: {e}");
-                // Refused for its credential (a 401 or 403 from an HTTP
-                // front), or an address or tube that can't work: trying again
-                // changes nothing, and ten tries over minutes would bury why.
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidInput
-                ) {
-                    return Err(io::Error::new(
-                        e.kind(),
-                        format!("worker {worker_id}: {e}; not trying again"),
-                    ));
+                if no_use_retrying(&e) {
+                    return Err(not_again(worker_id, "connect failed", e));
                 }
+                crate::errln!("worker {worker_id}: connect failed: {e}");
                 failures += 1;
                 if failures >= MAX_CONSECUTIVE_FAILURES {
                     return Err(io::Error::other(format!(
@@ -148,6 +144,23 @@ async fn supervise_worker(
         }
         backoff = (backoff * 2).min(BACKOFF_MAX);
     }
+}
+
+/// Refused for its credential (a 401 or 403 from an HTTP front), or an
+/// address that can't work, such as one port given for the other: trying
+/// again changes nothing, and ten tries over minutes would bury why.
+fn no_use_retrying(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidInput
+    )
+}
+
+fn not_again(worker_id: usize, what: &str, e: io::Error) -> io::Error {
+    io::Error::new(
+        e.kind(),
+        format!("worker {worker_id}: {what}: {e}; not trying again"),
+    )
 }
 
 /// Connect and establish the tube subscription, validating server responses.

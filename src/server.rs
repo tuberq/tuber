@@ -5370,7 +5370,7 @@ pub struct ServerConfig {
     /// ([`crate::http`]); `None` = none, unless `http_listen` is a Unix socket.
     pub http_port: Option<u16>,
     /// Address the HTTP front listens on, which can be `unix:<path>`; `None` =
-    /// the `addr` one, or loopback when that's a Unix socket.
+    /// loopback, whatever `addr` is, as it's for a proxy in front.
     pub http_listen: Option<String>,
     /// Instance name, echoed in logs and `stats`.
     pub name: Option<String>,
@@ -5462,7 +5462,7 @@ pub async fn run(config: ServerConfig) -> io::Result<()> {
         mirror,
     } = config;
     let on_unix_socket = net::unix_path(&addr).is_some();
-    let http_front = http_front_addr(&addr, http_port, http_listen.as_deref())?;
+    let http_front = http_front_addr(http_port, http_listen.as_deref())?;
     // Keepalive is for TCP connections, which either listener can take.
     let takes_tcp = !on_unix_socket
         || http_front
@@ -5614,13 +5614,13 @@ pub async fn run(config: ServerConfig) -> io::Result<()> {
 }
 
 /// Where the HTTP front listens, if anywhere: `listen`, which can be a
-/// `unix:<path>`, or else the queue's address, or loopback if that's a Unix
-/// socket, at `port`. A TCP address needs the port.
-fn http_front_addr(
-    queue_addr: &str,
-    port: Option<u16>,
-    listen: Option<&str>,
-) -> io::Result<Option<(String, u16)>> {
+/// `unix:<path>`, or else loopback, at `port`. A TCP address needs the port.
+///
+/// Loopback whatever the queue's address, as the front is for a proxy in
+/// front, which does TLS and authentication. Once tuber takes identity
+/// headers from that proxy (`docs/auth.md`), anything that reached the front
+/// without it could write its own.
+fn http_front_addr(port: Option<u16>, listen: Option<&str>) -> io::Result<Option<(String, u16)>> {
     match (listen, port) {
         (Some(listen), _) if net::unix_path(listen).is_some() => Ok(Some((listen.to_string(), 0))),
         (Some(listen), Some(port)) => Ok(Some((listen.to_string(), port))),
@@ -5628,13 +5628,7 @@ fn http_front_addr(
             io::ErrorKind::InvalidInput,
             format!("--http-listen {listen} needs an --http-port, unless it's a unix: socket"),
         )),
-        (None, Some(port)) => {
-            let host = match net::unix_path(queue_addr) {
-                Some(_) => "127.0.0.1",
-                None => queue_addr,
-            };
-            Ok(Some((host.to_string(), port)))
-        }
+        (None, Some(port)) => Ok(Some(("127.0.0.1".to_string(), port))),
         (None, None) => Ok(None),
     }
 }
@@ -5710,7 +5704,7 @@ where
 {
     let mut reader = BufReader::new(reader);
     match crate::http::accept(&mut reader, &mut writer).await {
-        crate::http::Request::Tuber => {
+        crate::http::Request::Tuber(_) => {
             let Some(engine_tx) = front.status.engine() else {
                 let refused = crate::http::unavailable();
                 let _ = writer.write_all(refused.as_bytes()).await;
@@ -5722,8 +5716,8 @@ where
                     .await;
             }
         }
-        crate::http::Request::Other(request_line) => {
-            let answered = crate::metrics::respond(&request_line, &front.status, &mut writer);
+        crate::http::Request::Other(head) => {
+            let answered = crate::metrics::respond(&head.start, &front.status, &mut writer);
             if let Err(e) = answered.await {
                 tracing::debug!("HTTP request error: {e}");
             }

@@ -38,7 +38,7 @@ const MAX_HEADERS: usize = 100;
 pub const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A request or response head: its first line, and its headers.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Head {
     /// The request line or status line, without its line ending.
     pub start: String,
@@ -193,13 +193,18 @@ fn refusal(status: &str, extra: &str) -> String {
 
 /// What a request on the HTTP front came to.
 #[derive(Debug, PartialEq, Eq)]
+///
+/// Both requests the caller answers come with their head, headers and all:
+/// what `/mirror` will need to check its own upgrade, and both paths the
+/// identity a proxy passes in `Remote-User` and `Remote-Groups`
+/// (`docs/auth.md`, phase two).
 pub enum Request {
     /// A good upgrade to tuber on [`TUBER_PATH`], not yet answered: the
     /// caller answers it with [`switch`], or [`unavailable`] if it can't serve.
-    Tuber,
+    Tuber(Head),
     /// A request for another path, such as `/status`, for the caller to
-    /// answer: its request line.
-    Other(String),
+    /// answer.
+    Other(Head),
     /// Refused, or gone. Answered if it could be; close the connection.
     Done,
 }
@@ -213,9 +218,9 @@ where
     W: AsyncWrite + Unpin,
 {
     let refused = match read_head(reader, READ_TIMEOUT, is_request_line).await {
-        Ok(head) if path_of(&head.start) != TUBER_PATH => return Request::Other(head.start),
+        Ok(head) if path_of(&head.start) != TUBER_PATH => return Request::Other(head),
         Ok(head) => match check_upgrade(&head) {
-            Ok(()) => return Request::Tuber,
+            Ok(()) => return Request::Tuber(head),
             Err(refused) => refused,
         },
         Err(HeadError::Timeout) => refusal("408 Request Timeout", ""),
@@ -312,10 +317,16 @@ where
                 format!("http://{host}{path} didn't answer the upgrade"),
             ));
         }
+        // Most likely tuber's plain port, which answers the request's lines
+        // as commands. Trying again won't change that, so it's the address
+        // that's wrong.
         Err(HeadError::TooLarge | HeadError::Malformed) => {
             return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("http://{host}{path} didn't answer in HTTP"),
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "http://{host}{path} didn't answer in HTTP: if that's tuber's plain port, \
+                     give it as {host}, without http://"
+                ),
             ));
         }
     };
@@ -367,7 +378,10 @@ mod tests {
     #[tokio::test]
     async fn an_upgrade_to_tuber_is_left_to_the_server() {
         let (reply, came_to) = answer(UPGRADE).await;
-        assert_eq!(came_to, Request::Tuber);
+        let Request::Tuber(head) = came_to else {
+            panic!("{came_to:?}")
+        };
+        assert_eq!(head.header("host"), Some("q"));
         assert_eq!(reply, "");
     }
 
@@ -398,7 +412,8 @@ mod tests {
         client_write.write_all(&request).await.unwrap();
         let (server_read, mut server_write) = tokio::io::split(server);
         let mut reader = BufReader::new(server_read);
-        assert_eq!(accept(&mut reader, &mut server_write).await, Request::Tuber);
+        let came_to = accept(&mut reader, &mut server_write).await;
+        assert!(matches!(came_to, Request::Tuber(_)), "{came_to:?}");
         switch(&mut server_write).await.unwrap();
         let mut line = String::new();
         reader.read_line(&mut line).await.unwrap();
@@ -416,7 +431,7 @@ mod tests {
             b"GET /tuber?x=1 HTTP/1.1\r\nconnection: keep-alive, UPGRADE\r\nupgrade: tuber/2, Tuber\r\n\r\n",
         )
         .await;
-        assert_eq!(came_to, Request::Tuber);
+        assert!(matches!(came_to, Request::Tuber(_)), "{came_to:?}");
     }
 
     #[tokio::test]
@@ -448,7 +463,11 @@ mod tests {
         ] {
             let (reply, came_to) = answer(format!("{request}\r\nHost: q\r\n\r\n").as_bytes()).await;
             assert_eq!(reply, "", "{request}");
-            assert_eq!(came_to, Request::Other(request.to_string()));
+            let Request::Other(head) = came_to else {
+                panic!("{request}: {came_to:?}")
+            };
+            assert_eq!(head.start, request);
+            assert_eq!(head.header("Host"), Some("q"), "{request}");
         }
     }
 

@@ -641,7 +641,7 @@ tuber server [OPTIONS]
 | `--metrics-port` | `TUBER_METRICS_PORT` | — | Port to serve [`/metrics`](#prometheus-metrics) and [`/status`](#readiness--health-checks) on, over HTTP |
 | `--metrics-listen` | `TUBER_METRICS_LISTEN` | the `-l` address, or `127.0.0.1` if that's a Unix socket | Address `--metrics-port` listens on. Set it to keep metrics private while the queue port is public, e.g. `-l 0.0.0.0 --metrics-listen 127.0.0.1`. |
 | `--http-port` | `TUBER_HTTP_PORT` | — | Port where clients can also connect [over HTTP](#http), upgrading to the protocol |
-| `--http-listen` | `TUBER_HTTP_LISTEN` | the `-l` address, or `127.0.0.1` if that's a Unix socket | Address `--http-port` listens on, or `unix:<path>`, which needs no `--http-port` |
+| `--http-listen` | `TUBER_HTTP_LISTEN` | `127.0.0.1`, whatever `-l` is | Address `--http-port` listens on, or `unix:<path>`, which needs no `--http-port`. [Where](#http) has why. |
 | `--name` | `TUBER_NAME` | — | Instance name (shown in stats and metrics) |
 
 ```bash
@@ -714,8 +714,9 @@ stops. The queue's port still opens only once tuber can serve. Both serve the
 same queue, so clients can move to HTTP one at a time.
 
 It's there so a proxy can stand in front, for TLS and, later, authentication.
-tuber's client doesn't speak TLS yet, so for now it's plain HTTP: straight to
-tuber, or through a proxy on a private network. The proxy has to pass the
+tuber's client doesn't speak TLS yet, so for now it's plain HTTP: through a
+proxy on a private network, or straight to tuber with `--http-listen` set to an
+address clients can reach (below). The proxy has to pass the
 upgrade through. Caddy's `reverse_proxy` does; check any other, as some pass
 only websockets.
 
@@ -723,11 +724,18 @@ only websockets.
   80 and path `/tuber` unless given, the path for a proxy that puts tuber
   elsewhere. A refused upgrade is an error naming the status, as `answered 401
   Unauthorized`; `tuber work` tries again after a `503`, as after any failed
-  connection, but not after a `401` or `403`. tuber-cli, tuber-tui and the Ruby gem can't yet, and
+  connection, but not after a `401` or `403`, or when it's given one port
+  for the other: an `http://` address at the queue's port, or a plain one at
+  the HTTP port. tuber-cli, tuber-tui and the Ruby gem can't yet, and
   beanstalkd clients never will: they keep the queue's port.
-- **Where.** It listens on the `-l` address, or `127.0.0.1` if that's a Unix
-  socket. `--http-listen` sets the address, which can be a `unix:<path>` of its
-  own, for a proxy on the same machine; that needs no `--http-port`.
+- **Where.** It listens on `127.0.0.1`, whatever `-l` is, because it's for a
+  proxy in front. Once tuber takes who a client is from that proxy's headers,
+  anything that reached the port without going through the proxy could write
+  its own. `--http-listen` sets the address, which can be a `unix:<path>` of
+  its own; that needs no `--http-port`. With the proxy in another container,
+  share a socket, or use `--http-listen 0.0.0.0` on a network only the two of
+  them are on. Wherever it listens, it answers `/metrics` whatever
+  `--metrics-listen` says.
 - **Limits.** Its connections count toward `--max-connections` with the queue
   port's. A request has 10 seconds to arrive, in lines of up to 8 KiB and at
   most 100 headers.

@@ -7281,30 +7281,22 @@ fn state_times_keep_in_step_with_the_jobs() {
 /// Where `--http-port` and `--http-listen` put the HTTP front.
 #[test]
 fn the_http_front_listens_where_the_flags_say() {
-    let at = |queue, port, listen| http_front_addr(queue, port, listen).unwrap();
-    assert_eq!(at("0.0.0.0", None, None), None);
+    let at = |port, listen| http_front_addr(port, listen).unwrap();
+    assert_eq!(at(None, None), None);
+    // Loopback, not the queue's address: it's for a proxy in front.
+    assert_eq!(at(Some(8080), None), Some(("127.0.0.1".into(), 8080)));
     assert_eq!(
-        at("0.0.0.0", Some(8080), None),
-        Some(("0.0.0.0".into(), 8080))
-    );
-    // A queue on a Unix socket has no address to share: loopback, as for
-    // metrics.
-    assert_eq!(
-        at("unix:/run/q.sock", Some(8080), None),
-        Some(("127.0.0.1".into(), 8080))
-    );
-    assert_eq!(
-        at("0.0.0.0", Some(8080), Some("10.0.0.1")),
+        at(Some(8080), Some("10.0.0.1")),
         Some(("10.0.0.1".into(), 8080))
     );
     // A Unix socket needs no port, and ignores one.
     for port in [None, Some(8080)] {
         assert_eq!(
-            at("0.0.0.0", port, Some("unix:/run/h.sock")),
+            at(port, Some("unix:/run/h.sock")),
             Some(("unix:/run/h.sock".into(), 0))
         );
     }
-    let refused = http_front_addr("0.0.0.0", None, Some("10.0.0.1")).unwrap_err();
+    let refused = http_front_addr(None, Some("10.0.0.1")).unwrap_err();
     assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
 }
 

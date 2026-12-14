@@ -33,19 +33,20 @@ Two listeners, side by side:
 | Listener | Bind | Auth |
 |---|---|---|
 | `-l/-p` (11300) | trusted network only | none — as today |
-| `--upgrade-listen` | **loopback or unix socket** | trusted headers from the proxy |
+| `--http-port`, `--http-listen` | **loopback** (the default) **or unix socket** | trusted headers from the proxy |
 
 ## Phases
 
 1. **Plain HTTP, no auth.** The upgrade listener (`GET /tuber` with
    `Upgrade: tuber`, then the protocol) and `http://` addresses in tuber-cli,
    tuber-rs and tuber-gem. No proxy and no TLS crates. Tuber reads no identity
-   headers yet, so the listener can sit wherever the plain one can. It's the
+   headers yet, so the listener could sit wherever the plain one can, but it
+   defaults to loopback so that phase two needs no change of flags. It's the
    first thing a beanstalkd client can't speak; `-l/-p` stays for those.
 2. **Caddy and clinch.** Caddy in front, with a Let's Encrypt certificate and
    forward auth to clinch, and workers on `clk_` keys
    ([Workers that come and go](#workers-that-come-and-go)). The listener
-   moves to loopback or a unix socket. Tuber reads `Remote-User` and
+   stays on loopback, or moves to a unix socket. Tuber reads `Remote-User` and
    `Remote-Groups` onto the connection, gates the admin commands on a group,
    and retires old connections ([Connection lifetime](#connection-lifetime)).
    Clinch needs configuring, not changing.

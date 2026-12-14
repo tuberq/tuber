@@ -196,6 +196,40 @@ fn work_stops_at_once_on_a_401() {
     );
 }
 
+/// Each port given for the other can't work however often it's tried, so
+/// `tuber work` stops at once. The plain port given for the HTTP one used to
+/// reconnect every 2 s for good, since each connect succeeds.
+#[tokio::test]
+async fn work_stops_at_once_on_the_wrong_port() {
+    let (queue, http) = start().await;
+    let dir = tempfile::tempdir().unwrap();
+    for (addr, says) in [
+        (
+            format!("http://{queue}"),
+            format!("give it as {queue}, without http://"),
+        ),
+        (
+            http.clone(),
+            "that's tuber's HTTP port, so give it as http://".into(),
+        ),
+    ] {
+        let mut work = tokio::process::Command::from(tuber(dir.path()));
+        let started = Instant::now();
+        let out = work.args(["work", "-a", &addr]).output().await.unwrap();
+        assert!(!out.status.success(), "{addr}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{addr}: {:?}",
+            started.elapsed()
+        );
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            said.contains(&says) && said.contains("not trying again"),
+            "{addr}: {said}"
+        );
+    }
+}
+
 #[test]
 fn an_http_listen_address_without_a_port_is_refused() {
     let dir = tempfile::tempdir().unwrap();

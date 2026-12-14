@@ -284,9 +284,9 @@ pub struct ServerArgs {
     #[arg(long, env = "TUBER_HTTP_PORT")]
     pub http_port: Option<u16>,
 
-    /// Address the --http-port listens on [default: the -l address, or
-    /// 127.0.0.1 if that's a Unix socket]. Can be unix:<path>, which needs
-    /// no --http-port.
+    /// Address the --http-port listens on [default: 127.0.0.1, whatever -l
+    /// is, as it's for a proxy in front]. Can be unix:<path>, which needs no
+    /// --http-port.
     #[arg(long, env = "TUBER_HTTP_LISTEN")]
     pub http_listen: Option<String>,
 

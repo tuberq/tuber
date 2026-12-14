@@ -465,7 +465,17 @@ impl TuberClient {
                 "connection closed",
             ));
         }
-        Ok(line.trim_end().to_string())
+        let line = line.trim_end();
+        // The HTTP port answers a command with a 400, then closes. Said so,
+        // as it's the address that's wrong: trying again won't help.
+        if line.starts_with("HTTP/1.") {
+            let wrong_port = "that's tuber's HTTP port, so give it as http://host:port";
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("answered {line:?}: {wrong_port}"),
+            ));
+        }
+        Ok(line.to_string())
     }
 }
 
