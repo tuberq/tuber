@@ -1,355 +1,286 @@
-# TLS with pinned keys — reaching tuber without a VPN
+# TLS with pinned keys
 
-> **Status: deferred (YAGNI), 2026-10-11.** Tailscale already covers this:
-> tuber listens on a trusted network and the VPN supplies both encryption and
-> reachability. Captured so the evaluation of Iroh, QUIC and shared passwords
-> isn't redone if tuber ever has to face an untrusted network directly.
->
-> **Revisited 2026-12-09: still deferred, with three changes.** The identity
-> is now the public key itself, as an Iroh endpoint id is, and a certificate
-> only carries it (Keys, below). tuber's own clients, including the Ruby gem,
-> need no sidecar (Existing clients). And replication is the likeliest reason
-> to build this (Replication). Added the same day: how a client gets onto the
-> allowlist (Enrolling a client), and that one listener can take raw keys and
-> certificates both.
+> **Status: deferred.** Tailscale covers this today. Build it when tuber has
+> to face an untrusted network with no proxy in front. The mirror's link no
+> longer needs it: it opens with an HTTP upgrade, as clients will, so a proxy
+> gives it TLS (`ee/docs/replication.md`).
 
-## Context
+TLS 1.3 over TCP with rustls, in the SSH model: clients pin the server's key,
+as `known_hosts` does, and the server lists the clients it allows, as
+`authorized_keys` does. It gives encryption and authorization, not
+reachability: the server still needs an address clients can reach.
 
-Today tuber speaks plain TCP and trusts whoever can reach the port. That is
-fine behind Tailscale. Without a VPN, three things are needed:
+`docs/auth.md` is the plan for clients, people and workers alike: forward
+auth through a proxy that holds a real certificate. This one is for a link
+with no proxy in front. Both put identity on `ConnState.user` and
+`ConnState.groups`, which `auth.md` plans and nothing has added yet.
 
-1. **Encryption** on the wire.
-2. **Authorization**: only known clients get in.
-3. **Reachability** across NAT, which Tailscale also does today.
+## Keys
 
-Pinned-key TLS solves 1 and 2. It does nothing for 3: the server needs a
-reachable address and port, as any public service does.
+An identity is an Ed25519 public key, and its id is the 32 bytes in hex.
+Other key types are refused. There are three kinds:
 
-The keys don't encrypt the traffic themselves. Each side's long-term key signs
-its part of the TLS 1.3 handshake, which proves who it is. The traffic is
-encrypted with keys agreed afresh for each connection, so a key stolen later
-can't decrypt traffic recorded earlier. Iroh works the same way, since QUIC
-uses TLS 1.3.
+| Key | Held by | Checked by |
+|---|---|---|
+| **Service** | the primary only | clients and standbys, which pin its id |
+| **Standby** | each server, its own | the primary, against `peers.txt` |
+| **Client** | each client, its own | the server, against `clients.txt` |
 
-### Replication
+- **A standby holds no service key.** It serves no clients until promoted,
+  so the deploy that swaps `--follow` for `--promote` also mounts the
+  service key. A lost standby then costs one line in `peers.txt`.
+- **A certificate only carries the key.** Every TLS stack can send a
+  self-signed certificate, and once the key is pinned nothing else in it
+  counts. tuber makes its certificate in memory from the key at startup, so
+  the key is the only file.
+- **`tuber keygen <name>`** writes `<name>.key`, plus a self-signed
+  `<name>.pem` for stunnel and the like, and prints the id. openssl does the
+  same:
 
-The `ee/` replication link (`ee/docs/replication.md`) is machine to machine
-too. Once a primary and its replica don't share a trusted network, the stream
-needs encryption, and each end has to know the other: the primary's allowlist
-holds the replica's id, and the replica pins the primary's. That's the
-likeliest reason to build this.
+  ```
+  openssl req -x509 -newkey ed25519 -days 36500 -nodes \
+              -subj /CN=worker-1 -keyout worker.key -out worker.pem
+  openssl pkey -in worker.key -pubout -outform DER | tail -c 32 | xxd -p -c 64
+  ```
 
-### Relationship to `docs/auth.md`
+- **Keys live outside the data directory**, on a secret mount, so copies and
+  backups of the data don't carry them.
 
-`auth.md` is forward-auth: Caddy terminates TLS, clinch validates a bearer
-token, and identity arrives as `Remote-User`/`Remote-Groups` headers. That is
-the right shape for **humans** — groups, central revocation, device flow.
+## Running it
 
-This note is the shape for **machines**: no proxy, no identity provider, and
-nothing running beyond tuber and its clients. It reverses `auth.md`'s "tuber
-does no cryptography", but rustls does the cryptography, and it costs 9 crates
-rather than the ~100 that in-server OIDC would have cost. The two can coexist,
-and both put identity in the same place (`ConnState.user`).
-
-## Options considered
-
-Crate counts are unique crates in the normal dependency tree (`cargo tree -e
-normal`). They were measured in a scratch crate holding tuber's own
-dependencies (baseline **50**), with each candidate added in turn.
-
-| Option | Version | Crates added | Verdict |
-|---|---|---|---|
-| Iroh (QUIC peer-to-peer, keys as addresses) | iroh 1.3.0 | **+215** | no |
-| QUIC (`quinn`, minimal features, ring) | quinn 0.11.12 | +23 (+31 default) | no |
-| Shared password over TLS or QUIC | — | +9 or +23, plus a protocol change | no |
-| **TLS over TCP, mutually pinned keys** | tokio-rustls 0.26.6, rustls 0.23.45 | **+9** | if ever needed |
-
-### Why not Iroh
-
-- **Size:** +215 crates, against the ~100 that ruled out both Sentry and
-  in-server OIDC. The added crates include `reqwest`, `portmapper` and
-  `netwatch`.
-- **Not hostname TLS:** endpoints are raw Ed25519 keys inside QUIC, so a
-  standard TLS client cannot talk to it.
-- **Still needs a relay:** relays and discovery default to n0's public
-  servers. Production means self-hosting `iroh-relay`, which descends from
-  Tailscale's DERP. "No VPN" becomes "run a relay".
-- **Client reach:** official bindings exist for Python, Node, Swift and
-  Kotlin. There are none for Ruby or Go, so beaneater, greenstalk and
-  go-beanstalk would need a sidecar regardless.
-- **Zero-code trial if it ever matters:** `dumbpipe` in front of an
-  unmodified tuber (`listen-tcp` on the server, `connect-tcp` on the client).
-  Note that dumbpipe admits anyone holding the ticket.
-
-### Why not QUIC
-
-QUIC's encryption is TLS 1.3, which runs equally well over TCP. What QUIC adds
-on top doesn't help tuber:
-
-- **Stream multiplexing:** tuber sessions are already cheap TCP connections.
-- **Connection migration and 0-RTT:** these matter for phones changing
-  networks, not for queue workers.
-
-What it costs:
-
-- **UDP:** more firewalls block it.
-- **Nothing can sit in front of it:** Caddy's `reverse_proxy`, stunnel,
-  HAProxy and socat all front TLS over TCP. Over TCP, existing beanstalkd
-  clients can be wrapped by off-the-shelf tools.
-
-### Why not a shared password
-
-It looks simpler but isn't.
-
-- **The server still has to prove itself.** A password is only safe if the
-  client knows who it is talking to. A self-signed server with verification
-  skipped lets anything in the middle collect the password. So clients must
-  pin the server's key anyway, which is half of key auth already done.
-- **It changes the protocol.** It needs an `auth` command, plus a
-  not-yet-authenticated state that every command in `protocol.rs` checks.
-  Keys are checked in the TLS handshake, so a client without an allowed key
-  never reaches `protocol.rs`.
-- **No identity.** You can't revoke one worker or tell who did what, and
-  changing the password touches every client.
-- **No easier for existing clients.** beaneater et al. speak neither TLS nor
-  `auth`, so they need a sidecar either way. A sidecar holding a key file is
-  no harder than one holding a password.
-
-## The design
-
-This is the SSH model. Clients pin the server's key the way `known_hosts`
-does, and the server lists allowed clients the way `authorized_keys` does.
-
-### Server
+The primary:
 
 ```
-tuber server -l 127.0.0.1 -p 11300 \
-             --tls-listen 0.0.0.0:11443 \
-             --tls-cert server.pem --tls-key server.key \
-             --tls-clients clients.txt
+tuber server -b /data -l unix:/run/tuber/tuber.sock \
+             --tls-listen 0.0.0.0:11443 --tls-key /run/secrets/service.key \
+             --tls-clients clients.txt \
+             --replication-listen 0.0.0.0:11310 --replication-peers peers.txt
 ```
 
-`clients.txt` holds one line per allowed client: its id, then a name.
+A standby:
 
 ```
-# id (Ed25519 public key, hex)                                            name
-3a7f...c1                                                                 worker-splat-1
-9e04...b2                                                                 dkam-laptop
+tuber server -b /data --follow tls://primary:11310 \
+             --tls-key /run/secrets/standby-b.key --server-id 5b02...9d
 ```
 
-- **Ids come from `tuber keygen`**, or from the openssl command under Keys.
-- **Name goes onto the connection.** After the handshake, the matched name
-  goes onto `ConnState.user` (`src/conn.rs:27`), the same seam `auth.md`
-  plans. Permission levels then work identically for both paths.
-- **Plain listener stays private.** The plain `-l/-p` listener must stay on
-  loopback or a trusted network, the same invariant as `auth.md`'s upgrade
-  listener. The TLS listener is the only one facing out.
-
-### Client
+A client:
 
 ```
 tuber stats --addr tls://tuber.example.com:11443 \
-            --tls-cert worker.pem --tls-key worker.key \
-            --server-id 5b02...9d
+            --tls-key worker.key --server-id 5b02...9d
 ```
 
-Also read `TUBER_TLS_CERT`, `TUBER_TLS_KEY` and `TUBER_SERVER_ID`,
-matching how `TUBER_URL` is read today. A bare `host:port` keeps its current
-plain-TCP meaning.
+Clients also read `TUBER_TLS_KEY` and `TUBER_SERVER_ID`, and `TUBER_URL`
+takes a `tls://` address. A bare `host:port` stays plain TCP, and
+`unix:<path>` a Unix socket. `--server-id` takes a comma-separated list, for
+rotation.
 
-### Keys: the identity is the public key
-
-A raw public key (RFC 7250) and a self-signed certificate pinned by its key
-have the same security model. Identity is the key, and nothing vouches for it
-but the pin. A certificate's name, dates and self-signature mean nothing once
-you pin it. So:
-
-- **The id is the public key.** Keys are Ed25519, and a peer's id is its
-  32-byte public key in hex, as an Iroh endpoint id is its key. Other key
-  types are refused.
-- **A certificate only carries the key.** On the wire both sides send a
-  self-signed certificate holding it, because every TLS stack can send one:
-  rustls, Ruby's OpenSSL, stunnel, Go. Re-issuing a certificate for the same
-  key keeps the id.
-- **`tuber keygen <name>`** writes `<name>.key` and a 100-year self-signed
-  `<name>.pem` holding it, and prints the id. Nobody manages the certificate.
-
-openssl makes an equivalent pair:
+`clients.txt` holds an id, a name and optional groups. `peers.txt` holds
+every server's standby id, and is the same file on each server, so whichever
+one is primary accepts the others.
 
 ```
-openssl req -x509 -newkey ed25519 -days 36500 -nodes \
-            -subj /CN=worker-splat-1 -keyout worker.key -out worker.pem
+# clients.txt
+3a7f...c1   worker-1
+9e04...b2   dkam-laptop   admin
+
+# peers.txt
+c41d...07   tuber-a
+77e2...3f   tuber-b
 ```
 
-and gives the id, since an Ed25519 public key's DER is a fixed 12-byte prefix
-and then the key:
+- **The name and groups go onto the connection.** A line without groups gets
+  the producer and worker commands, and nothing a group gates, as `auth.md`
+  requires.
+- **Each listener has its own list.** No client key, not even an admin's,
+  can open the replication stream, and a standby key can't open the queue.
+- **The plain listener stays private.** A Unix socket is private by
+  construction. A plain TCP listener must stay on loopback or a trusted
+  network. Only the TLS listener faces out.
+- **Handshakes come from anyone.** Each runs in its connection's own task,
+  not in the accept loop, with a timeout and a limit on how many run at
+  once. Failures are logged at debug level, since scanners never stop.
+- **`/status` and `/metrics` stay plain HTTP**, on a trusted network. Off
+  one, the later `replaced` check (`ee/docs/replication.md`) asks for the
+  generation over the replication link, since a forged `/status` reply
+  could stop a primary.
 
-```
-openssl pkey -in worker.key -pubout -outform DER | tail -c 32 | xxd -p -c 64
-```
+## Losing a key
 
-**Why not raw keys on the wire, for now.** They add no security: pinned, a
-certificate only wraps the key. What they save is small: parsing a
-certificate from a peer not yet authenticated, some handshake bytes, and a
-certificate nobody reads. Certificates work with everything that speaks TLS
-today. rustls 0.23.45 supports RFC 7250 on both sides
-(`AlwaysResolvesServerRawPublicKeys`, `AlwaysResolvesClientRawPublicKeys`),
-and OpenSSL has since 3.2. But Ruby's openssl gem doesn't expose them: 4.0.2,
-on OpenSSL 4.1.1, has no raw-key method on `SSLContext` or `SSLSocket`
-(checked 2026-12-09). tuber-gem is the main client, so it would need a sidecar
-or a patched gem. Neither stunnel nor Caddy speaks them either.
+If a key is lost but not leaked (a dead disk, say), redeploy it from the
+secrets. Nothing changes. A leaked key:
 
-**Both on one listener, later.** One rustls `ServerConfig` takes one or the
-other: the client verifier's `requires_raw_public_keys()` and the certificate
-resolver's `only_raw_public_keys()` are booleans. A config with them set
-refuses certificates, and one without refuses a client offering only raw keys
-(`process_cert_type_extension` in rustls 0.23.46, `src/server/hs.rs`). But
-tokio-rustls's `LazyConfigAcceptor` reads the ClientHello before a config is
-chosen, and its `client_cert_types()` and `server_cert_types()` show what the
-client offered. So the listener can hold two configs and pick per connection:
-raw keys when the client offers them for both certificates, certificates
-otherwise. Both hold the same key and allowlist. In raw-key mode the verifier
-is handed the key itself (its DER `SubjectPublicKeyInfo`) rather than a
-certificate to take it from, and checks the signature with
-`verify_tls13_signature_with_raw_key`. Raw keys can be added once a released
-openssl gem has them, with no id changing, and clients can move over one at a
-time.
+- **Client:** delete its line in `clients.txt`. The server re-reads the file
+  when it changes and closes that client's open connections. Its reserved
+  jobs go back, as after any disconnect.
+- **Standby:** delete its line in `peers.txt`. Nothing else changes.
+- **Service:** rotate it. Clients and standbys trust a list of ids:
+  - **Planned:** add the new id everywhere, restart the primary on the new
+    key, then remove the old id.
+  - **Leaked:** move the primary to a new key and replace the old id
+    everywhere at once. A client not yet updated refuses the primary until
+    its deploy lands, which is right: it can't tell the primary from the
+    thief.
 
-### Verifiers
+## Verifiers
 
-Both sides replace the WebPKI verifier with a pinning one. The server side
-implements `rustls::server::danger::ClientCertVerifier`:
+The server implements `rustls::server::danger::ClientCertVerifier`:
 
-- `verify_client_cert`: take the key out of the end-entity certificate with
+- `verify_client_cert`: take the key from the certificate with
   rustls-webpki, which rustls already depends on (`EndEntityCert::try_from`,
-  then `subject_public_key_info()`, in rustls-webpki 0.103), so no extra
-  crate. Refuse anything that isn't an Ed25519 key, and look the key up in
-  the allowlist. Ignore `intermediates`, since there is no chain.
-- `verify_tls13_signature`: delegate to `rustls::crypto::verify_tls13_signature`
-  with the provider's supported schemes. This proves the peer holds the
-  private key; skipping it would make the pin worthless.
-- `client_auth_mandatory`: `true`.
-- `root_hint_subjects`: empty.
+  then `subject_public_key_info()`). Refuse anything but Ed25519, and look
+  the key up in the list. Ignore `intermediates`.
+- `verify_tls13_signature`: delegate to
+  `rustls::crypto::verify_tls13_signature`. This proves the peer holds the
+  private key; without it the pin is worthless.
+- `client_auth_mandatory`: true. `root_hint_subjects`: empty.
 
-The client side implements the matching `ServerCertVerifier`. Use TLS 1.3
-only, which removes the `tls12` feature and the TLS 1.2 signature path.
+The client's `ServerCertVerifier` accepts only a key in its service-id list.
+TLS 1.3 only.
 
-### Enrolling a client
+- **The lookup after the handshake is the one that counts.** The verifier
+  can't pass anything to the connection, so the connection takes the key
+  from `peer_certificates()` and looks it up again. That lookup gives the
+  name and groups.
+- **Resumption is off.** By default rustls 0.23 keeps 256 sessions for 24
+  hours, and a resumed session reuses the stored certificate without calling
+  the verifier (`src/server/tls13.rs`), so a removed client could get back in
+  for a day. Set `session_storage` to `NoServerSessionStorage` and
+  `send_tls13_tickets` to 0 on the server, and use `Resumption::disabled()`
+  on clients. Connections are long-lived, so this costs nothing.
 
-Enrolling puts the client's id in the server's `clients.txt` and gives the
-client the server's id, which is all trust needs in both directions. The
-server issues nothing, since each certificate is self-signed. Three ways, best
-first:
+## Building it
 
-- **By ticket.** On the server, `tuber enroll-token worker-splat-1`, given the
-  server's certificate and the address clients reach it at, prints a command
-  for the client holding that address, the server's id and a fresh token:
+- **Crates:** tokio-rustls 0.26 and rustls 0.23 with ring add 9 to the 50
+  tuber has. ring needs a C toolchain, which jemalloc already does, so it
+  doesn't need a Cargo feature.
+- **Certificates:** rustls doesn't write them. A fixed DER template signed
+  with ring is a few dozen lines, against rcgen's extra crates.
+- **Listener:** TLS is a third variant of `net::Listener` and `net::Conn`,
+  and `tls://` a third kind of address in `TuberClient::connect`. The Unix
+  socket work already made both ends generic over the stream.
+- **`ee/` boundary:** replication reaches tuber only through `pub` items, so
+  the acceptor, connector and verifiers are `pub` in the MIT code.
 
-  ```
-  tuber enroll tls://tuber.example.com:11443 --server-id 5b02...9d --token 7f3c...e1
-  ```
+## Clients
 
-  On the client, it makes the key pair, connects pinning the server's id, and
-  presents the new certificate. The server checks the handshake signature as
-  always, but while a token is pending an id not in `clients.txt` goes to an
-  enrolment handler, not `protocol.rs`. The handler reads one line,
-  `enroll <token>`. On a good token it adds the id the handshake proved to
-  `clients.txt` under the token's name, replies `ENROLLED <name>` and closes.
-  Anything else closes the connection. The client then saves its key, its
-  certificate and the server's id, and reconnects as itself. With no token
-  pending, an unknown id is refused in the handshake as before.
-
-  No private key leaves the machine that made it, and the client pins the
-  server from its first connection, so nothing is trusted on first use. A
-  token is used once and expires (an hour, say), and the server keeps only a
-  hash of it. A thief who uses one first makes the real client's enrolment
-  fail, so the theft shows. The name comes from the token, not the client.
-  `protocol.rs` never sees an unknown id, so this doesn't bring back the
-  unauthenticated state that ruled out a shared password. `kubeadm join` works
-  the same way: a token, plus a hash of the control plane's key.
-- **By bundle.** On the server, one command makes the client's key pair, adds
-  its id to `clients.txt`, and writes a bundle of the key, the certificate and
-  the server's id. There's no network step, but the private key is made on
-  the server and has to travel, so it needs a safe channel (a deploy's
-  secrets), and the server could pose as the client.
-- **By hand.** `tuber keygen <name>` on the client prints its id line, pasted
-  into the server's `clients.txt`, and the server's id is copied to the
-  client, as with SSH's `authorized_keys` and `known_hosts`.
-
-The id is the key in all three, so `clients.txt` doesn't record how a line got
-there.
-
-### Enabling refactor
-
-This is the same one `auth.md` needs. `handle_connection`
-(`src/server.rs:5071`) takes a concrete `TcpStream` and calls `.into_split()`.
-`TuberClient` (`src/client.rs:6-7`) stores `OwnedReadHalf` and
-`OwnedWriteHalf`. Both need to become generic over the stream, or boxed.
-Whichever feature lands first pays for it, and the other gets it free.
-
-### Existing clients
-
-- **tuber's own clients need no sidecar.** tuber-cli and tuber-rs use
-  rustls. tuber-gem can use Ruby's standard OpenSSL: put the client's
-  certificate and key on the `SSLContext`, and check the server's key against
-  its id in a `verify_callback`, since a self-signed certificate fails
-  ordinary verification.
-- **Each can enrol itself.** `tuber enroll` belongs in tuber-cli too, and
-  tuber-gem can make the key and certificate with the same OpenSSL
-  (`OpenSSL::PKey.generate_key("ED25519")`, and a certificate signed with no
-  digest, as Ed25519 needs).
+- **tuber-cli and tuber-rs** use rustls.
+- **tuber-gem** uses Ruby's OpenSSL. Put the key, and a certificate made
+  from it, on the `SSLContext`. Set `verify_mode = VERIFY_NONE` and
+  `verify_hostname = false`. Then, after `connect` and before sending
+  anything, check `peer_cert.public_key.raw_public_key` against the service
+  ids. OpenSSL still checks the handshake signature; it skips only the
+  certificate chain, which a self-signed certificate fails.
 - **Other beanstalkd clients** (beaneater, greenstalk, go-beanstalk) need a
-  sidecar: `tuber proxy` from `auth.md`, extended with a `tls://` upstream, or
-  plain stunnel in client mode.
-- **One upstream per local connection:** reserved-job ownership is
-  per-connection, so a sidecar must never multiplex.
+  sidecar: stunnel in client mode, or `auth.md`'s `tuber proxy` with a
+  `tls://` upstream. A sidecar needs one upstream connection per local
+  connection, never multiplexed, because reserved jobs belong to a
+  connection.
 
-## Trying it without changing tuber
+## Trying it first
 
-stunnel on both ends gives this exact model, allow/deny only, with names not
-reaching tuber. It shows whether pinned keys are pleasant to operate before
-tuber grows any of it. This is an untested sketch; check the stunnel docs.
-stunnel pins whole certificates (`CAfile`), not keys, so a re-issued
-certificate has to be listed again there; tuber itself would pin the key.
+stunnel on both ends gives the same model, allow or deny only, before tuber
+has any of this code. It pins whole certificates, not keys. This is an
+untested sketch.
 
 ```ini
-; server — tuber stays on 127.0.0.1:11300
+; server: tuber stays on 127.0.0.1:11300
 [tuber]
 accept     = 0.0.0.0:11443
 connect    = 127.0.0.1:11300
-cert       = server.pem
-key        = server.key
+cert       = service.pem
+key        = service.key
 verifyPeer = yes
-CAfile     = clients.pem      ; every allowed client's self-signed cert, concatenated
-```
+CAfile     = clients.pem   ; the allowed clients' certificates, concatenated
 
-```ini
-; client — beaneater connects to localhost:11300 as before
-client = yes
+; client: beaneater connects to 127.0.0.1:11300 as before
+client     = yes
 [tuber]
 accept     = 127.0.0.1:11300
 connect    = tuber.example.com:11443
 cert       = worker.pem
 key        = worker.key
 verifyPeer = yes
-CAfile     = server.pem
+CAfile     = service.pem
 ```
+
+## Enrolment
+
+By hand: `tuber keygen` on the client prints its id line for `clients.txt`,
+and the service id goes into the client's configuration. Both live in the
+deploy, and the server only reads `clients.txt`.
+
+**Later, if adding clients by hand gets slow: enrolment by ticket**, as
+`kubeadm join` does it. A one-use token, plus the client pinning the service
+id from its first connection. Three things hold it back:
+
+- The token has to reach the running server through a file, written on the
+  server's machine. A command on the plain listener would let anything on
+  the trusted network enrol itself onto the public one.
+- The server would write the ids it enrols into a second file of its own,
+  because a deploy rewrites `clients.txt`.
+- It's the only way an unknown key gets past the handshake.
 
 ## Open questions
 
-- **Revocation timing.** The options are to re-read `clients.txt` on every
-  handshake (it's a tiny file, and needs no reload signal) or to load it on
-  `SIGHUP`. Either way, should removing a line drop that client's
-  connections that are already open? Doing so releases their reserved jobs.
-  Leaving them open means a revoked worker keeps working until it
-  reconnects.
-- **Cargo feature?** At 9 crates this is borderline. `ring` needs a C
-  toolchain at build time, which is the stronger argument for gating it.
-- **Metrics.** Possible additions are handshake failures by reason (unknown
-  id, wrong key type, bad signature, protocol error) and connections by
-  identity name.
-- **Id encoding.** Hex, which is what `xxd` prints, or a shorter base32 like
-  Iroh's.
-- **Who writes `clients.txt`.** Enrolment has the server append to a file
-  people edit too. A second file the server owns, read alongside it, would
-  keep the two apart.
+- **Id encoding:** hex, which `xxd` prints, or base32 with a prefix for the
+  role, as NATS's nkeys do (`N…` for a server, `U…` for a user).
+- **Metrics:** count handshake failures by reason, and connections by name.
+- **TLS on the HTTP port:** it would use the service key, with monitors
+  pinning it. curl's `--pinnedpubkey` takes a SHA-256 of the key's DER, so
+  `keygen` would print that too.
+- **Raw public keys (RFC 7250)** instead of certificates. rustls supports
+  them, but Ruby's openssl gem doesn't (4.0.2, checked 2026-12-09). One
+  listener could take both: tokio-rustls's `LazyConfigAcceptor` shows what
+  the client offered before a config is chosen, and the ids don't change.
+
+## Prior art
+
+- **Pinned keys:** SSH, WireGuard, and Syncthing (a self-signed certificate,
+  with a hash of it as the device id).
+- **A CA built in:** Docker Swarm (a root CA created at init, join tokens
+  carrying its hash, certificates renewed every 90 days), Elasticsearch 8,
+  kubeadm, Consul. Swarm keeps its root key on every manager, so one
+  compromised manager compromises the cluster.
+- **An offline CA:** CockroachDB's `cockroach cert`, which rotates the CA by
+  trusting the old and new ones together, and SSH certificates.
+- **Short-lived certificates from an issuer off the data hosts:**
+  SPIFFE/SPIRE, step-ca. This is the only way to revoke a server without
+  touching clients, and it's infrastructure, not a feature.
+- **Phased rotation:** Teleport rotates its CA in phases: clients first, then
+  servers, then the old CA is dropped.
+
+**Why tuber doesn't issue certificates.** A promoted standby would have to
+issue, so every server would hold the CA key. Losing a replica would then
+lose a key that creates admin clients as well as servers. Revoking a server
+without touching clients would need short-lived certificates, and their
+renewal, the failure every built-in CA has had (kubeadm's one-year expiry).
+Whatever key clients pin, losing it touches every client. This design keeps
+that key on one machine.
+
+## Alternatives considered
+
+Crates added to tuber's 50, measured with `cargo tree -e normal`:
+
+| Option | Crates | Why not |
+|---|---|---|
+| Iroh (QUIC, keys as addresses) | +215 | Its size. It isn't hostname TLS, needs a relay you run, and has no Ruby or Go bindings. |
+| QUIC (quinn) | +23 | It runs over UDP, which more firewalls block, and nothing standard can sit in front of it. Multiplexing and migration don't help queue workers. |
+| A shared password | +9 | Clients have to pin the server anyway, it needs an `auth` command and an unauthenticated state, and gives no identity per client. |
+| **TLS over TCP, pinned keys** | **+9** | Chosen. |
+
+## History
+
+- **2026-10-11:** written and deferred, because Tailscale covers it.
+- **2026-12-09:** the identity became the public key, with a certificate only
+  carrying it. tuber's own clients need no sidecar. Replication became the
+  likeliest reason to build it. Enrolment added.
+- **2026-12-13:** checked against the failover design. Only the primary
+  holds the service key, standbys have their own keys, and lists of ids
+  make rotation possible. Resumption is off, the certificate is made from
+  the key, enrolment is by hand first, and prior art was added. Rewritten
+  shorter. Later that day the mirror's link became an HTTP upgrade, so a
+  proxy gives it TLS and `docs/auth.md` its authentication, which took away
+  this plan's likeliest use. The standby keys stay as written, for a link
+  with no proxy in front.
