@@ -892,7 +892,9 @@ tuber work [OPTIONS]
 tuber work -t emails -j 4
 ```
 
-A command that exits 0 deletes its job; any other exit buries it. Jobs inherit
+A command that exits 0 deletes its job; any other exit buries it. A job whose
+body no shell can be given is buried too: one with a NUL byte, or longer than
+the system allows an argument (128 KiB on Linux). Jobs inherit
 the worker's stdout, so don't pipe it into something that exits early (`| head`):
 once the reader is gone, a job that prints fails on the closed pipe and is
 buried. The worker's own log lines go to stderr and are safe to pipe.

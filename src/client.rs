@@ -469,15 +469,34 @@ impl TuberClient {
         // The HTTP port answers a command with a 400, then closes. Said so,
         // as it's the address that's wrong: trying again won't help.
         if line.starts_with("HTTP/1.") {
-            let wrong_port = "that's tuber's HTTP port, so give it as http://host:port";
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("answered {line:?}: {wrong_port}"),
-            ));
+            let answer = AnsweredInHttp(line.to_string());
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, answer));
         }
         Ok(line.to_string())
     }
 }
+
+/// The error inside the `io::Error` a command gets when the server answers
+/// in HTTP: the address is tuber's HTTP port, given as a plain one. Its own
+/// type, so `tuber work` can stop on it and on nothing else a session meets.
+#[derive(Debug)]
+pub struct AnsweredInHttp(String);
+
+impl AnsweredInHttp {
+    pub fn is(e: &io::Error) -> bool {
+        e.get_ref()
+            .is_some_and(|inner| inner.is::<AnsweredInHttp>())
+    }
+}
+
+impl std::fmt::Display for AnsweredInHttp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let wrong_port = "that's tuber's HTTP port, so give it as http://host:port";
+        write!(f, "answered {:?}: {wrong_port}", self.0)
+    }
+}
+
+impl std::error::Error for AnsweredInHttp {}
 
 /// Parse the `key: value` lines of a stats reply into a map, values
 /// unquoted. Split on ": ", since values hold colons (times, `con:1`).

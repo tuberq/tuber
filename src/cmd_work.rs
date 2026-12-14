@@ -1,4 +1,4 @@
-use crate::client::{ReserveResult, TuberClient};
+use crate::client::{AnsweredInHttp, ReserveResult, TuberClient};
 use std::io;
 use std::time::Duration;
 use tokio::process::Command;
@@ -113,7 +113,9 @@ async fn supervise_worker(
                         }
                         // Connecting succeeds again each time, which resets
                         // `failures`, so without this it would never stop.
-                        if no_use_retrying(&e) {
+                        // Only on the wrong port: anything else a session
+                        // meets, a job's error among them, isn't the address.
+                        if AnsweredInHttp::is(&e) {
                             return Err(not_again(worker_id, "session ended", e));
                         }
                         crate::errln!("worker {worker_id}: session ended: {e}");
@@ -146,9 +148,10 @@ async fn supervise_worker(
     }
 }
 
-/// Refused for its credential (a 401 or 403 from an HTTP front), or an
-/// address that can't work, such as one port given for the other: trying
-/// again changes nothing, and ten tries over minutes would bury why.
+/// A connect refused for its credential (a 401 or 403 from an HTTP front),
+/// or an address or tube that can't work, such as one port given for the
+/// other: trying again changes nothing, and ten tries over minutes would
+/// bury why.
 fn no_use_retrying(e: &io::Error) -> bool {
     matches!(
         e.kind(),
@@ -184,6 +187,8 @@ async fn connect_session(addr: &str, tube: &str) -> io::Result<TuberClient> {
 enum JobOutcome {
     Finished(std::process::ExitStatus),
     Interrupted,
+    /// No shell can be given its body: see [`no_shell_can_run`].
+    CantRun(io::Error),
 }
 
 async fn worker_loop(
@@ -230,6 +235,19 @@ async fn worker_loop(
                             }
                         }
                     }
+                    JobOutcome::CantRun(e) => {
+                        let resp = client.bury(id, 0).await?;
+                        if resp.trim() == "BURIED" {
+                            crate::errln!(
+                                "worker {worker_id}: job {id} can't be run ({e}), buried"
+                            );
+                        } else {
+                            crate::errln!(
+                                "worker {worker_id}: job {id} can't be run ({e}) but bury returned {resp:?} \
+                                 — job may have timed out (TTR) and been reassigned"
+                            );
+                        }
+                    }
                     JobOutcome::Interrupted => {
                         // Shutdown while the job was running: hand it back for
                         // another worker rather than burying it.
@@ -269,11 +287,16 @@ async fn run_job(
     ttr: u32,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> io::Result<JobOutcome> {
-    let mut child = Command::new("sh")
+    let spawned = Command::new("sh")
         .arg("-c")
         .arg(body)
         .kill_on_drop(true)
-        .spawn()?;
+        .spawn();
+    let mut child = match spawned {
+        Ok(child) => child,
+        Err(e) if no_shell_can_run(&e) => return Ok(JobOutcome::CantRun(e)),
+        Err(e) => return Err(e),
+    };
 
     let touch_period = Duration::from_secs((ttr / 2).max(1) as u64);
     let mut touch_interval = tokio::time::interval(touch_period);
@@ -299,6 +322,19 @@ async fn run_job(
             }
         }
     }
+}
+
+/// A spawn refused for the job's body, which no worker could run: one with a
+/// NUL byte, which no argument can hold, or past the system's limit on an
+/// argument's length (128 KiB on Linux). Buried, as a failed command is, so
+/// it's neither tried again nor taken for a fault of the worker's. Any other
+/// spawn error is the worker's, `sh` missing say, and ends its session, so
+/// the server puts the job back.
+fn no_shell_can_run(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::InvalidInput | io::ErrorKind::ArgumentListTooLong
+    )
 }
 
 /// Best-effort lookup of a job's TTR via `stats-job`; falls back to the default
