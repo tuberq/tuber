@@ -1,6 +1,8 @@
 # Changes
 
-## Unreleased
+## v0.29.0
+
+**Upgrading from 0.28.0: run tuber under something that restarts it,** since a server whose disk fails now exits (below). And if a check or script reads `binlog-failed` (`tuber_binlog_failed` in `/metrics`), it's gone; tuber-cli, tuber-tui and the Ruby gem read a missing one as false. The WAL (v10) and TOAST (v2) formats are unchanged.
 
 **Every server says its WAL's generation**: `generation` in `/status`, `binlog-generation` in `stats` and `tuber_binlog_generation` in `/metrics`. It's 0 for now. Promoting a standby will raise it, when replication comes, so a monitor watching two servers can tell when both serve. A check that matches the whole of `/status`'s body, rather than its `state`, needs updating; without `-b` the body is unchanged.
 
@@ -16,6 +18,8 @@ So `binlog-failed` is gone: from `/status`, from `stats`, and as `tuber_binlog_f
 - **A crash could keep a job's record without its body.** The WAL's writes reach the file between syncs, so a crash could keep a job whose body hadn't been synced. The start dropped the job as lost data and kept the records after it, so a crash could lose one step and keep later ones. Now the start cuts the WAL at that job, as it cuts a torn tail, since none of what it cuts was synced. That's a WARN, and `tuber check` exits 0. The ids it cuts aren't given out again.
 - **Two crashes in a row could stop the next start.** A start removes an empty WAL segment a crash left, but didn't make the removal durable. A second crash could bring it back behind a newer segment, and the next start refused it as damage.
 - **A failed write to the body store could stop the next start.** On a full disk, a write that failed partway left part of a record, which a later rotation sealed into an older segment. A rotation that failed partway left a new segment behind while writes went on in the old one, so the next start took the old one's unsynced tail for damage. Either way it refused to start without `--wal-skip-corrupt`. Now a failed write is cut off, and a failed rotation leaves nothing a start refuses. Compaction also fsyncs every time before it removes a segment: a pass after one that failed partway found nothing left to move, skipped the fsync, and removed the segment, so a crash then could lose live jobs' bodies.
+
+**Groundwork for replication.** The WAL and body store now keep track of how far each file is fsynced, for a standby to copy. Nothing uses it yet, and nothing changes without one.
 
 ## v0.28.0
 
