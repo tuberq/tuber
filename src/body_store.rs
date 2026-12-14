@@ -284,6 +284,9 @@ pub struct BodyStore {
     /// Set once the fd-pressure warning has been emitted, so it fires at most
     /// once per process instead of on every rotation past the threshold.
     fd_warning_emitted: AtomicBool,
+    /// Where a standby's sender gets each segment compaction removes
+    /// ([`crate::mirror`]). Unset without one.
+    mirror: std::sync::OnceLock<Arc<crate::mirror::Hub>>,
     inner: Mutex<Inner>,
 }
 
@@ -647,6 +650,7 @@ impl BodyStore {
             bodies_migrated_total: AtomicU64::new(0),
             bodies_dropped_corrupted: AtomicU64::new(0),
             fd_warning_emitted: AtomicBool::new(false),
+            mirror: std::sync::OnceLock::new(),
             inner: Mutex::new(Inner {
                 segments,
                 current_seq,
@@ -972,6 +976,38 @@ impl BodyStore {
         self.inner.lock().unwrap().synced
     }
 
+    /// Each segment, oldest first, and how far it's fsynced: TOAST's part of
+    /// a standby's manifest ([`crate::mirror::Manifest`]). A sealed segment
+    /// is fsynced whole: rotation sealed it with an fsync, or opening found
+    /// and fsynced it. The current one is, as far as the synced point if
+    /// that's in it, or else as far as the header rotation wrote. Not by the
+    /// synced point alone: a rotation that seals a segment and then fails to
+    /// make the next leaves no current segment to fsync, so the point stays
+    /// short of the sealed segment's end while the WAL syncs records naming
+    /// bodies past it.
+    pub fn durable_segments(&self) -> Vec<crate::mirror::Durable> {
+        let inner = self.inner.lock().unwrap();
+        (inner.segments.iter())
+            .map(|(&seq, seg)| {
+                let len = if Some(seq) != inner.current_seq {
+                    seg.total_bytes
+                } else {
+                    match inner.synced {
+                        Some(p) if p.seq == seq => p.offset,
+                        _ => FILE_HEADER_SIZE as u64,
+                    }
+                };
+                crate::mirror::Durable { seq, len }
+            })
+            .collect()
+    }
+
+    /// Hand each segment compaction removes to `hub` first, for a standby's
+    /// sender.
+    pub fn set_mirror(&self, hub: Arc<crate::mirror::Hub>) {
+        let _ = self.mirror.set(hub);
+    }
+
     /// Whether an fsync failed, which stops the store until a restart.
     pub fn has_failed(&self) -> bool {
         self.inner.lock().unwrap().failed
@@ -1287,6 +1323,12 @@ impl BodyStore {
         self.total_bytes
             .fetch_sub(segment_total, Ordering::Relaxed);
         self.segment_count.fetch_sub(1, Ordering::Relaxed);
+        // A standby's sender may not have sent it all yet. Sealed, it was
+        // fsynced whole.
+        if let Some(hub) = self.mirror.get() {
+            let open = || Ok(Arc::clone(&seg_file));
+            hub.removing(crate::mirror::Store::Toast, seq, segment_total, open);
+        }
         #[cfg(test)]
         crate::crash_sim::before("remove", &path);
         if std::fs::remove_file(&path).is_ok() {
@@ -2323,6 +2365,92 @@ mod tests {
         assert!(!path.exists(), "compacted segment file should be unlinked");
 
         // Bodies in other segments still readable.
+        assert_eq!(bs.read_body(alive).unwrap(), vec![0xBB; 40]);
+    }
+
+    /// A standby's manifest names only fsynced bytes: a new segment's header
+    /// until an fsync reaches into it, and a sealed one whole once an fsync
+    /// has gone past it.
+    #[test]
+    fn durable_segments_name_only_fsynced_bytes() {
+        let tmp = TempDir::new().unwrap();
+        // Each 40-byte body gets its own segment.
+        let bs = BodyStore::open(tmp.path(), 80).unwrap();
+        let header = FILE_HEADER_SIZE as u64;
+        let lens = |bs: &BodyStore| -> Vec<(u64, u64)> {
+            (bs.durable_segments().iter())
+                .map(|d| (d.seq, d.len))
+                .collect()
+        };
+        let on_disk = |seq| fs::metadata(segment_path(tmp.path(), seq)).unwrap().len();
+
+        bs.write_body(&[1; 40]).unwrap();
+        assert_eq!(lens(&bs), [(0, header)]);
+        bs.fsync().unwrap();
+        assert!(on_disk(0) > header);
+        assert_eq!(lens(&bs), [(0, on_disk(0))]);
+
+        bs.write_body(&[2; 40]).unwrap();
+        assert_eq!(lens(&bs), [(0, on_disk(0)), (1, header)]);
+        bs.fsync().unwrap();
+        assert_eq!(lens(&bs), [(0, on_disk(0)), (1, on_disk(1))]);
+    }
+
+    /// A body past the synced point, then a rotation that seals its segment
+    /// and fails to make the next: sealing fsynced the segment whole, though
+    /// with no current segment left, no fsync moves the point. The WAL syncs
+    /// records naming that body all the same.
+    #[test]
+    fn a_segment_sealed_by_a_failed_rotation_is_durable_whole() {
+        let tmp = TempDir::new().unwrap();
+        // Two 40-byte bodies fit in a segment; a 100-byte one doesn't.
+        let bs = BodyStore::open(tmp.path(), 200).unwrap();
+        bs.write_body(&[1; 40]).unwrap();
+        bs.fsync().unwrap();
+        bs.write_body(&[2; 40]).unwrap();
+        bs.inject_faults(Faults {
+            writes: true,
+            failures: Some(1),
+            ..Faults::default()
+        });
+        assert!(bs.write_body(&[3; 100]).is_err());
+        let on_disk = fs::metadata(segment_path(tmp.path(), 0)).unwrap().len();
+        let end = DurablePoint {
+            seq: 0,
+            offset: on_disk,
+        };
+        assert!(bs.synced_point().unwrap() < end);
+        assert_eq!(bs.fsync().unwrap(), bs.synced_point(), "nothing to fsync");
+        let [seg] = bs.durable_segments()[..] else {
+            panic!("one segment")
+        };
+        assert_eq!((seg.seq, seg.len), (0, on_disk));
+    }
+
+    /// Compaction gives a standby's sender the segment before removing it,
+    /// so one whose standby doesn't have it whole can still send it.
+    #[test]
+    fn compaction_hands_the_segment_it_removes_to_a_standby() {
+        let tmp = TempDir::new().unwrap();
+        let bs = BodyStore::open(tmp.path(), 80).unwrap();
+        let hub = crate::mirror::Hub::new();
+        let tap = hub.tap();
+        bs.set_mirror(Arc::clone(&hub));
+        let dead = bs.write_body(&[0xAA; 40]).unwrap(); // seg 0
+        let alive = bs.write_body(&[0xBB; 40]).unwrap(); // seg 1, current
+        let before = fs::read(segment_path(tmp.path(), 0)).unwrap();
+        bs.delete(dead);
+        bs.compact_segment(0).unwrap();
+        assert!(!segment_path(tmp.path(), 0).exists());
+        let removed = tap.take_removed();
+        let [r] = &removed[..] else {
+            panic!("one segment removed")
+        };
+        assert_eq!(r.store, crate::mirror::Store::Toast);
+        assert_eq!((r.seq, r.len), (0, before.len() as u64));
+        let mut read = vec![0; before.len()];
+        r.file.read_exact_at(&mut read, 0).unwrap();
+        assert_eq!(read, before);
         assert_eq!(bs.read_body(alive).unwrap(), vec![0xBB; 40]);
     }
 

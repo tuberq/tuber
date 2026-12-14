@@ -596,6 +596,9 @@ struct ServerState {
     /// here when persistence is enabled, addressed by `BodyId` in the WAL's
     /// `FullJob` records (v5+).
     body_store: Option<Arc<BodyStore>>,
+    /// Where a standby's sender gets the manifests, and the segments the
+    /// stores remove ([`crate::mirror`]). `None` without one.
+    mirror: Option<Arc<crate::mirror::Hub>>,
     /// Bodies of jobs deleted since the last WAL sync, kept in TOAST until
     /// the sync makes their deletes durable ([`ServerState::free_body`]).
     bodies_to_free: Vec<BodyId>,
@@ -758,6 +761,7 @@ impl ServerState {
             waited_tubes: HashSet::new(),
             wal: None,
             body_store: None,
+            mirror: None,
             bodies_to_free: Vec::new(),
             instance_id,
             name,
@@ -4591,11 +4595,42 @@ impl ServerState {
                     if let Some(bs) = &self.body_store {
                         bs.delete_many(&std::mem::take(&mut self.bodies_to_free));
                     }
+                    self.publish_manifest();
                 }
                 Err(e) => self.fail_wal("sync", e),
             }
         }
         !self.wal_failed
+    }
+
+    /// Have the stores hand each segment they remove to `hub`, and publish
+    /// to it what's durable now and after every sync, for a standby's
+    /// sender.
+    fn attach_mirror(&mut self, hub: Arc<crate::mirror::Hub>) {
+        if let Some(wal) = self.wal.as_mut() {
+            wal.set_mirror(Arc::clone(&hub));
+        }
+        if let Some(bs) = &self.body_store {
+            bs.set_mirror(Arc::clone(&hub));
+        }
+        self.mirror = Some(hub);
+        self.publish_manifest();
+    }
+
+    /// Publish to a standby's sender what's durable now, if there is one
+    /// and it has moved ([`crate::mirror::Manifest`]). The WAL's part is
+    /// read first, then TOAST's: what makes the directory it describes one
+    /// a crash could have left. On the engine's thread, so no delete is
+    /// synced, and no body freed, between the two.
+    fn publish_manifest(&self) {
+        let (Some(hub), Some(wal)) = (&self.mirror, &self.wal) else {
+            return;
+        };
+        let wal_part = wal.durable_segments();
+        let toast = (self.body_store.as_ref())
+            .map(|bs| bs.durable_segments())
+            .unwrap_or_default();
+        hub.publish(wal.generation(), wal_part, toast);
     }
 
     /// Take back a put answered INTERNAL_ERROR because its WAL record failed,
@@ -4820,6 +4855,7 @@ struct StateConfig<'a> {
     fd_budget: Arc<FdBudget>,
     status: Arc<Status>,
     wal_observer: Option<Box<dyn WalObserver>>,
+    mirror: Option<Arc<crate::mirror::Hub>>,
     segment_sizes: SegmentSizes,
 }
 
@@ -4861,6 +4897,7 @@ impl Default for StateConfig<'_> {
             fd_budget: Arc::new(FdBudget::new(Some(0))),
             status: Arc::default(),
             wal_observer: None,
+            mirror: None,
             segment_sizes: SegmentSizes::default(),
         }
     }
@@ -4964,6 +5001,7 @@ fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
         fd_budget,
         status,
         wal_observer,
+        mirror,
         segment_sizes,
     } = cfg;
     let progress = status.progress.clone();
@@ -5242,6 +5280,9 @@ fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
         state.persist_legacy_cooldowns();
         // Schedule entries are in the WAL too; see `crate::schedule::store`.
         state.restore_schedules(dir, replayed_schedules)?;
+        if let Some(hub) = mirror {
+            state.attach_mirror(hub);
+        }
 
         // Enforce the in-memory budget after replay. The WAL on-disk size
         // is not a reliable proxy (tombstones, superseded records, and format
@@ -5269,13 +5310,13 @@ fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
             tombstone_count,
             dir
         );
-    } else if wal_observer.is_some() {
+    } else if wal_observer.is_some() || mirror.is_some() {
         // Same reflex as the other knobs that can't take effect (see the
         // --max-storage-bytes check above and `cli::server_config`'s
         // warnings): a hook that wires a replication observer without a WAL
         // directory gets a quietly non-replicating server otherwise. `ee/`'s
         // own hook refuses that before it gets here.
-        tracing::warn!("wal_observer ignored: no WAL directory configured");
+        tracing::warn!("wal_observer and mirror ignored: no WAL directory configured");
     }
 
     Ok(state)
@@ -5294,9 +5335,9 @@ pub const DEFAULT_PORT: u16 = 11300;
 /// hook `cli::run` takes does, or build one with [`Default::default`] and
 /// hand it to [`run`].
 ///
-/// The one field with no flag is `wal_observer`: a hook, not a knob. Only
-/// code can build an observer (`ee/`'s replication does), so a command line
-/// has nothing to say.
+/// The fields with no flag, `wal_observer` and `mirror`, are hooks, not
+/// knobs. Only code can build one (`ee/`'s replication does), so a command
+/// line has nothing to say.
 pub struct ServerConfig {
     /// Listen address, or `unix:<path>` for a Unix socket; see
     /// [`DEFAULT_LISTEN_ADDR`].
@@ -5338,6 +5379,9 @@ pub struct ServerConfig {
     /// first serving write; see [`WalObserver`]. Ignored (dropped) when
     /// `wal_dir` is `None` — with no WAL there are no records to observe.
     pub wal_observer: Option<Box<dyn WalObserver>>,
+    /// Where a standby's sender gets what it sends ([`crate::mirror`]).
+    /// Ignored when `wal_dir` is `None`.
+    pub mirror: Option<Arc<crate::mirror::Hub>>,
 }
 
 impl Default for ServerConfig {
@@ -5360,6 +5404,7 @@ impl Default for ServerConfig {
             conn_idle_timeout: None,
             tcp_keepalive: Some(Duration::from_secs(DEFAULT_TCP_KEEPALIVE_SECS)),
             wal_observer: None,
+            mirror: None,
         }
     }
 }
@@ -5404,6 +5449,7 @@ pub async fn run(config: ServerConfig) -> io::Result<()> {
         conn_idle_timeout,
         tcp_keepalive,
         wal_observer,
+        mirror,
     } = config;
     let on_unix_socket = net::unix_path(&addr).is_some();
     let fd_budget = Arc::new(
@@ -5442,6 +5488,7 @@ pub async fn run(config: ServerConfig) -> io::Result<()> {
         fd_budget: Arc::clone(&fd_budget),
         status: Arc::clone(&status),
         wal_observer,
+        mirror,
         segment_sizes: SegmentSizes::default(),
     })?;
     // A write the start made failed (a schedule moved in, a cooldown
@@ -6049,6 +6096,8 @@ async fn serve(
                         // (Immediate) in relaxed mode, so the return is moot.
                         let _ = state.sync_wal();
                     }
+                    // GC's removals, on a WAL with nothing to sync.
+                    state.publish_manifest();
                 }
                 _ = &mut key_timer, if key_timer_at.is_some() => {
                     // A finished timer stays ready: disarm it until the loop

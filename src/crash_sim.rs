@@ -379,6 +379,17 @@ pub struct Image {
 }
 
 impl Image {
+    /// An image of these files and nothing else, as a standby's sender
+    /// leaves one.
+    pub fn of_files(files: impl IntoIterator<Item = (PathBuf, Vec<u8>)>) -> Image {
+        let paths = files.into_iter();
+        Image {
+            paths: paths
+                .map(|(path, bytes)| (path, Left::File(bytes.into())))
+                .collect(),
+        }
+    }
+
     /// Write the image into `dir`, which must be empty.
     pub fn write_to(&self, dir: &Path) {
         for (path, left) in &self.paths {
