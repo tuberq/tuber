@@ -6,9 +6,10 @@ arrives as HTTP headers from a forward-auth proxy, and tuber's only two jobs
 are to be unreachable except through that proxy, and to fail closed when the
 headers are absent.
 
-> **Status:** design. The transport has been verified against Caddy 2.11.4
-> (results below); nothing here is implemented yet. Items marked *(clinch)*
-> are changes needed in the identity provider, not in tuber.
+> **Status:** design, in three phases (below). The transport has been
+> verified against Caddy 2.11.4 (results below); nothing here is implemented
+> yet. Items marked *(clinch)* are changes needed in the identity provider,
+> not in tuber.
 
 ## The shape
 
@@ -33,6 +34,27 @@ Two listeners, side by side:
 |---|---|---|
 | `-l/-p` (11300) | trusted network only | none — as today |
 | `--upgrade-listen` | **loopback or unix socket** | trusted headers from the proxy |
+
+## Phases
+
+1. **Plain HTTP, no auth.** The upgrade listener (`GET /tuber` with
+   `Upgrade: tuber`, then the protocol) and `http://` addresses in tuber-cli,
+   tuber-rs and tuber-gem. No proxy and no TLS crates. Tuber reads no identity
+   headers yet, so the listener can sit wherever the plain one can. It's the
+   first thing a beanstalkd client can't speak; `-l/-p` stays for those.
+2. **Caddy and clinch.** Caddy in front, with a Let's Encrypt certificate and
+   forward auth to clinch, and workers on `clk_` keys
+   ([Workers that come and go](#workers-that-come-and-go)). The listener
+   moves to loopback or a unix socket. Tuber reads `Remote-User` and
+   `Remote-Groups` onto the connection, gates the admin commands on a group,
+   and retires old connections ([Connection lifetime](#connection-lifetime)).
+   Clinch needs configuring, not changing.
+3. **People and tubes.** Device flow for the CLI and tuber-tui, once clinch
+   has the changes under [Open questions *(clinch)*](#open-questions-clinch),
+   and groups that grant tubes by pattern.
+
+`tuber proxy`, for beanstalkd libraries on another host, waits until one
+needs it.
 
 ## Why not OIDC in tuber
 
@@ -171,15 +193,34 @@ auth check, and rerun the row 7 test against it.
 ## Caddyfile
 
 ```caddyfile
-http://tuber.example.com {
+tuber.example.com {
 	forward_auth clinch:3000 {
 		uri /api/verify
-		copy_headers Remote-User Remote-Groups Remote-Email
+		copy_headers Remote-User Remote-Groups
 	}
 
-	reverse_proxy 127.0.0.1:11301
+	reverse_proxy unix//run/tuber/upgrade.sock {
+		header_up -Authorization
+		stream_close_delay 6h
+	}
 }
 ```
+
+- **The certificate** comes from Let's Encrypt, so the name must resolve
+  publicly and port 80 or 443 be reachable. A host only on the tailnet uses
+  its `*.ts.net` name, whose certificate Caddy gets from the local
+  tailscaled.
+- **`header_up -Authorization`**: tuber doesn't need the key once clinch has
+  checked it, and can't log what it never gets. The request to clinch still
+  carries it.
+- **`stream_close_delay`** keeps upgraded connections open across a config
+  reload ([Connection lifetime](#connection-lifetime)).
+- **Clinch on another host:** name it by URL and add
+  `header_up Host {upstream_hostport}` inside `forward_auth`, so clinch's own
+  proxy routes the request. Clinch still picks the application from
+  `X-Forwarded-Host`.
+- **A test on another port** needs the site written `http://…:port`
+  ([Implementation notes](#implementation-notes)).
 
 `copy_headers` **replaces** rather than merges. Two cases were tested and both
 fail closed:
@@ -203,6 +244,19 @@ pub struct ConnState {
 }
 ```
 
+Tuber reads `Remote-User` and `Remote-Groups`, the names Authelia and
+VoidAuth send, and no other header. Clinch sends `X-Remote-*` unless an
+application says otherwise, so set tuber's application in clinch to:
+
+```json
+{"user": "Remote-User", "groups": "Remote-Groups"}
+```
+
+A provider that names them differently is renamed in Caddy
+(`copy_headers X-Auth-Request-User>Remote-User`), so tuber needn't know which
+it's behind. Clinch's user is the key owner's email. Its admin header means a
+clinch admin, not a tuber one, and isn't copied.
+
 **Absent groups mean no permissions, never all permissions.** This is not
 theoretical: an access token lacking `groups` scope produces a successful
 authentication with no `Remote-Groups` header, and per the `copy_headers`
@@ -221,6 +275,36 @@ natural third level. Retrofitting a permission check into thirty-odd command
 handlers is far easier if the seam exists from the first commit, so add the
 check site even while it always returns "allowed".
 
+## Connection lifetime
+
+Clinch checks a key once, when the connection opens. Then clinch being down
+stops new connections, not open ones. But a revoked key keeps working on the
+connections it already opened until they close, which for a worker can be
+weeks.
+
+So tuber retires old connections:
+- **Past a maximum age** (hours, with jitter so workers don't all reconnect
+  together), tuber closes a connection between commands, once it holds no
+  reserved jobs. A reserve sent then is closed rather than answered: nothing
+  was reserved, so the worker reconnects and asks again, and clinch checks
+  the key again. Nothing goes back to the queue.
+- **A connection that never holds nothing** (a worker that reserves the next
+  job before deleting the last) is cut at a second, longer limit, and its
+  jobs go back as on any disconnect.
+- **An admin command closes every connection of a user**, for a revocation
+  that can't wait.
+
+Caddy has a hard limit of its own, `stream_timeout`, but it can't see
+reservations, so the limit belongs in tuber.
+
+**Caddy closes upgraded connections when its config reloads**, unless told
+not to. Any Caddyfile change, even to another site, would cut every worker at
+once, send every reserved job back, and have every worker hit clinch
+together. `stream_close_delay` keeps them open that long after a reload: set
+it longer than tuber's maximum age, so each connection retires itself first.
+A Caddy restart, as against a reload, still drops everything, as a tuber
+restart does.
+
 ## Credentials
 
 | Client | Credential | Why |
@@ -234,6 +318,27 @@ clinch, so token format changes need no tuber release.
 **v1 ships with API keys only.** The full path has been verified end to end
 against unmodified clinch with a `clk_` key, so none of tuber's work is blocked
 on the device-flow items below.
+
+### Workers that come and go
+
+Device flow is for a person at a terminal. A container that starts, works and
+is gone needs a credential that belongs to its deployment, not to itself.
+
+- **Make a `clk_` key once**, for tuber's application in clinch, and put it
+  in SOPS. Each container reads it as `TUBER_TOKEN` and writes nothing back,
+  so how often containers come and go doesn't matter.
+- **One key per deployment** (one app's workers, another's), so revoking one
+  stops only those.
+- **A key carries every group of the person who made it**, so a key you make
+  for workers carries your admin group. Until clinch can make a key with
+  fewer groups ([Open questions *(clinch)*](#open-questions-clinch)), make it
+  as a clinch user per deployment, in only the groups its workers need.
+  Clinch makes keys only for the signed-in user, so sign in as that user to
+  make one.
+
+Workload identity would need no secret at all: the platform signs a
+short-lived token for each container (Kubernetes service accounts, GitHub
+Actions, SPIFFE). Docker Compose has nothing that issues one.
 
 ### Device flow *(clinch)*
 
@@ -301,6 +406,22 @@ connect to `localhost:11300` unaware any of this exists. Same shape as
 cloud-sql-proxy. This is what keeps "tuber grew authentication" from meaning
 "tuber broke every existing client".
 
+## Other identity providers
+
+Tuber needs only the two headers, so which provider answers is Caddy's
+business.
+
+| Provider | Workers send | People | Notes |
+|---|---|---|---|
+| clinch | `Bearer clk_…` | device flow, once clinch has the changes below | header names set per application |
+| VoidAuth | `Basic`, a service user's password | `Basic` too | no API keys or device flow; sends `Remote-*` already; the service user can't require MFA, since `Basic` proves only a password |
+| Okta | a client-credentials token, fetched at each connect | device flow | no forward-auth endpoint, so oauth2-proxy stands where clinch does, checks the token (`--skip-jwt-bearer-tokens`) and sends `X-Auth-Request-*`, renamed in Caddy |
+
+An Okta client-credentials token has no user and no groups, and the client
+secret it's fetched with sits in SOPS as a `clk_` key would. Tokens for your
+own services need an Okta custom authorization server. The VoidAuth row is
+from its source (2026-12-13); the Okta row is untested.
+
 ## Implementation notes
 
 **The upgrade carry-over.** After consuming headers up to `\r\n\r\n`, the
@@ -341,27 +462,14 @@ prefix.
    listener can't do. Leaning: a unix socket by default, the secret for a
    proxy on another host.
 
-2. **Revocation doesn't reach open connections.** Identity is checked once,
-   at the upgrade. A worker connected before its key was revoked keeps that
-   identity until it reconnects, which for a long-lived worker can be weeks.
-   Options:
-   - A maximum age for an upgraded connection, after which tuber closes it
-     and the client reconnects through the proxy. It bounds how long a
-     revoked identity lasts, and tuber needs to know nothing about clinch.
-     A worker holding a reservation loses it at the close, as on any
-     disconnect, so the age wants to be long (hours) and jittered.
-   - Re-verifying each connection with the auth service now and then. Tuber
-     would have to call clinch, which this design avoids.
-   - An admin command that closes every connection with a given identity, run
-     as part of revoking. Immediate, but it relies on someone remembering it.
-
-   Leaning: the maximum age, plus the admin command for when hours is too
-   long. Without either, the operator docs must say that revoking a key
-   takes effect only once the workers using it reconnect.
+2. **How long a connection lives:** the maximum age, and the second limit
+   for a connection that never holds nothing
+   ([Connection lifetime](#connection-lifetime)).
 
 ## Open questions *(clinch)*
 
-None of these block tuber's implementation; all of them block device flow.
+None of these block tuber's implementation. 1 and 2 block device flow, and
+were still open in clinch 0.20.7 (2026-12-13).
 
 1. **`/api/verify` accepts `clk_` API keys only.** `authenticate_bearer_token`
    does one `ApiKey.find_by_token` lookup, so an OIDC access token returns 401.
@@ -399,6 +507,12 @@ None of these block tuber's implementation; all of them block device flow.
    a long-lived worker — or rclone against WebDAV — a non-expiring key pinned to
    one application is the right object.
 
+4. **A key carries all of its owner's groups.** `headers_for_user` sends
+   every group the key's owner is in, so a key an admin makes opens the admin
+   commands. A key that carries fewer groups, chosen when it's made, or keys
+   an admin can make for a service user, would scope worker keys without a
+   clinch user per deployment.
+
 ## Verified behaviour
 
 Against Caddy 2.11.4, with stand-ins for clinch's `/api/verify` and tuber's
@@ -417,3 +531,16 @@ upgrade listener.
 | 9 | `Host` with and without port | `X-Forwarded-Host` mirrors it exactly |
 | 10 | Auth service `302` | passed to the client verbatim, `Via: 1.1 Caddy` |
 | 11 | Forged `Host`, host-matched site block | empty `200` from Caddy; reaches nothing — **invariant 2** |
+
+## History
+
+- **2026-10-14:** designed, with the transport verified against Caddy 2.11.4.
+- **2026-12-13:**
+  - added the phases, with plain HTTP first;
+  - added workers that come and go, the header names,
+    `header_up -Authorization`, and Caddy closing upgrades on a reload;
+  - added connection lifetime, which settled the revocation question, and
+    other providers;
+  - OIDC inside tuber, brokering the device flow as silo does, was weighed
+    again and rejected again, for the reasons under
+    [Why not OIDC in tuber](#why-not-oidc-in-tuber).
