@@ -232,6 +232,14 @@ fn check(args: &CheckArgs, report: &mut Report) -> Result<i32, String> {
     let in_source =
         |text: &str| text.replace(&copy.0.display().to_string(), &source.display().to_string());
 
+    // A standby's copy, which a start refuses without --promote. With it,
+    // the start first makes the directory what the copy's list says, so only
+    // the segments that leaves count below.
+    let is_standbys = standby::is_standbys(&copy.0).map_err(|e| e.to_string())?;
+    if is_standbys && let Err(e) = standby::settle_as_promoted(&copy.0, args.wal_skip_corrupt) {
+        return stopped(report, &e, &in_source);
+    }
+
     // The format gate, first, as a start has it: a refusal only without
     // --migrate-wal. The copy is migrated either way, to show the result.
     let versions = match Wal::open(&copy.0, WalConfig::default()) {
@@ -260,8 +268,6 @@ fn check(args: &CheckArgs, report: &mut Report) -> Result<i32, String> {
         Err(e) => return stopped(report, &e, &in_source),
     };
     let needs_migrate = versions.filter(|v| v.newest < WAL_VERSION).map(|v| v.min);
-    // Likewise a standby's copy, which a start refuses without --promote.
-    let is_standbys = standby::is_standbys(&copy.0).map_err(|e| e.to_string())?;
 
     let started = Instant::now();
     let outcome = crate::server::check_startup(CheckConfig {

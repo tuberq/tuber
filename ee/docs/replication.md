@@ -191,8 +191,15 @@ that first, and so does `--promote`:
 - Stopped after, it lists *b*, and the removals are finished.
 
 So one record per manifest is enough, and nothing needs to say that an apply is
-in progress. A listed segment that's missing or short is damage: it was fsynced
-before it was listed.
+in progress. Settling ends with everything fsynced, including what it found
+already as listed. A process killed partway may have removed or cut that
+without reaching the fsync, and a power cut could still undo it.
+
+**A listed segment that's missing or short is damage:** it was fsynced before it
+was listed. `--promote` refuses, and so does a receiver. If the primary is gone
+and this copy is all there is, `--promote --wal-skip-corrupt` promotes it
+without what it lacks, and logs each such segment as an error. `tuber check`
+says beforehand what that loses.
 
 **A failed write or fsync stops the receiver** (exit 74, as the server does,
 #42), since Linux may keep bytes in the cache that never reached the disk. The
@@ -269,7 +276,8 @@ A start without `--follow` on a directory with a `mirror` file refuses unless
 given `--promote` (Failover, below). A standby restarted with the wrong flags
 can't start handing out old jobs. `tuber check` on such a directory says it
 takes `--promote`, as it does for `--migrate-wal`, and promotes its own copy to
-show the result.
+show the result. It settles that copy before it reads any segment's version,
+as the start does, so a segment an unfinished apply left there doesn't count.
 
 **A check start, now and then.** Every hour by default, between manifests,
 the receiver copies its directory into `mirror-check/` inside it and runs on
@@ -523,7 +531,8 @@ generation in the segment header, and `Wal::promote`, stay.
   the next or a much later one, and at each fsync and removal take what a crash
   could leave. `--promote` on it finds exactly what the manifest it lists had,
   raises the generation once, and cuts nothing. So does one after a crash while
-  promoting. The apply there is the test's own; the receiver's takes its place.
+  promoting, and one after a kill, a start that answers a put, and then a power
+  cut. The apply there is the test's own; the receiver's takes its place.
 - **Every image of the standby starts.** Run the crash tests' workload with a
   mirror attached in-process. At each of the standby's fsyncs and removals,
   take every image the crash simulator would and start on it. Check that it

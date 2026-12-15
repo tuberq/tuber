@@ -5190,7 +5190,8 @@ fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
         // Before that, a standby's copy is refused, or with --promote made
         // what its `mirror` file says it is.
         let lock = crate::wal::DirLock::take(dir)?;
-        let mut promotion = crate::standby::Promotion::begin(dir, promote, &lock)?;
+        let mut promotion =
+            crate::standby::Promotion::begin(dir, promote, wal_skip_corrupt, &lock)?;
         let mut wal = Wal::open_locked(
             dir,
             crate::wal::WalConfig {
@@ -5201,6 +5202,9 @@ fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
             lock,
         )?;
         wal.set_progress(progress.clone());
+        if let Some(promotion) = &mut promotion {
+            wal.add_startup_changes(promotion.take_changes());
+        }
 
         // Legacy-format gate: pre-v5 records carry inline bodies that the
         // replay path lifts into the body store. We refuse to migrate

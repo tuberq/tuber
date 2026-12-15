@@ -12,19 +12,22 @@
 //!   gone, so a restart needs no flag.
 //! - **A crash during that start changes none of this**: until it's done the
 //!   directory takes `--promote`, and the start after finds the same.
+//! - **Nor does a process killed, the standby's or that start, and then a power
+//!   cut** after the next start has taken a job: what the killed one hadn't
+//!   fsynced is there for the next to go by, and then may not be.
 //!
 //! The later manifest is often not the next one. Then the segments between
 //! were never sent, as after an outage, and partway through the apply the
 //! standby holds what no crash of the primary could have left.
 //!
 //! `TUBER_CRASH_SEED`, `TUBER_CRASH_STEPS` and `TUBER_CRASH_IMAGES` change the
-//! run as they do the crash tests', and `TUBER_CRASH_APPLIES` how many applies
-//! are tried.
+//! run as they do the crash tests', `TUBER_CRASH_APPLIES` how many applies are
+//! tried, and `TUBER_CRASH_KILLS` how many kills, over all of them.
 
-use super::crash_tests::{Driver, Faults, View, diff, env, start_on, view, workload};
+use super::crash_tests::{Driver, Faults, View, diff, env, put_synced, start_on, view, workload};
 use super::*;
 use crate::body_store::{fsync_dir, fsync_file};
-use crate::crash_sim::{Image, Recorder, Rng};
+use crate::crash_sim::{CrashPoint, Image, Recorder, Rng, Steps};
 use crate::mirror::{Durable, Store};
 use crate::standby::{Held, MirrorFile, Refused, State, is_standbys};
 use std::fs;
@@ -154,21 +157,22 @@ fn serves_as_promoted(dir: &Path, strict: bool, expected: &View) -> Result<(), S
 }
 
 /// Crash while the standby `dir` is promoted, at each of its points, and
-/// promote what that leaves. Returns how many that was.
+/// promote what that leaves. Returns how many that was, and the points.
 fn crash_promoting(
     image: &Image,
     strict: bool,
     expected: &View,
     max: usize,
     rng: &mut Rng,
-) -> usize {
+) -> (usize, Vec<CrashPoint>) {
     let dir = tempfile::tempdir().unwrap();
     image.write_to(dir.path());
     let rec = Recorder::start(dir.path());
     drop(start_on(dir.path(), strict, true).unwrap());
     rec.point("the end of the start");
     let mut tried = 0;
-    for point in rec.finish() {
+    let points = rec.finish();
+    for point in &points {
         for image in point.images(max, rng) {
             tried += 1;
             let dir = tempfile::tempdir().unwrap();
@@ -186,6 +190,92 @@ fn crash_promoting(
             });
         }
     }
+    (tried, points)
+}
+
+/// The process killed at `point`, the standby's or a start's promoting it,
+/// then a start that takes a job, and the power cut at each of that one's
+/// points. `expected` is what a start finds on the directory, by what its
+/// `mirror` file lists, if it lists anything. Returns how many were tried.
+fn kill_then_crash(
+    point: &CrashPoint,
+    strict: bool,
+    expected: &dyn Fn(Option<&Held>) -> View,
+    max: usize,
+    rng: &mut Rng,
+) -> usize {
+    let lists = |dir: &Path| match is_standbys(dir).unwrap() {
+        true => match MirrorFile::read(dir).unwrap().state {
+            State::Following(held) => Some(held),
+            State::Promoting { .. } => None,
+        },
+        false => None,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let rec = Recorder::after_kill(dir.path(), point);
+    let promote_it = is_standbys(dir.path()).unwrap();
+    let before = expected(lists(dir.path()).as_ref());
+    let failed = |e: String| -> ! {
+        panic!("killed at {:?}, then started again: {e}", point.what);
+    };
+    let mut s = start_on(dir.path(), strict, promote_it).unwrap_or_else(|e| failed(e.to_string()));
+    if view(&s) != before {
+        failed(format!(
+            "it found something else:\n{}",
+            diff(&before, &view(&s))
+        ));
+    }
+    rec.set_steps(Steps {
+        durable: 0,
+        begun: 1,
+    });
+    put_synced(&mut s);
+    let after = view(&s);
+    rec.set_steps(Steps {
+        durable: 1,
+        begun: 1,
+    });
+    rec.point("the job is synced");
+    drop(s);
+
+    let mut tried = 0;
+    for cut in rec.finish() {
+        for image in cut.images(max, rng) {
+            tried += 1;
+            let dir = tempfile::tempdir().unwrap();
+            image.write_to(dir.path());
+            let standbys = is_standbys(dir.path()).unwrap();
+            let before = match lists(dir.path()) {
+                Some(held) => expected(Some(&held)),
+                None => before.clone(),
+            };
+            let check = |found: &View| match standbys {
+                true => promote(dir.path(), strict, found),
+                false => serves_as_promoted(dir.path(), strict, found),
+            };
+            // Which of the two is there, so a start doesn't have to be tried
+            // twice on one directory.
+            let probe = tempfile::tempdir().unwrap();
+            image.write_to(probe.path());
+            let has_it = start_on(probe.path(), strict, standbys)
+                .is_ok_and(|s| view(&s).len() > before.len());
+            let checked = match (cut.steps.durable, cut.steps.begun, has_it) {
+                (1, ..) | (_, 1, true) => check(&after),
+                _ => check(&before),
+            };
+            if let Err(e) = checked {
+                panic!(
+                    "killed at {:?}, started again, then a power cut at {:?} (steps {}..={}): \
+                     {e}\nthe image:\n{}",
+                    point.what,
+                    cut.what,
+                    cut.steps.durable,
+                    cut.steps.begun,
+                    image.describe()
+                );
+            }
+        }
+    }
     tried
 }
 
@@ -194,6 +284,7 @@ fn promotion_test(strict: bool) {
     let steps = env("TUBER_CRASH_STEPS", 160) as usize;
     let per_point = env("TUBER_CRASH_IMAGES", 6) as usize;
     let applies = env("TUBER_CRASH_APPLIES", 8) as usize;
+    let kills = env("TUBER_CRASH_KILLS", 24) as usize;
     let mut rng = Rng::new(seed);
     let _fast = crate::crash_sim::skip_fsyncs();
 
@@ -204,6 +295,7 @@ fn promotion_test(strict: bool) {
     drop(d);
 
     let (mut images_tried, mut first_copies, mut taken_back, mut crashed_again) = (0, 0, 0, 0);
+    let mut after_kills = 0;
     for i in 0..applies {
         // The standby's first copy, the next manifest, one a little later,
         // and one after any gap.
@@ -241,7 +333,8 @@ fn promotion_test(strict: bool) {
         rec.point("the end of the apply");
         let mut seen = std::collections::HashSet::new();
         let mut to_crash_again = Vec::new();
-        for point in rec.finish() {
+        let points = rec.finish();
+        for point in &points {
             for image in point.images(per_point, &mut rng) {
                 if !seen.insert(image.key()) {
                     continue;
@@ -282,16 +375,38 @@ fn promotion_test(strict: bool) {
             }
         }
         // Early in the apply, in the middle, and late.
+        let mut promoting = Vec::new();
         for k in [1, 2, 3] {
             let (image, expected) = &to_crash_again[(to_crash_again.len() - 1) * k / 3];
-            crashed_again += crash_promoting(image, strict, expected, 3, &mut rng);
+            let (tried, points) = crash_promoting(image, strict, expected, 3, &mut rng);
+            crashed_again += tried;
+            promoting.push((points, *expected));
+        }
+        // A first copy killed partway is refused, so there's no start to try.
+        let older = a.as_ref().map(|a| &a.view);
+        let applying = older.map(|view| (&points, view));
+        for n in 0..kills.div_ceil(applies) {
+            let (points, older) = match applying {
+                Some(applying) if n % 2 == 0 => applying,
+                _ => {
+                    let (points, view) = &promoting[rng.below(promoting.len())];
+                    (points, *view)
+                }
+            };
+            let expected = |lists: Option<&Held>| match lists {
+                Some(held) if *held == b.held => b.view.clone(),
+                _ => older.clone(),
+            };
+            let point = &points[rng.below(points.len())];
+            after_kills += kill_then_crash(point, strict, &expected, 2, &mut rng);
         }
     }
     assert!(first_copies > 0 && taken_back > 0 && crashed_again > 0);
     eprintln!(
         "promotion test ({}): {} manifests, {applies} applies, {images_tried} images of a crash \
          during one ({first_copies} of part of a first copy, {taken_back} taken back), \
-         {crashed_again} of a crash while promoting",
+         {crashed_again} of a crash while promoting, {after_kills} of a power cut after one of \
+         {kills} kills",
         if strict { "strict" } else { "relaxed" },
         manifests.len(),
     );

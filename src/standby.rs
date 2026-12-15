@@ -39,7 +39,7 @@ use jiff::{SignedDuration, Timestamp};
 
 use crate::body_store::{fsync_dir, fsync_file};
 use crate::mirror::{Durable, Manifest, Store};
-use crate::wal::{Damaged, DirLock, Wal};
+use crate::wal::{ChangeAction, Damaged, DirLock, StartupChange, Wal};
 
 /// The file's name, in the WAL directory.
 pub const FILE: &str = "mirror";
@@ -262,15 +262,22 @@ impl MirrorFile {
 /// get to them. Safe to stop and run again. The caller has the directory's
 /// lock.
 ///
+/// All of it is durable on return, whatever was already so before: a
+/// removal or a cut that a killed process got as far as, but not to its
+/// fsync, looks done, and a power cut could still undo it.
+///
 /// [`Damaged`], before anything is changed, if a segment it lists is missing
-/// or short: the standby fsynced it before listing it.
-pub fn settle(dir: &Path, held: &Held) -> io::Result<()> {
+/// or short: the standby fsynced it before listing it. With `skip_corrupt`
+/// (`--wal-skip-corrupt`) the rest is settled instead, and what's lacking is
+/// returned.
+pub fn settle(dir: &Path, held: &Held, skip_corrupt: bool) -> io::Result<Vec<StartupChange>> {
     // What follows can't be undone, so the file it goes by has to be what a
     // crash here would leave.
     let file = dir.join(FILE);
     fsync_file(&file, || File::open(&file)?.sync_all())?;
     fsync_dir(dir)?;
 
+    let mut lacks = Vec::new();
     let mut found = Vec::new();
     for store in [Store::Wal, Store::Toast] {
         let mut on_disk = BTreeMap::new();
@@ -280,18 +287,38 @@ pub fn settle(dir: &Path, held: &Held) -> io::Result<()> {
         for listed in held.segments(store) {
             let has = on_disk.get(&listed.seq).copied();
             if has.is_none_or(|len| len < listed.len) {
-                return Err(Damaged(format!(
-                    "{} {}, but this standby had {} bytes of it on disk, by its {}. Make the \
-                     copy again",
-                    store.path(dir, listed.seq).display(),
-                    has.map_or("is missing".into(), |len| format!("has {len} bytes")),
-                    listed.len,
-                    file.display(),
-                ))
-                .into());
+                lacks.push(StartupChange {
+                    path: store.path(dir, listed.seq),
+                    found: format!(
+                        "{}, but this standby had {} bytes of it on disk, by its `{FILE}` file",
+                        has.map_or("is missing".into(), |len| format!("has {len} bytes")),
+                        listed.len,
+                    ),
+                    action: ChangeAction::Missing,
+                    lost: true,
+                });
             }
         }
         found.push((store, on_disk));
+    }
+    if let Some(first) = lacks.first()
+        && !skip_corrupt
+    {
+        let more = match lacks.len() {
+            1 => String::new(),
+            n => format!(" (and {} more like it)", n - 1),
+        };
+        return Err(Damaged(format!(
+            "{} {}{more}. If the primary can still run, make the copy again. If this copy is all \
+             there is, start with --wal-skip-corrupt (env TUBER_WAL_SKIP_CORRUPT) to promote it \
+             without what it lacks",
+            first.path.display(),
+            first.found,
+        ))
+        .into());
+    }
+    for lack in &lacks {
+        tracing::error!("{lack}");
     }
 
     // The WAL before TOAST, so no record is ever without its body.
@@ -325,8 +352,17 @@ pub fn settle(dir: &Path, held: &Held) -> io::Result<()> {
                 remove(&store.path(dir, seq))?;
             }
         }
+        // What was already as listed may have been made so by a process
+        // killed before its fsync.
+        for &seq in listed.keys().filter(|seq| on_disk.contains_key(seq)) {
+            let path = store.path(dir, seq);
+            fsync_file(&path, || File::open(&path)?.sync_all())?;
+        }
+        if store.folder(dir).exists() {
+            fsync_dir(&store.folder(dir))?;
+        }
     }
-    Ok(())
+    Ok(lacks)
 }
 
 /// Remove a file, durably, before the next thing is done.
@@ -336,6 +372,31 @@ fn remove(path: &Path) -> io::Result<()> {
     fs::remove_file(path)?;
     tracing::info!("{}: removed", path.display());
     fsync_dir(path.parent().unwrap_or(Path::new(".")))
+}
+
+/// The `mirror` file of `dir`, which is to be promoted. [`Refused`] if its
+/// first copy was never finished.
+fn read_whole_copy(dir: &Path) -> io::Result<MirrorFile> {
+    let file = MirrorFile::read(dir)?;
+    if let State::Following(Held { updated: None, .. }) = file.state {
+        return Err(Refused(format!(
+            "{} is a standby's first copy of {}, and it was never finished, so there is nothing \
+             to promote",
+            dir.display(),
+            file.from
+        ))
+        .into());
+    }
+    Ok(file)
+}
+
+/// Do to `dir`, a standby's, what a start with `--promote` does before it
+/// opens any segment, so `tuber check` sees the ones that start would.
+pub(crate) fn settle_as_promoted(dir: &Path, skip_corrupt: bool) -> io::Result<()> {
+    if let State::Following(held) = read_whole_copy(dir)?.state {
+        settle(dir, &held, skip_corrupt)?;
+    }
+    Ok(())
 }
 
 /// A start with `--promote` on a standby's directory, making it a primary's.
@@ -349,15 +410,18 @@ fn remove(path: &Path) -> io::Result<()> {
 pub(crate) struct Promotion {
     dir: PathBuf,
     file: MirrorFile,
+    /// What the copy lacked, for the WAL's list of what the start did.
+    changes: Vec<StartupChange>,
 }
 
 impl Promotion {
     /// Begin, if `dir` is a standby's: settle its files, for the start to open.
     /// [`Refused`] if it is and the start wasn't given `--promote`, or if
-    /// there's no whole copy to promote.
+    /// there's no whole copy to promote. `skip_corrupt` as in [`settle`].
     pub(crate) fn begin(
         dir: &Path,
         promote: bool,
+        skip_corrupt: bool,
         _held_throughout: &DirLock,
     ) -> io::Result<Option<Promotion>> {
         if !is_standbys(dir)? {
@@ -376,27 +440,21 @@ impl Promotion {
             ))
             .into());
         }
-        let file = MirrorFile::read(dir)?;
+        let file = read_whole_copy(dir)?;
+        let mut changes = Vec::new();
         match &file.state {
             State::Following(held) => {
-                let Some(updated) = held.updated else {
-                    return Err(Refused(format!(
-                        "{} is a standby's first copy of {}, and it was never finished, so \
-                         there is nothing to promote",
-                        dir.display(),
-                        file.from
-                    ))
-                    .into());
-                };
-                // A primary with nothing to do sends nothing, so an old time
-                // isn't always an old copy.
-                let ago = Timestamp::now().as_second() - updated.as_second();
-                tracing::warn!(
-                    "promoting this standby's copy of {}, last changed at {updated} ({:#} ago)",
-                    file.from,
-                    SignedDuration::from_secs(ago.max(0)),
-                );
-                settle(dir, held)?;
+                if let Some(updated) = held.updated {
+                    // A primary with nothing to do sends nothing, so an old
+                    // time isn't always an old copy.
+                    let ago = Timestamp::now().as_second() - updated.as_second();
+                    tracing::warn!(
+                        "promoting this standby's copy of {}, last changed at {updated} ({:#} ago)",
+                        file.from,
+                        SignedDuration::from_secs(ago.max(0)),
+                    );
+                }
+                changes = settle(dir, held, skip_corrupt)?;
             }
             State::Promoting { .. } => tracing::warn!(
                 "finishing the promotion of this standby's copy of {}, which was cut short",
@@ -413,7 +471,13 @@ impl Promotion {
         Ok(Some(Promotion {
             dir: dir.to_path_buf(),
             file,
+            changes,
         }))
+    }
+
+    /// What the copy lacked and was promoted without (`--wal-skip-corrupt`).
+    pub(crate) fn take_changes(&mut self) -> Vec<StartupChange> {
+        std::mem::take(&mut self.changes)
     }
 
     /// The start is about to change the directory, whose WAL is at
@@ -453,6 +517,7 @@ impl Promotion {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crash_sim::{Recorder, Rng};
 
     fn durable(seq: u64, len: u64) -> Durable {
         Durable { seq, len }
@@ -555,10 +620,10 @@ mod tests {
         let dir = dir_of(&[(2, 50), (3, 40), (4, 60), (5, 9)], &[(1, 30), (2, 16)]);
         let held = held(&[(2, 50), (3, 25)], &[(1, 20)]);
         following(held.clone()).write(dir.path()).unwrap();
-        settle(dir.path(), &held).unwrap();
+        settle(dir.path(), &held, false).unwrap();
         assert_eq!(lengths(dir.path()), [vec![(2, 50), (3, 25)], vec![(1, 20)]]);
         assert_eq!(fs::read(Store::Wal.path(dir.path(), 3)).unwrap(), [3; 25]);
-        settle(dir.path(), &held).unwrap();
+        settle(dir.path(), &held, false).unwrap();
         assert_eq!(lengths(dir.path()), [vec![(2, 50), (3, 25)], vec![(1, 20)]]);
     }
 
@@ -567,7 +632,7 @@ mod tests {
         let dir = dir_of(&[(1, 50), (2, 50), (4, 10)], &[(0, 30), (1, 30), (2, 30)]);
         let held = held(&[(4, 10)], &[(0, 30), (2, 30)]);
         following(held.clone()).write(dir.path()).unwrap();
-        settle(dir.path(), &held).unwrap();
+        settle(dir.path(), &held, false).unwrap();
         assert_eq!(lengths(dir.path()), [vec![(4, 10)], vec![(0, 30), (2, 30)]]);
     }
 
@@ -580,7 +645,7 @@ mod tests {
         following(held(&[(1, 50), (2, 50)], &[]))
             .write(dir.path())
             .unwrap();
-        let rec = crate::crash_sim::Recorder::start(dir.path());
+        let rec = Recorder::start(dir.path());
         let new = held(&[(2, 50)], &[]);
         let (tmp, file) = (dir.path().join("mirror.tmp"), dir.path().join(FILE));
         fs::write(&tmp, following(new.clone()).to_text()).unwrap();
@@ -588,7 +653,7 @@ mod tests {
         fs::rename(&tmp, &file).unwrap();
         crate::crash_sim::renamed(&tmp, &file);
 
-        settle(dir.path(), &new).unwrap();
+        settle(dir.path(), &new, false).unwrap();
         let mut rng = crate::crash_sim::Rng::new(1);
         let mut old = 0;
         for point in rec.finish() {
@@ -599,7 +664,8 @@ mod tests {
                     panic!("it was never promoting");
                 };
                 old += (lists != new) as u32;
-                settle(left.path(), &lists).unwrap_or_else(|e| panic!("{}: {e}", point.what));
+                settle(left.path(), &lists, false)
+                    .unwrap_or_else(|e| panic!("{}: {e}", point.what));
             }
         }
         assert!(old > 0, "no crash left the old file");
@@ -612,10 +678,52 @@ mod tests {
             let held = held(&[(2, 25)], &[]);
             following(held.clone()).write(dir.path()).unwrap();
             let before = lengths(dir.path());
-            let err = settle(dir.path(), &held).unwrap_err();
+            let err = settle(dir.path(), &held, false).unwrap_err();
             assert!(err.get_ref().unwrap().is::<Damaged>(), "{err}");
             assert!(err.to_string().contains("binlog.000002"), "{err}");
+            assert!(err.to_string().contains("--wal-skip-corrupt"), "{err}");
             assert_eq!(lengths(dir.path()), before, "changed before refusing");
+        }
+    }
+
+    #[test]
+    fn skipping_damage_settles_the_rest_and_says_what_is_lacking() {
+        let dir = dir_of(&[(1, 50), (2, 24), (5, 10)], &[(3, 40), (4, 9)]);
+        let held = held(&[(2, 25), (3, 7)], &[(3, 30)]);
+        following(held.clone()).write(dir.path()).unwrap();
+        let lacks = settle(dir.path(), &held, true).unwrap();
+        let of: Vec<_> = lacks
+            .iter()
+            .map(|c| c.path.file_name().unwrap().to_str().unwrap())
+            .collect();
+        assert_eq!(of, ["binlog.000002", "binlog.000003"]);
+        assert!(lacks.iter().all(|c| c.lost), "{lacks:?}");
+        assert_eq!(lengths(dir.path()), [vec![(2, 24)], vec![(3, 30)]]);
+    }
+
+    /// A process killed partway through settling leaves files as they should
+    /// be, but perhaps not durably so.
+    #[test]
+    fn settling_again_after_a_kill_makes_what_the_first_did_durable() {
+        let dir = dir_of(&[(1, 50), (2, 40), (3, 5)], &[(1, 60), (2, 8)]);
+        let held = held(&[(2, 25)], &[(1, 30)]);
+        following(held.clone()).write(dir.path()).unwrap();
+        let _fast = crate::crash_sim::skip_fsyncs();
+        let rec = Recorder::start(dir.path());
+        settle(dir.path(), &held, false).unwrap();
+        rec.point("the end");
+        let settled = lengths(dir.path());
+        for point in rec.finish() {
+            let left = tempfile::tempdir().unwrap();
+            let rec = Recorder::after_kill(left.path(), &point);
+            settle(left.path(), &held, false).unwrap();
+            rec.point("a power cut");
+            let points = rec.finish();
+            for image in points.last().unwrap().images(8, &mut Rng::new(1)) {
+                let left = tempfile::tempdir().unwrap();
+                image.write_to(left.path());
+                assert_eq!(lengths(left.path()), settled, "killed at {}", point.what);
+            }
         }
     }
 }

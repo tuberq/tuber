@@ -366,6 +366,9 @@ pub enum ChangeAction {
     /// Left as it is: it ends before the TOAST recovery point, so the
     /// bodies that were past its end are gone.
     EndsEarly,
+    /// A standby's copy lacks some or all of a segment it had fsynced, and
+    /// was promoted without it.
+    Missing,
 }
 
 impl std::fmt::Display for StartupChange {
@@ -383,6 +386,7 @@ impl std::fmt::Display for StartupChange {
             ChangeAction::Removed => write!(f, "removed")?,
             ChangeAction::HeaderRewritten => write!(f, "header written again")?,
             ChangeAction::EndsEarly => write!(f, "the bodies past its end are gone")?,
+            ChangeAction::Missing => write!(f, "promoted without what it lacks")?,
         }
         if !self.lost {
             write!(f, " (what a crash leaves)")?;
@@ -2947,6 +2951,11 @@ impl Wal {
     /// each one it cut, set aside or removed, in order.
     pub fn startup_changes(&self) -> &[StartupChange] {
         &self.startup_changes
+    }
+
+    /// Add what the start did, or went without, before it opened the WAL.
+    pub fn add_startup_changes(&mut self, changes: Vec<StartupChange>) {
+        self.startup_changes.extend(changes);
     }
 
     /// Drop the reference a record holds on its segment, once what it

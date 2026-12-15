@@ -249,3 +249,91 @@ fn tuber_check_says_a_standbys_copy_takes_promote_and_shows_the_result() {
     assert_eq!(code, 1, "{report}");
     assert!(report.contains("never finished"), "{report}");
 }
+
+/// A segment file of a WAL version, with no records.
+fn empty_segment(version: u32) -> Vec<u8> {
+    let mut segment = b"TWAL".to_vec();
+    segment.extend_from_slice(&version.to_le_bytes());
+    segment.extend_from_slice(&0u32.to_le_bytes());
+    segment
+}
+
+/// A standby stopped partway through an update holds segments its list
+/// doesn't have, which a start with --promote removes. What they are is no
+/// matter to it, so it mustn't be to the check.
+#[test]
+fn tuber_check_goes_by_what_the_copy_lists_not_what_an_update_left() {
+    // The primary was upgraded mid-update, to a version this can't read.
+    let dir = tempfile::tempdir().unwrap();
+    let wal = dir.path().join("wal");
+    standby(dir.path());
+    let newest = *Store::Wal.segments(&wal).unwrap().last().unwrap();
+    std::fs::write(Store::Wal.path(&wal, newest + 1), empty_segment(11)).unwrap();
+    let (code, report) = check(dir.path(), &["--promote"]);
+    assert_eq!(code, 0, "{report}");
+    assert!(report.contains("WAL        1 segment,"), "{report}");
+
+    // Or to one that this does read, from one that takes --migrate-wal.
+    let dir = tempfile::tempdir().unwrap();
+    let wal = dir.path().join("wal");
+    std::fs::create_dir(&wal).unwrap();
+    std::fs::write(Store::Wal.path(&wal, 1), empty_segment(9)).unwrap();
+    make_a_standbys(&wal, true);
+    std::fs::write(Store::Wal.path(&wal, 2), empty_segment(10)).unwrap();
+    let (code, report) = check(dir.path(), &["--promote"]);
+    assert_eq!(code, 1, "{report}");
+    assert!(
+        report.contains("refuses: needs --migrate-wal (the WAL holds v9 segments)"),
+        "{report}"
+    );
+    let said = refused(dir.path(), &["--promote"]);
+    assert!(said.contains("--migrate-wal"), "{said}");
+    let (_server, mut client) = serve(dir.path(), &["--promote", "--migrate-wal"]);
+    assert_eq!(client.stat("binlog-generation"), 1);
+}
+
+/// With the primary gone, a damaged copy may be all there is.
+#[test]
+fn a_damaged_copy_is_promoted_with_wal_skip_corrupt() {
+    for missing in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = dir.path().join("wal");
+        standby(dir.path());
+        let toast = Store::Toast.segments(&wal).unwrap();
+        let path = Store::Toast.path(&wal, toast[0]);
+        if missing {
+            std::fs::remove_file(&path).unwrap();
+        } else {
+            let len = std::fs::metadata(&path).unwrap().len();
+            let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            f.set_len(len - 100).unwrap();
+        }
+
+        let said = refused(dir.path(), &["--promote"]);
+        assert!(said.contains("body."), "{said}");
+        assert!(said.contains("--wal-skip-corrupt"), "{said}");
+        assert!(wal.join(FILE).exists(), "the refusal changed it");
+        let (code, report) = check(dir.path(), &["--promote"]);
+        assert_eq!(code, 2, "{report}");
+        let (code, report) = check(dir.path(), &["--promote", "--wal-skip-corrupt"]);
+        assert_eq!(code, 2, "{report}");
+        assert!(
+            report.contains("promoted without what it lacks"),
+            "{report}"
+        );
+        assert!(report.contains("1 (ready 0, reserved 1,"), "{report}");
+
+        // The job whose body was there is served, the other is gone.
+        let args = ["--promote", "--wal-skip-corrupt"];
+        let (server, mut client) = serve(dir.path(), &args);
+        assert_eq!(client.stat("binlog-generation"), 1, "missing={missing}");
+        client.ck("session w1", "SESSION resumed");
+        client.ck("delete 1", "DELETED");
+        client.ck("peek 2", "NOT_FOUND");
+        assert!(!wal.join(FILE).exists());
+        drop(server);
+        // Once is enough.
+        let (_server, mut client) = serve(dir.path(), &[]);
+        assert_eq!(client.stat("binlog-generation"), 1, "missing={missing}");
+    }
+}
