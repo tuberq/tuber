@@ -50,6 +50,13 @@ const JOB_OVERHEAD_BYTES: u64 = 512;
 /// keys, about 105 of it the expiry index.
 const TOMBSTONE_OVERHEAD_BYTES: u64 = 256;
 
+/// The state a put's reply gives a job it found buried by its `idp:` key, and
+/// kicked (`ServerState::retry_buried`).
+const KICKED: &str = "KICKED";
+
+/// Why tuber buries a job whose body it can't read.
+const UNREADABLE_BODY: &str = "unreadable-body";
+
 /// Minimum number of times a tube's jobs have been held before weighted-fair
 /// goes by how long.
 /// Below this threshold, raw weights are used.
@@ -1874,8 +1881,15 @@ impl ServerState {
 
     /// The answer to a put whose `idp:` key names a job in `tube_name`, live
     /// or in cooldown: `INSERTED <id> <state>`, raising a live job's priority
-    /// to `pri` if that's more urgent. `None` if it names none.
-    fn idempotent_retry(&mut self, tube_name: &str, key: &str, pri: u32) -> Option<Response> {
+    /// to `pri` if that's more urgent. A buried one is kicked, for when the
+    /// put's `delay` is up. `None` if it names none.
+    fn idempotent_retry(
+        &mut self,
+        tube_name: &str,
+        key: &str,
+        pri: u32,
+        delay: u32,
+    ) -> Option<Response> {
         // Idempotency dedup: if key already exists for a live job, return original ID + state.
         // If the new put has a higher priority (lower number), upgrade the existing job's priority.
         if let Some(&existing_id) = self
@@ -1883,6 +1897,9 @@ impl ServerState {
             .get(tube_name)
             .and_then(|t| t.idempotency_keys.get(key))
         {
+            if self.retryable(existing_id) {
+                return Some(self.retry_buried(existing_id, pri, delay));
+            }
             let upgraded_pri = if let Some(existing_job) = self.jobs.get_mut(&existing_id)
                 && pri < existing_job.priority
             {
@@ -1966,6 +1983,46 @@ impl ServerState {
         None
     }
 
+    /// Whether a put naming job `id` by its `idp:` key should kick it: it's
+    /// buried, and a worker could be given it. One buried because its body
+    /// couldn't be read would only fail a worker's reserve and be buried
+    /// again. A worker can give that reason too, so it's the body that says.
+    fn retryable(&self, id: u64) -> bool {
+        let Some(job) = self.jobs.get(&id) else {
+            return false;
+        };
+        if job.state != JobState::Buried {
+            return false;
+        }
+        let (BodyRef::External(body, crc), Some(UNREADABLE_BODY)) = (&job.body, job.bury_reason())
+        else {
+            return true;
+        };
+        (self.body_store.as_ref()).is_some_and(|bs| bs.read_body_checked(*body, *crc).is_ok())
+    }
+
+    /// Kick buried job `id` for a put that named it by its `idp:` key (#62).
+    /// Left buried, it would hold the key and have every such put dropped.
+    /// The put's priority counts if it's more urgent, as for any duplicate,
+    /// and here its delay does too, since nothing else says when to run the
+    /// job. One record has it all, so a crash keeps the whole put or none.
+    fn retry_buried(&mut self, id: u64, pri: u32, delay: u32) -> Response {
+        let mut raised = None;
+        if let Some(job) = self.jobs.get_mut(&id) {
+            if pri < job.priority {
+                job.priority = pri;
+                raised = Some(pri);
+            }
+            if let Some(tube) = self.tubes.get_mut(&*job.tube_name) {
+                tube.stat.idp_dedups.count(Some(JobState::Buried));
+            }
+        }
+        self.unbury(id);
+        let delay = Duration::from_secs(delay as u64);
+        self.requeue_job(id, delay, StateChangeReason::Kick);
+        Response::InsertedDup(id, KICKED, raised)
+    }
+
     /// Put a job into `tube_name`: a client's `put` into its `use` tube
     /// (`producer` is its connection), or a schedule entry firing (`None`).
     /// Both get the same checks, dedup and reply.
@@ -1981,7 +2038,7 @@ impl ServerState {
         ext: JobExt,
     ) -> Response {
         let resp = self.add_job(producer, &tube_name, pri, delay, ttr, body, ext);
-        if let Response::Inserted(id) = resp
+        if let Some(id) = queued_by(&resp)
             && self.reservable_now(id)
         {
             self.serve_waiters(Some(&tube_name));
@@ -1990,10 +2047,11 @@ impl ServerState {
     }
 
     /// Whether a parked reserve could take job `id` now: it's ready, and
-    /// neither of its keys is blocked. A put adds only its own job, and a
-    /// job's `:N` can only lower its `con:` key's limit (a limit setting
-    /// ignores it), so when this is false a put has given a parked reserve
-    /// nothing new, and needn't walk the blocked keys to find that out.
+    /// neither of its keys is blocked. A put queues only its own job, or the
+    /// buried one it kicked, and a job's `:N` can only lower its `con:` key's
+    /// limit (a limit setting ignores it), so when this is false a put has
+    /// given a parked reserve nothing new, and needn't walk the blocked keys
+    /// to find that out.
     fn reservable_now(&self, id: u64) -> bool {
         !self.waiters.is_empty()
             && self
@@ -2065,7 +2123,8 @@ impl ServerState {
         // job's :N can lower an earlier one's limit.
         let reservable = replies
             .iter()
-            .any(|r| matches!(r, Response::Inserted(id) if self.reservable_now(*id)));
+            .filter_map(queued_by)
+            .any(|id| self.reservable_now(id));
         if reservable {
             self.serve_waiters(Some(&tube_name));
         }
@@ -2088,7 +2147,7 @@ impl ServerState {
         // A retry is answered before anything that refuses a new job: it
         // adds none, and a refusal would say its job wasn't queued.
         if let Some(key) = ext.idempotency_key.as_ref().map(|(k, _)| k.as_str())
-            && let Some(dup) = self.idempotent_retry(tube_name, key, pri)
+            && let Some(dup) = self.idempotent_retry(tube_name, key, pri, delay)
         {
             if let Some(conn) = producer.and_then(|id| self.conns.get_mut(&id)) {
                 conn.set_producer();
@@ -2484,7 +2543,7 @@ impl ServerState {
         self.bury_job(
             job_id,
             StateChangeReason::Bury,
-            Some("unreadable-body".into()),
+            Some(UNREADABLE_BODY.into()),
         );
 
         tracing::error!(
@@ -3501,21 +3560,7 @@ impl ServerState {
         let tube_name = job.tube_name.clone();
 
         match state {
-            JobState::Buried => {
-                if let Some(tube) = self.tubes.get_mut(&*tube_name) {
-                    tube.remove_buried(id);
-                    tube.stat.buried_ct = tube.stat.buried_ct.saturating_sub(1);
-                }
-                self.stats.buried_ct = self.stats.buried_ct.saturating_sub(1);
-
-                // Group tracking: un-bury decrements buried count
-                if let Some(job) = self.jobs.get(&id)
-                    && let Some(grp) = job.group()
-                    && let Some(gs) = self.groups.get_mut(grp)
-                {
-                    gs.buried = gs.buried.saturating_sub(1);
-                }
-            }
+            JobState::Buried => self.unbury(id),
             JobState::Delayed => {
                 if let Some(tube) = self.tubes.get_mut(&*tube_name) {
                     tube.delay.remove_by_id(id);
@@ -3528,6 +3573,24 @@ impl ServerState {
 
         self.process_queue();
         Response::KickedOne
+    }
+
+    /// Take buried job `id` off its tube's buried list and out of the counts
+    /// of buried jobs, its group's among them, for `requeue_job` to queue.
+    fn unbury(&mut self, id: u64) {
+        let Some(job) = self.jobs.get(&id) else {
+            return;
+        };
+        if let Some(tube) = self.tubes.get_mut(&*job.tube_name) {
+            tube.remove_buried(id);
+            tube.stat.buried_ct = tube.stat.buried_ct.saturating_sub(1);
+        }
+        self.stats.buried_ct = self.stats.buried_ct.saturating_sub(1);
+        if let Some(grp) = job.group()
+            && let Some(gs) = self.groups.get_mut(grp)
+        {
+            gs.buried = gs.buried.saturating_sub(1);
+        }
     }
 
     fn cmd_pause_tube(&mut self, tube_name: &str, delay: u32) -> Response {
@@ -3868,9 +3931,9 @@ impl ServerState {
         Response::Ok(yaml.into_bytes())
     }
 
-    /// The job an `idp:` key names in a tube, live or in cooldown: what a put
-    /// with the key would be answered with ([`ServerState::idempotent_retry`]),
-    /// without putting one.
+    /// The job an `idp:` key names in a tube, live or in cooldown: the one a put
+    /// with the key would find ([`ServerState::idempotent_retry`]), without
+    /// putting one, which would kick a buried job.
     fn cmd_stats_idp(&self, tube_name: &str, key: &str) -> Response {
         let Some(tube) = self.tubes.get(tube_name) else {
             return Response::NotFound;
@@ -6184,6 +6247,14 @@ fn process_message(
             ProcessResult::Continue
         }
         EnginePayload::Shutdown => ProcessResult::Shutdown,
+    }
+}
+
+/// The job a put's reply says it queued: a new one, or a buried one it kicked.
+fn queued_by(resp: &Response) -> Option<u64> {
+    match resp {
+        Response::Inserted(id) | Response::InsertedDup(id, KICKED, _) => Some(*id),
+        _ => None,
     }
 }
 

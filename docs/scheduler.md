@@ -11,7 +11,8 @@
 > without a scheduler landed first: `idp:` dedups are counted per tube by
 > the state of the job matched (`total-deduped-*` in `stats-tube`,
 > `tuber_tube_deduped_total{tube,state}`), and `tuber put` warns on
-> stderr when a dedup hits a buried job.
+> stderr when a dedup hits a buried job. Such a put kicks the job now
+> ([#62](https://github.com/tuberq/tuber/issues/62), after 0.31.0).
 
 ## Context
 
@@ -192,7 +193,7 @@ last result, like `tuber tubes`:
 
 ```
 splat data_retention: 0 2 * * * Australia/Melbourne -> splat.maintenance next=2026-10-12T02:00:00+11:00 last=INSERTED 48213
-splat histogram_rollup: 5 * * * * -> splat.maintenance next=2026-10-11T05:05:00+00:00 last=INSERTED 47101 BURIED (deduped against a buried job 70 times running)
+splat histogram_rollup: 5 * * * * -> splat.maintenance next=2026-10-11T05:05:00+00:00 last=INSERTED 47101 KICKED (found its job buried 3 times running)
 ```
 
 `stats` also reports `current-schedules`, and `current-schedules-size`: the
@@ -366,10 +367,15 @@ next job once the previous one starts.
 | no key | Allow — every fire is a new job |
 | `con:<key>` | queue them, run one at a time |
 
-The gap is Skip against a *buried* job, which skips forever: 09-09. Temporal's
-answer is `pause_on_failure`. Tuber's is visibility — `deduped_buried` fires,
-`buried-streak`, and the per-tube counter that has already landed. Whether to
-offer an opt-in to fire anyway when the match is buried is left for later.
+The gap was Skip against a *buried* job, which skipped forever: 09-09.
+Temporal's answer is `pause_on_failure`. Tuber's was at first only visibility —
+`deduped_buried` fires, `buried-streak`, and the per-tube counter. That wasn't
+enough: a mail poll failed once, and no mail came in for six weeks. So a put
+whose `idp:` key names a buried job now kicks it, a fire's included, and is
+answered `INSERTED <id> KICKED`
+([#62](https://github.com/tuberq/tuber/issues/62)). There is still one job for
+the key, where letting go of the key on a bury would add a buried job for every
+fire that failed. It has no tag of its own: it's what `idp:` does.
 
 ### 6. Persistence and crashes
 
@@ -467,7 +473,7 @@ an earlier fire in the tick failed the WAL, wrote nothing. Putting the last
 fire back needs the WAL, though, so in the second case it is put back in
 memory only: after the restart the WAL failure needs, that tick counts as
 fired, lost rather than caught up. A fire that
-dedups against a buried job is logged as a warning each time, with the
+finds its job buried, and kicks it, is logged as a warning each time, with the
 streak.
 
 The scheduler runs in the existing 100 ms tick, comparing each entry's next
@@ -597,7 +603,6 @@ Splat's seven asks, against this design:
 - Jitter: Temporal `jitter`, systemd `RandomizedDelaySec`/`FixedRandomDelay`,
   EventBridge's flexible window. If added, make it stable per name, as
   `FixedRandomDelay` is, so it doesn't move between restarts.
-- An opt-in to fire anyway when the `idp:` match is buried.
 - Recording on the job which schedule fired it (`stats-job`), which needs a
   job field and a WAL schema change.
 - Per-owner authorisation once `docs/auth.md` lands: who may sync which owner.

@@ -546,6 +546,19 @@ fn workload(d: &mut Driver, rng: &mut Rng, steps: usize) {
             81..=87 => d.tick(),
             88..=91 => d.reconnect(rng),
             92 => d.expire_detached(),
+            93..=95 => {
+                // A job that fails, and whose key is put again: that kicks
+                // it, at the put's priority and after its delay.
+                let key = format!("idp:again{n}:3600");
+                let len = if rng.below(2) == 0 { 40 } else { 400 };
+                let delay = 3600 * rng.below(2) as u32;
+                if let Response::Inserted(id) = d.put(1, 0, &key, &body(n, len)) {
+                    d.cmd(&format!("reserve-job {id}"));
+                    d.cmd(&format!("bury {id} 2 reason=Err::N{id}"));
+                    let again = d.put(0, delay, &key, &body(n, len + 1));
+                    assert_eq!(again, Response::InsertedDup(id, KICKED, Some(0)));
+                }
+            }
             _ => d.compact_toast(),
         }
         if d.strict {

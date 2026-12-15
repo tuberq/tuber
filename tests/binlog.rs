@@ -411,32 +411,51 @@ async fn test_binlog_buried_order_survives_restart() {
     c2.ckresp("NOT_FOUND\r\n").await;
 }
 
-/// A duplicate put that raises a buried job's priority journals its state
-/// again, which isn't another bury: the job keeps its place.
+/// A put that kicks a buried job is a change like any other: after a restart
+/// the job is still ready, or delayed as the put asked, at the priority the
+/// put raised it to. The rest keep their places.
 #[tokio::test]
-async fn test_binlog_a_raised_buried_job_keeps_its_place() {
+async fn test_binlog_a_buried_job_kicked_by_a_put_stays_kicked() {
     let dir = tempfile::tempdir().unwrap();
     let srv = TestServer::start_with_wal(dir.path()).await;
     let mut c = srv.connect().await;
-    for id in 1..=3 {
+    for id in 1..=4 {
         c.mustsend(&format!("put 10 0 60 1 idp:k{id}\r\nx\r\n"))
             .await;
         c.ckresp(&format!("INSERTED {id}\r\n")).await;
         c.mustsend(&format!("reserve-job {id}\r\n")).await;
         c.ckresp(&format!("RESERVED {id} 1\r\n")).await;
         c.ckresp("x\r\n").await;
-        c.mustsend(&format!("bury {id} 10\r\n")).await;
+        c.mustsend(&format!("bury {id} 10 reason=Oops\r\n")).await;
         c.ckresp("BURIED\r\n").await;
     }
-    c.mustsend("put 5 0 60 1 idp:k1\r\nx\r\n").await;
-    c.ckresp("INSERTED 1 BURIED 5\r\n").await;
+    c.mustsend("put 5 0 60 1 idp:k1\r\ny\r\n").await;
+    c.ckresp("INSERTED 1 KICKED 5\r\n").await;
+    c.mustsend("put 10 3600 60 1 idp:k3\r\ny\r\n").await;
+    c.ckresp("INSERTED 3 KICKED\r\n").await;
     drop(c);
     srv.shutdown();
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     let srv = TestServer::start_with_wal(dir.path()).await;
     let mut c = srv.connect().await;
-    for id in 1..=3 {
+    for (id, state, pri) in [(1, "ready", 5), (3, "delayed", 10)] {
+        c.mustsend(&format!("stats-job {id}\r\n")).await;
+        let body = c.read_ok_body().await;
+        for line in [
+            format!("state: {state}\n"),
+            format!("pri: {pri}\n"),
+            "kicks: 1\n".into(),
+            "buries: 1\n".into(),
+            "bury-reason: \"\"\n".into(),
+        ] {
+            assert!(body.contains(&line), "missing {line:?} in: {body}");
+        }
+    }
+    c.mustsend("reserve-with-timeout 0\r\n").await;
+    c.ckresp("RESERVED 1 1\r\n").await;
+    c.ckresp("x\r\n").await;
+    for id in [2, 4] {
         c.mustsend("peek-buried\r\n").await;
         c.ckresp(&format!("FOUND {id} 1\r\n")).await;
         c.ckresp("x\r\n").await;

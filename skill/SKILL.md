@@ -243,14 +243,21 @@ A deduplicated put is **not an error**. It reports the job already there:
 { "id": 1, "duplicate": true, "state": "READY" }
 ```
 
-`id` is the *existing* job's id and nothing was enqueued. `state` is where that
-job sits — `READY`, `RESERVED`, `DELAYED`, `BURIED`, or `DELETED` during an
-`--idempotent-ttl` cooldown. A fresh insert returns just `{ "id": 7 }`, so
-branch on the `duplicate` key. A dedup against a `BURIED` job also warns on
-stderr (both `tuber-cli put` and `tuber put`), still exiting 0: nothing was
-queued, and nothing runs until that job is kicked, so a put from cron that
-keeps hitting it drops its work every time. `stats-tube` counts these as
-`total_deduped_buried`. A duplicate with a more urgent (lower)
+`id` is the *existing* job's id and no job was added. `state` is where that
+job sits — `READY`, `RESERVED`, `DELAYED`, `KICKED`, `BURIED`, or `DELETED`
+during an `--idempotent-ttl` cooldown. A fresh insert returns just
+`{ "id": 7 }`, so branch on the `duplicate` key.
+
+`KICKED` (tuber after 0.31.0) means the job was buried, and this put kicked it:
+it runs again, with its own body and not the one just put. To run a fixed body,
+delete the buried job first, then put. `BURIED` means nothing was queued, and
+nothing runs until that job is kicked or deleted: an older tuber leaves any
+buried job so, and a newer one only a job whose body it can't read (delete it).
+`tuber put` warns on stderr for both, and `tuber-cli put` for `BURIED`, still
+exiting 0. `stats-tube` counts both as `total_deduped_buried`; if it keeps
+rising, the work fails each time it's tried.
+
+A duplicate with a more urgent (lower)
 priority ratchets the existing job's priority down — never up; `stats-job`
 shows the result, and `tuber-cli put` reports the new priority as
 `"raised_pri"`.
@@ -324,7 +331,7 @@ priority, ttr and tags. Beanstalkd has none of this.
 # One line per entry: spec, tube, next fire, last fire's reply
 tuber schedules
 #   splat retention: 0 2 * * * Australia/Melbourne -> splat.maintenance next=2026-10-12T02:00:00+11:00 last=INSERTED 48213
-#   splat rollup: 5 * * * * -> splat.maintenance next=2026-10-11T05:05:00+00:00 last=INSERTED 47101 BURIED (deduped against a buried job 70 times running)
+#   splat rollup: 5 * * * * -> splat.maintenance next=2026-10-11T05:05:00+00:00 last=INSERTED 47101 KICKED (found its job buried 3 times running)
 tuber schedules -o splat          # one owner
 
 # The same as JSON
@@ -335,12 +342,14 @@ tuber-cli list-schedules --owner splat
 tuber-cli stats-schedule splat rollup     # spec, tags, next_fire..next_fire_3, last_result, buried_streak, ...
 ```
 
-**An entry that "fires" but nothing runs** shows `last=INSERTED <id> BURIED`
-and a non-zero `buried-streak` (`buried_streak` in `tuber-cli stats-schedule`): it has an `idp:` key, and the job from an
-earlier fire is buried, so every fire dedups against it and queues nothing.
-Find the job with `tuber-cli peek-buried --tube <tube>` (or `stats-job <id>`),
-fix the cause, and `tuber-cli kick-job <id>` or delete it; the next fire
-queues again.
+**An entry whose job keeps failing** shows `last=INSERTED <id> KICKED` and a
+non-zero `buried-streak` (`buried_streak` in `tuber-cli stats-schedule`): it
+has an `idp:` key, and each fire finds the job from an earlier one buried, and
+kicks it. `stats-job <id>` has its `bury-reason` while it's buried. Fix the
+cause and the next fire runs it. If the job's body is the cause, delete it, and
+the next fire puts the entry's. `last=INSERTED <id> BURIED` means the fires
+queue nothing until the job is kicked or deleted: tuber up to 0.31.0 does that
+for any buried job.
 
 ### Syncing: a sync replaces the owner's whole set
 

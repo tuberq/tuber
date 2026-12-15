@@ -1830,6 +1830,208 @@ fn flush_buried_starts_no_cooldowns() {
     assert!(matches!(again, Response::Inserted(_)), "{again:?}");
 }
 
+/// Put `body` with `idp:<key>:3600`, after `delay` seconds.
+fn put_idp_body(s: &mut ServerState, c: u64, key: &str, delay: u32, body: &[u8]) -> Response {
+    let cmd = Command::Put {
+        pri: 0,
+        delay,
+        ttr: 10,
+        bytes: body.len() as u32,
+        ext: JobExt {
+            idempotency_key: Some((key.into(), 3600)),
+            ..Default::default()
+        },
+    };
+    s.handle_command(c, cmd, Some(body.to_vec()))
+}
+
+#[test]
+fn a_put_kicks_the_buried_job_its_key_names() {
+    // Buried, the job held its key for good: every later put was dropped,
+    // answered INSERTED <id> BURIED, until someone kicked it (#62).
+    let mut s = make_state();
+    let c = register(&mut s);
+    let Response::Inserted(id) = put_idp_body(&mut s, c, "k", 0, b"old") else {
+        panic!("not inserted")
+    };
+    s.handle_command(c, Command::ReserveJob { id }, None);
+    let bury = Command::Bury { id, pri: 0, reason: Some("Oops".into()) };
+    s.handle_command(c, bury, None);
+
+    assert_eq!(
+        put_idp_body(&mut s, c, "k", 0, b"new"),
+        Response::InsertedDup(id, "KICKED", None)
+    );
+    assert_eq!(s.jobs.len(), 1, "a kick adds no job");
+    let job = &s.jobs[&id];
+    assert_eq!((job.state, job.kick_ct), (JobState::Ready, 1));
+    assert_eq!(job.bury_reason(), None);
+    let tube = &s.tubes["default"];
+    assert_eq!((s.stats.buried_ct, tube.stat.buried_ct, tube.buried.len()), (0, 0, 0));
+    assert_eq!((s.ready_ct, tube.ready.len()), (1, 1));
+    let dedups = tube.stat.idp_dedups;
+    assert_eq!((dedups.buried, dedups.total()), (1, 1));
+
+    // It's an ordinary ready job now, so another put finds it so.
+    assert_eq!(
+        put_idp_body(&mut s, c, "k", 0, b"new"),
+        Response::InsertedDup(id, "READY", None)
+    );
+    // The body that runs is the job's own, as for any duplicate.
+    let got = s.handle_command(c, Command::ReserveWithTimeout { timeout: 0 }, None);
+    assert!(
+        matches!(&got, Response::Reserved { id: got, body, .. } if *got == id && body == b"old"),
+        "{got:?}"
+    );
+    // And finishing it starts its cooldown as usual.
+    s.handle_command(c, Command::Delete { id }, None);
+    assert_eq!(
+        put_idp_body(&mut s, c, "k", 0, b"new"),
+        Response::InsertedDup(id, "DELETED", None)
+    );
+}
+
+#[test]
+fn a_put_that_kicks_a_job_wakes_a_parked_worker() {
+    let frame = |key: &str| BatchJob {
+        pri: 0,
+        delay: 0,
+        ttr: 10,
+        ext: JobExt {
+            idempotency_key: Some((key.into(), 3600)),
+            ..Default::default()
+        },
+        body: b"x".to_vec(),
+    };
+    for batch in [false, true] {
+        let mut s = make_state();
+        let c = register(&mut s);
+        let id = bury_idp(&mut s, c, "k");
+        let worker = register(&mut s);
+        let (tx, mut parked) = oneshot::channel();
+        s.add_waiter(worker, tx, None, None);
+
+        let kicked = Response::InsertedDup(id, "KICKED", None);
+        if batch {
+            let jobs = vec![frame("k")];
+            let cmd = Command::PutBatch { count: 1, bytes: 0, jobs };
+            let resp = s.handle_command(c, cmd, None);
+            assert_eq!(resp, Response::InsertedBatch(vec![kicked]));
+        } else {
+            assert_eq!(put_idp(&mut s, c, "k", 3600), kicked);
+        }
+        let got = parked.try_recv().expect("the parked worker got no job");
+        assert!(matches!(got, Response::Reserved { id: got, .. } if got == id), "{got:?}");
+    }
+}
+
+#[test]
+fn a_put_with_a_delay_kicks_a_buried_job_for_when_the_delay_is_up() {
+    // Nothing else is asking for the job, so the put says when.
+    let mut s = make_state();
+    let c = register(&mut s);
+    let id = bury_idp(&mut s, c, "k");
+    let worker = register(&mut s);
+    let (tx, mut parked) = oneshot::channel();
+    s.add_waiter(worker, tx, None, None);
+
+    assert_eq!(
+        put_idp_body(&mut s, c, "k", 60, b"x"),
+        Response::InsertedDup(id, "KICKED", None)
+    );
+    let job = &s.jobs[&id];
+    assert_eq!((job.state, job.kick_ct), (JobState::Delayed, 1));
+    let left = job.deadline_at.unwrap() - Instant::now();
+    assert!(left > Duration::from_secs(55) && left <= Duration::from_secs(60), "{left:?}");
+    assert_eq!((s.stats.buried_ct, s.ready_ct), (0, 0));
+    assert!(parked.try_recv().is_err(), "the job isn't due yet");
+
+    // Any other duplicate's delay is still ignored.
+    assert_eq!(
+        put_idp_body(&mut s, c, "k", 0, b"x"),
+        Response::InsertedDup(id, "DELAYED", None)
+    );
+    make_ready(&mut s, id);
+    assert!(parked.try_recv().is_ok());
+}
+
+#[test]
+fn a_put_kicks_a_job_buried_for_its_losses_and_they_start_again() {
+    let mut s = make_state();
+    let c = register(&mut s);
+    let Response::Inserted(id) = put_idp(&mut s, c, "k", 0) else {
+        panic!("not inserted")
+    };
+    for _ in 0..losses::DEFAULT_MAX_LOSSES {
+        make_ready(&mut s, id);
+        lose(&mut s, id, StateChangeReason::Disconnect);
+    }
+    assert_eq!(s.jobs[&id].bury_reason(), Some("disconnect"));
+
+    assert_eq!(put_idp(&mut s, c, "k", 0), Response::InsertedDup(id, "KICKED", None));
+    assert_eq!(s.jobs[&id].loss_streak, 0);
+    // So it's held back as before, however often it's put: its next losses
+    // wait longer each time, and the fifth buries it.
+    lose(&mut s, id, StateChangeReason::Disconnect);
+    lose(&mut s, id, StateChangeReason::Disconnect);
+    assert_eq!(s.jobs[&id].state, JobState::Delayed);
+    assert_eq!(put_idp(&mut s, c, "k", 0), Response::InsertedDup(id, "DELAYED", None));
+}
+
+#[test]
+fn a_put_leaves_a_buried_job_whose_body_is_gone() {
+    // Kicked, it would only fail a worker's reserve and be buried again.
+    let mut s = make_state();
+    let c = register(&mut s);
+    let Response::Inserted(id) = put_idp(&mut s, c, "k", 0) else {
+        panic!("not inserted")
+    };
+    let body = s.jobs[&id].body.clone();
+    poison_body(&mut s, id);
+    let reserve = Command::ReserveWithTimeout { timeout: 0 };
+    assert_eq!(s.handle_command(c, reserve, None), Response::InternalError);
+    assert_eq!(s.jobs[&id].bury_reason(), Some("unreadable-body"));
+
+    assert_eq!(put_idp(&mut s, c, "k", 0), Response::InsertedDup(id, "BURIED", None));
+    assert_eq!((s.jobs[&id].state, s.stats.buried_ct), (JobState::Buried, 1));
+    assert_eq!(s.tubes["default"].stat.idp_dedups.buried, 1);
+
+    // It's the body that decides. A worker can give that reason too.
+    s.jobs.get_mut(&id).unwrap().body = body;
+    assert_eq!(put_idp(&mut s, c, "k", 0), Response::InsertedDup(id, "KICKED", None));
+}
+
+#[test]
+fn a_put_that_kicks_a_job_leaves_its_group_waiting_for_it() {
+    let mut s = make_state();
+    let c = register(&mut s);
+    let put = |pri| Command::Put {
+        pri,
+        delay: 0,
+        ttr: 60,
+        bytes: 1,
+        ext: JobExt {
+            idempotency_key: Some(("k".into(), 0)),
+            group: Some("g".into()),
+            ..Default::default()
+        },
+    };
+    s.handle_command(c, put(0), Some(b"x".to_vec()));
+    let after = put_tagged(&mut s, c, None, Some("g"));
+    s.handle_command(c, Command::ReserveJob { id: 1 }, None);
+    s.handle_command(c, Command::Bury { id: 1, pri: 0, reason: None }, None);
+    assert_eq!((s.groups["g"].pending, s.groups["g"].buried), (1, 1));
+
+    let resp = s.handle_command(c, put(0), Some(b"x".to_vec()));
+    assert_eq!(resp, Response::InsertedDup(1, "KICKED", None));
+    assert_eq!((s.groups["g"].pending, s.groups["g"].buried), (1, 0));
+    assert_eq!(s.jobs[&after].state, JobState::Delayed);
+
+    s.handle_command(c, Command::ReserveJob { id: 1 }, None);
+    s.handle_command(c, Command::Delete { id: 1 }, None);
+    assert_eq!(s.jobs[&after].state, JobState::Ready);
+}
+
 #[test]
 fn a_buried_job_kicked_and_finished_starts_a_cooldown() {
     // Only giving up on a failure skips the cooldown. A job kicked back
@@ -1962,7 +2164,7 @@ fn test_idempotency_dedup_returns_reserved_state() {
 }
 
 #[test]
-fn test_idempotency_dedup_returns_buried_state() {
+fn test_idempotency_dedup_kicks_a_buried_job() {
     let mut s = make_state();
     let c = register(&mut s);
 
@@ -1982,9 +2184,10 @@ fn test_idempotency_dedup_returns_buried_state() {
     s.handle_command(c, Command::Reserve, None);
     s.handle_command(c, Command::Bury { id: 1, pri: 0, reason: None }, None);
 
-    // Duplicate put returns InsertedDup with BURIED state
+    // Duplicate put kicks it, and says so
     let resp = s.handle_command(c, cmd, Some(b"world".to_vec()));
-    assert!(matches!(resp, Response::InsertedDup(1, "BURIED", None)));
+    assert_eq!(resp, Response::InsertedDup(1, "KICKED", None));
+    assert_eq!(s.jobs[&1].state, JobState::Ready);
 }
 
 #[test]
@@ -2210,8 +2413,10 @@ fn test_idempotency_priority_upgrade_buried() {
         },
     };
     let resp = s.handle_command(c, cmd2, Some(b"world".to_vec()));
-    assert!(matches!(resp, Response::InsertedDup(1, "BURIED", Some(20))));
+    assert_eq!(resp, Response::InsertedDup(1, "KICKED", Some(20)));
     assert_eq!(s.jobs.get(&1).unwrap().priority, 20);
+    // It's ready at the new priority, and counted as urgent once.
+    assert_eq!((s.stats.urgent_ct, s.tubes["default"].stat.urgent_ct), (1, 1));
 }
 
 #[test]
@@ -4664,6 +4869,31 @@ fn secs(n: i64) -> jiff::SignedDuration {
     jiff::SignedDuration::from_secs(n)
 }
 
+/// Reserve job `id` of tube "jobs", and bury it.
+fn fail_job(s: &mut ServerState, c: u64, id: u64) {
+    let got = s.handle_command(c, Command::ReserveJob { id }, None);
+    assert!(matches!(got, Response::Reserved { .. }), "{got:?}");
+    let bury = Command::Bury { id, pri: 0, reason: None };
+    assert_eq!(s.handle_command(c, bury, None), Response::Buried);
+}
+
+#[test]
+fn a_fire_that_kicks_a_buried_job_wakes_a_parked_worker() {
+    let mut s = make_state();
+    let c = register(&mut s);
+    s.handle_command(c, Command::Watch { tube: "jobs".into(), weight: 1 }, None);
+    sync_schedules(&mut s, c, &[("poll", "idp:poll every 1m")]);
+    s.fire_due_schedules(next_fire(&s, "poll"));
+    fail_job(&mut s, c, 1);
+
+    let (tx, mut parked) = oneshot::channel();
+    s.add_waiter(c, tx, None, None);
+    s.fire_due_schedules(next_fire(&s, "poll"));
+    let got = parked.try_recv().expect("the parked worker got no job");
+    assert!(matches!(got, Response::Reserved { id: 1, .. }), "{got:?}");
+    assert_eq!(s.jobs.len(), 1);
+}
+
 #[test]
 fn schedule_fires_at_its_tick_and_not_before() {
     let mut s = make_state();
@@ -4761,48 +4991,50 @@ fn schedule_fire_records_dedups_and_buried_streak() {
         assert_eq!(st.last_result.as_deref(), Some("INSERTED 1 READY"));
     }
 
-    // The job buries; every fire after that queues nothing.
-    s.handle_command(c, Command::Watch { tube: "jobs".into(), weight: 1 }, None);
-    assert!(matches!(s.handle_command(c, Command::Reserve, None), Response::Reserved { id: 1, .. }));
-    assert_eq!(s.handle_command(c, Command::Bury { id: 1, pri: 0, reason: None }, None), Response::Buried);
-    s.fire_due_schedules(t + mins(2));
-    s.fire_due_schedules(t + mins(3));
+    // The job fails each time it's tried. Each fire kicks it, and counts as
+    // having found it buried, not as one that found its key in cooldown.
+    for i in 2..=3 {
+        fail_job(&mut s, c, 1);
+        s.fire_due_schedules(t + mins(i));
+    }
     let st = &s.schedules.get("app", "rollup").unwrap().stats;
-    assert_eq!(st.deduped.buried, 2);
-    assert_eq!(st.buried_streak, 2);
-    assert_eq!(st.last_result.as_deref(), Some("INSERTED 1 BURIED"));
+    assert_eq!((st.deduped.buried, st.deduped.deleted, st.buried_streak), (2, 0, 2));
+    assert_eq!(st.last_result.as_deref(), Some("INSERTED 1 KICKED"));
     assert_eq!(s.tubes["jobs"].stat.idp_dedups.buried, 2, "counted on the tube too");
+
+    // One whose body is gone stays buried, which is the same failure.
+    poison_body(&mut s, 1);
+    s.handle_command(c, Command::Watch { tube: "jobs".into(), weight: 1 }, None);
+    let reserve = Command::ReserveWithTimeout { timeout: 0 };
+    assert_eq!(s.handle_command(c, reserve, None), Response::InternalError);
+    s.fire_due_schedules(t + mins(4));
+    let st = &s.schedules.get("app", "rollup").unwrap().stats;
+    assert_eq!((st.deduped.buried, st.buried_streak), (3, 3));
+    assert_eq!(st.last_result.as_deref(), Some("INSERTED 1 BURIED"));
+
+    // Any other result ends the run.
+    s.handle_command(c, Command::KickJob { id: 1 }, None);
+    s.fire_due_schedules(t + mins(5));
+    let st = &s.schedules.get("app", "rollup").unwrap().stats;
+    assert_eq!((st.deduped.ready, st.buried_streak), (2, 0));
 }
 
 #[test]
 fn a_full_memory_budget_does_not_hide_a_schedule_s_buried_job() {
-    // A fire matching the buried job queues nothing, so no room is needed
-    // for one. Refused anyway, it reset the streak that alerts on this.
+    // A fire that kicks the buried job adds none, so no room is needed for
+    // one. Refused anyway, it left the job buried, and reset the streak that
+    // alerts on this.
     let mut s = make_state();
     let c = register(&mut s);
     sync_schedules(&mut s, c, &[("rollup", "idp:rollup every 60s")]);
     let t = next_fire(&s, "rollup");
     s.fire_due_schedules(t);
-    s.handle_command(
-        c,
-        Command::Watch {
-            tube: "jobs".into(),
-            weight: 1,
-        },
-        None,
-    );
-    assert!(matches!(
-        s.handle_command(c, Command::Reserve, None),
-        Response::Reserved { id: 1, .. }
-    ));
-    assert_eq!(
-        s.handle_command(c, Command::Bury { id: 1, pri: 0, reason: None }, None),
-        Response::Buried
-    );
-
     s.max_job_bytes = Some(s.memory_in_use());
-    s.fire_due_schedules(t + mins(1));
-    s.fire_due_schedules(t + mins(2));
+    for i in 1..=2 {
+        fail_job(&mut s, c, 1);
+        s.fire_due_schedules(t + mins(i));
+    }
+    assert_eq!(s.jobs[&1].state, JobState::Ready);
     let st = &s.schedules.get("app", "rollup").unwrap().stats;
     assert_eq!(
         (st.rejected, st.deduped.buried, st.buried_streak),

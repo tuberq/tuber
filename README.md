@@ -106,7 +106,8 @@ Each delay varies by up to 20%, so jobs lost together come back apart. Kicking a
 - **Workers often killed during long jobs**, as on spot instances, can lose a good job five times. Raise `--max-losses`.
 - **`reserve-batch` workers** start every job's TTR at once, so the last jobs in a batch time out if it takes too long. Send `touch-all` as you go.
 - **Workers shutting down** lose any job they still hold. Release them first.
-- **Jobs with an `idp:` or `grp:` tag** hold others up while they're buried: later puts of the key are dropped, a recurring schedule's fires too ([the `idp:` trap](docs/scheduling.md#tags)), and jobs waiting on the group don't start. Kick or delete the buried one.
+- **Jobs with an `idp:` tag** are [kicked by the next put of the key](#a-put-kicks-a-buried-job), a recurring schedule's fires too, and their count starts again. So one that crashes its workers goes on doing it, five at a time with the waits above in between, for as long as it's put. Delete it, or stop putting it, to end that.
+- **Jobs with a `grp:` tag** hold others up while they're buried: jobs waiting on the group don't start. Kick or delete the buried one.
 - **Workers that vanish while waiting for a job** are still sent one, which counts as a loss. Within about 2 minutes `--tcp-keepalive` closes their connections, sooner than a job can be lost five times. With it off or much longer, or with `--loss-delay 0`, five of them can bury a job.
 
 To know when it happens, alert on the `tuber_job_loss_buries_total` metric. `stats-tube` has the count for each tube (`total-loss-buries`), and `stats-job` how many times in a row a job has been lost (`loss-streak`).
@@ -248,7 +249,7 @@ put 200 0 30 5 idp:my-key
 → INSERTED 1 READY       (dedup hit — ratchet holds, no change)
 ```
 
-The priority ratchets down (more urgent), never up — this prevents flapping when multiple producers disagree. The ratchet applies regardless of job state (ready, reserved, delayed, or buried); for non-ready jobs, the new priority takes effect on the next state transition.
+The priority ratchets down (more urgent), never up — this prevents flapping when multiple producers disagree. The ratchet applies regardless of job state (ready, reserved, delayed, or buried); for a reserved or delayed job, the new priority takes effect on the next state transition.
 
 The response state tells you exactly what happened to the original job:
 
@@ -261,13 +262,38 @@ The response state tells you exactly what happened to the original job:
 | `INSERTED <id> RESERVED <pri>` | Dedup hit — priority ratcheted (applies on release) |
 | `INSERTED <id> DELAYED` | Dedup hit — original job is delayed |
 | `INSERTED <id> DELAYED <pri>` | Dedup hit — priority ratcheted (applies when ready) |
-| `INSERTED <id> BURIED` | Dedup hit — original job is buried |
-| `INSERTED <id> BURIED <pri>` | Dedup hit — priority ratcheted (applies on kick) |
+| `INSERTED <id> KICKED` | Dedup hit — original job was buried, and this put kicked it (see below) |
+| `INSERTED <id> KICKED <pri>` | Dedup hit — kicked, and priority ratcheted to `<pri>` |
+| `INSERTED <id> BURIED` | Dedup hit — original job is buried and stays so, as its body can't be read |
 | `INSERTED <id> DELETED` | Dedup hit during TTL cooldown (see below) |
 
 The state suffix only appears on dedup hits — a `put` without `idp:` always returns plain `INSERTED <id>`, keeping the response fully backwards-compatible with standard beanstalkd clients.
 
 The key is scoped to the tube and cleared when the job is deleted, so the same key can be reused afterwards.
+
+#### A Put Kicks a Buried Job
+
+A buried job keeps its key. If a duplicate only said so, one failure would stop that work for good: every later `put` would be dropped until someone kicked the job. So asking for the work again tries it again:
+
+```text
+put 0 0 30 5 idp:poll
+<body>
+→ INSERTED 1
+
+(reserve → job 1 fails → bury)
+
+put 0 0 30 5 idp:poll
+<body>
+→ INSERTED 1 KICKED      (job 1 is ready again)
+```
+
+It's what `kick-job` does, and there is still only the one job, so work that fails every time doesn't pile up. It's tried once for each `put` that finds it buried.
+
+- **The job's own body runs, not the new put's**, as for any duplicate, and its own TTR and tags apply. If the body was what was wrong, delete the job before putting the fixed one.
+- **The put's delay counts**, as nothing else says when to run the job: `put 0 60 ...` kicks it to run in 60 seconds. (Any other duplicate's delay is ignored.)
+- **A job whose body tuber can't read** (`bury-reason` is `unreadable-body`) stays buried, answered `BURIED`, since no worker could be given it. Delete it, and the next `put` queues a new one.
+
+Up to 0.31.0 the job stayed buried, the reply was `INSERTED <id> BURIED`, and nothing was queued.
 
 #### Cooldown TTL
 
@@ -420,7 +446,7 @@ SYNCED 2 0 0 0
 - **A fire is a put.** It goes through the same path as a client's `put`, so `idp:` skips a fire while the last one's job is still live, and `con:` serialises them.
 - **DST is handled.** An entry at a fixed time fires once a day: on spring-forward day a time the clock skips runs late by the skip, and on fall-back day a repeated time runs on its first pass. `*/15`-style entries follow the clock.
 - **Downtime costs at most one run.** A run of ticks missed while tuber was down fires once on restart, not as a burst; `catchup:<seconds>` bounds how stale that can be, and `catchup:0` skips it. A crash just as an entry fires loses that tick rather than firing it twice. A tick whose put was refused (`OUT_OF_MEMORY`, say) counts as missed too, so a restart before the next tick can fire it late.
-- **It's visible.** `stats-schedule <owner> <name>` shows the next three fires in the entry's own zone and the last fire's reply. `buried-streak` and `tuber_schedule_fires_total{result="deduped_buried"}` catch an entry whose `idp:` key has been matching a buried job — the put "succeeds" and queues nothing.
+- **It's visible.** `stats-schedule <owner> <name>` shows the next three fires in the entry's own zone and the last fire's reply. `buried-streak` and `tuber_schedule_fires_total{result="deduped_buried"}` catch an entry whose job keeps failing: each fire finds the last one's job buried, and [kicks it](#a-put-kicks-a-buried-job).
 
 With `-b`, schedules persist in the WAL. To move an app's cron jobs into tuber, start with [docs/scheduling.md](docs/scheduling.md); the commands are in [docs/protocol.md](docs/protocol.md#schedule-commands), and the design and its reasoning in [docs/scheduler.md](docs/scheduler.md).
 
@@ -596,7 +622,7 @@ Running the same cron on multiple hosts? Idempotency keys prevent duplicate work
 tuber put -i "nightly-report:86400" "./generate-report.sh"
 ```
 
-If the original job is buried, every later put dedups against it and nothing runs until it is kicked. `tuber put` warns on stderr when that happens (so cron mails it), and `tuber_tube_deduped_total{state="buried"}` counts it.
+If the original job is buried, the next put [kicks it](#a-put-kicks-a-buried-job). `tuber put` warns on stderr when that happens (so cron mails it), and `tuber_tube_deduped_total{state="buried"}` counts it.
 
 If the crontab only exists to put jobs, tuber can run the schedule itself — see [Recurring Schedules](#recurring-schedules).
 
@@ -983,7 +1009,7 @@ tuber schedules [OPTIONS]
 ```bash
 $ tuber schedules
 splat retention: 0 2 * * * Australia/Melbourne -> splat.maintenance next=2026-10-12T02:00:00+11:00 last=INSERTED 48213
-splat rollup: 5 * * * * -> splat.maintenance next=2026-10-11T05:05:00+00:00 last=INSERTED 47101 BURIED (deduped against a buried job 70 times running)
+splat rollup: 5 * * * * -> splat.maintenance next=2026-10-11T05:05:00+00:00 last=INSERTED 47101 KICKED (found its job buried 3 times running)
 ```
 
 ### Stats

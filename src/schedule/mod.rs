@@ -103,7 +103,7 @@ pub struct EntryStats {
     pub deduped: IdpDedups,
     /// Refused puts: `DRAINING`, `OUT_OF_MEMORY`, `OUT_OF_STORAGE`, …
     pub rejected: u64,
-    /// Consecutive fires that deduped against a buried job.
+    /// Fires in a row that found their key's job buried.
     pub buried_streak: u64,
     /// The reply a client would have got from the latest fire.
     pub last_result: Option<String>,

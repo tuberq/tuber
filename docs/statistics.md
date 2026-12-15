@@ -185,14 +185,14 @@ Returns per-tube statistics in YAML format.
 
 ### Idempotency dedups
 
-A `put` whose `idp:` key matches a job already in the tube creates nothing and replies `INSERTED <id> <STATE>`. These count those hits by the state of the job matched. A hit on a **buried** job is the one to watch: nothing was queued, and nothing runs until that job is kicked, so a recurring put that keeps hitting it is silently dropping its work.
+A `put` whose `idp:` key matches a job already in the tube creates nothing and replies `INSERTED <id> <STATE>`. These count those hits by the state of the job matched. A hit on a **buried** job is the one to watch: the job had failed. The put [kicks it](../README.md#a-put-kicks-a-buried-job), so a count that keeps rising is work that fails each time it's tried.
 
 | Field | Description |
 |---|---|
 | `total-deduped-ready` | Dedups against a ready job |
 | `total-deduped-reserved` | Dedups against a reserved job |
 | `total-deduped-delayed` | Dedups against a delayed job |
-| `total-deduped-buried` | Dedups against a buried job |
+| `total-deduped-buried` | Dedups against a buried job, which the put kicked (or left, if its body can't be read) |
 | `total-deduped-deleted` | Dedups against a cooldown tombstone (`idp:<key>:<ttl>`, job already deleted) |
 
 ### Times
@@ -470,12 +470,12 @@ none yet. Counters live in memory and restart from 0 with the server;
 | `synced-at` | When this definition took effect: added, or last changed |
 | `next-fire`, `next-fire-2`, `next-fire-3` | The next three fires. The quickest way to check tuber read a zone the way it was meant |
 | `last-fire` | When the entry last fired |
-| `last-result` | The reply a client would have got from the latest fire: `INSERTED <id>`, `INSERTED <id> <STATE>` for a dedup, or the refusal |
+| `last-result` | The reply a client would have got from the latest fire: `INSERTED <id>`, `INSERTED <id> <STATE>` for a dedup (`KICKED` if it found the job buried), or the refusal |
 | `total-fires` | Fires since server start: the sum of the next seven |
 | `total-inserted` | Fires that queued a job |
-| `total-deduped-ready`, `-reserved`, `-delayed`, `-buried`, `-deleted` | Fires whose `idp:` key matched a job in that state (`deleted`: a cooldown tombstone) and queued nothing |
+| `total-deduped-ready`, `-reserved`, `-delayed`, `-buried`, `-deleted` | Fires whose `idp:` key matched a job in that state (`deleted`: a cooldown tombstone) and added none. One that matched a `buried` job kicked it |
 | `total-rejected` | Fires the put path refused: `DRAINING`, `OUT_OF_MEMORY`, `OUT_OF_STORAGE`, `INTERNAL_ERROR` |
-| `buried-streak` | Consecutive fires that deduped against a buried job; reset by any other result. Non-zero means the entry is queueing nothing until that job is kicked |
+| `buried-streak` | Fires in a row that found the entry's job buried, and kicked it; reset by any other result, such as a fire that finds the job still running. Above 1 means it failed again after a kick |
 
 ## Prometheus Metrics
 

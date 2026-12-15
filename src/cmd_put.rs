@@ -24,15 +24,21 @@ impl Tally {
             self.rejected += 1;
         }
         crate::outln!("{resp}")?;
-        // A dedup hit on a buried job is still not a rejection, but nothing
-        // was queued and nothing runs until that job is kicked. Run from
-        // cron, a put like that drops its work every time without a word.
+        // A dedup hit on a buried job is still not a rejection, but that job
+        // failed, and from cron this is all that says so. It's left BURIED,
+        // and the put's work dropped, if its body can't be read, or by a
+        // server older than this.
         let mut words = resp.split_whitespace().skip(1);
-        if let (Some(id), Some("BURIED")) = (words.next(), words.next()) {
-            crate::errln!(
+        match (words.next(), words.next()) {
+            (Some(id), Some("KICKED")) => crate::errln!(
+                "warning: idempotency key matched buried job {id}, and kicked it; \
+                 it will run again, with the body it had"
+            ),
+            (Some(id), Some("BURIED")) => crate::errln!(
                 "warning: idempotency key matched buried job {id}; nothing was \
-                 queued, and nothing will run until it is kicked"
-            );
+                 queued, and nothing will run until it is kicked or deleted"
+            ),
+            _ => {}
         }
         Ok(())
     }

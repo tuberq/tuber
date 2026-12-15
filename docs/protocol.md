@@ -27,7 +27,7 @@ each: a second is refused with `BAD_FORMAT`. Before 0.23.0 the last one won.
 
 | Tag | Description |
 |---|---|
-| `idp:<key>` or `idp:<key>:<ttl>` | Idempotency key. Deduplicates within the tube — if a live job with the same key exists, returns the original ID and state. Optional TTL (seconds) keeps deduplicating after the job is deleted, unless it was buried when deleted (by `delete` or `flush-buried`). A duplicate's own tags are ignored: it doesn't join its `grp:` group, so an `aft:` job on that group won't wait for it. |
+| `idp:<key>` or `idp:<key>:<ttl>` | Idempotency key. Deduplicates within the tube — if a live job with the same key exists, returns the original ID and state. Optional TTL (seconds) keeps deduplicating after the job is deleted, unless it was buried when deleted (by `delete` or `flush-buried`). If that job is buried, the put kicks it (below). A duplicate's own tags are ignored: it doesn't join its `grp:` group, so an `aft:` job on that group won't wait for it. |
 | `grp:<name>` | Assign the job to a named group for fan-out/fan-in. |
 | `aft:<name>` | Hold the job until all jobs in the named group are deleted. The group is checked when the job is put, or when its delay is up; once released, the job isn't held again. A put that would make groups wait on each other is refused (`BAD_FORMAT CYCLE`, below). |
 | `con:<key>` or `con:<key>:<N>` | Concurrency key. Limits parallel reservations sharing this key, in any tube. Default limit is 1. Jobs with different limits for one key get the smallest declared by any of them that is ready or reserved. A limit set with [`con-set`](#concurrency-key-commands) overrides `:N`. `:N` is deprecated: set the limit on the key instead. |
@@ -35,7 +35,7 @@ each: a second is refused with `BAD_FORMAT`. Before 0.23.0 the last one won.
 
 Responses:
 - `INSERTED <id>\r\n` — new job created
-- `INSERTED <id> <STATE>\r\n` — idempotency dedup hit (STATE is `READY`, `RESERVED`, `DELAYED`, `BURIED`, or `DELETED`)
+- `INSERTED <id> <STATE>\r\n` — idempotency dedup hit (STATE is `READY`, `RESERVED`, `DELAYED`, `KICKED`, `BURIED`, or `DELETED`)
 - `INSERTED <id> <STATE> <pri>\r\n` — a dedup hit that raised the existing job's priority to `<pri>` (a put can raise it, never lower it)
 - `OUT_OF_MEMORY\r\n` — the in-memory job budget (`--max-jobs-size`) is full. Nothing is stored.
 - `OUT_OF_STORAGE\r\n` — the disk budget (`--max-storage-bytes`, with `-b`) is full. Nothing is stored.
@@ -56,6 +56,18 @@ Responses:
   (status 74), closing the connection with no reply. Then the job's record
   may have reached disk, and the restart may bring it back. Either way, retry
   with an `idp:` key, which dedups against it if it does.
+
+#### A put whose `idp:` key names a buried job
+
+The put kicks the job, as `kick-job` does, and is answered `INSERTED <id>
+KICKED`, with `<pri>` after it if the put raised the job's priority. The job
+runs with its own body, TTR and tags, not the put's, as for any duplicate. The
+put's `<delay>` does count, here only: the job is ready once it's up.
+
+The answer is `INSERTED <id> BURIED`, and the job stays buried, if tuber buried
+it because it can't read its body, and still can't. Tuber up to 0.31.0 answers
+that for any buried job, and leaves it buried, so a client that wants the work
+tried again on those too can send `kick-job` when it sees `BURIED`.
 
 #### Getting `<bytes>` wrong
 
@@ -810,8 +822,9 @@ Response: `OK <bytes>\r\n<yaml>\r\n`
 
 ### stats-idp \<tube\> \<key\>\r\n
 
-What an `idp:` key names in a tube: what a put with the key would be answered
-with, without putting a job.
+What an `idp:` key names in a tube, without putting a job: the job a put with
+the key would be answered with, and its state. A put would also kick a `buried`
+one.
 
 Response: `OK <bytes>\r\n<yaml>\r\n`, or `NOT_FOUND\r\n` for a key that names
 no job there, live or in cooldown. Fields are in
