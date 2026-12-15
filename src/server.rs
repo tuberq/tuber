@@ -17,9 +17,11 @@ pub use self::status::{Report, Status};
 use crate::body_store::BodyStore;
 use crate::con::ConKeys;
 use crate::conn::{ConnState, ReserveMode, WatchedTube};
-use crate::job::{BodyId, BodyRef, Job, JobExt, JobState, URGENT_THRESHOLD};
+use crate::job::{BodyId, BodyRef, Bury, Job, JobExt, JobState, URGENT_THRESHOLD};
 use crate::net::{self, Conn, Listener};
-use crate::protocol::{self, BatchJob, Command, MAX_DELETE_BATCH, ReservedJob, Response};
+use crate::protocol::{
+    self, BatchJob, Command, MAX_DELETE_BATCH, MAX_LIST_JOBS, ReservedJob, Response,
+};
 use crate::rate::RateKeys;
 use crate::state_times::StateTimes;
 use crate::tube::{Cooldown, EWMA_ALPHA, Tube, TubeStats};
@@ -307,15 +309,20 @@ const OP_PUT_BATCH: usize = 29;
 const OP_RESERVE_BATCH: usize = 30;
 const OP_DELETE_BATCH: usize = 31;
 const OP_RESERVE_META: usize = 32;
+const OP_LIST_JOBS: usize = 33;
+const OP_LIST_RESERVED: usize = 34;
+const OP_KICK_BURIED: usize = 35;
+/// One more than the last of them.
+const OP_CT: usize = 36;
 
 /// Commands received, indexed by the `OP_*` constants: `stats`' `cmd-*`.
 /// A wrapper only because an array longer than 32 has no `Default`.
 #[derive(Debug)]
-struct OpCounts([u64; OP_RESERVE_META + 1]);
+struct OpCounts([u64; OP_CT]);
 
 impl Default for OpCounts {
     fn default() -> Self {
-        OpCounts([0; OP_RESERVE_META + 1])
+        OpCounts([0; OP_CT])
     }
 }
 
@@ -632,7 +639,7 @@ struct ServerState {
     /// limits are.
     state_times: StateTimes,
     loss_policy: LossPolicy,
-    /// The last job buried's `buried_at`.
+    /// The last job buried's `Bury::at`.
     last_buried_at: u64,
     /// Waiter replies that `process_queue` produced during the current engine
     /// step but must not be sent yet. In strict durability mode a `RESERVED`
@@ -1010,6 +1017,9 @@ impl ServerState {
         job.state = state;
         job.state_since = Instant::now();
         state_times.count(job, true);
+        if state != JobState::Buried {
+            job.bury = None;
+        }
         if Self::counts_con_limit(state) != counted {
             cons.count_declared(job, !counted);
         }
@@ -1563,9 +1573,9 @@ impl ServerState {
                 self.stats.op_ct[OP_RELEASE] += 1;
                 self.cmd_release(conn_id, id, pri, delay)
             }
-            Command::Bury { id, pri } => {
+            Command::Bury { id, pri, reason } => {
                 self.stats.op_ct[OP_BURY] += 1;
-                self.cmd_bury(conn_id, id, pri)
+                self.cmd_bury(conn_id, id, pri, reason)
             }
             Command::Touch { id } => {
                 self.stats.op_ct[OP_TOUCH] += 1;
@@ -1632,6 +1642,14 @@ impl ServerState {
             Command::RateSet(rs) => self.cmd_rate_set(&rs),
             Command::StatsRate { key } => self.cmd_stats_rate(&key),
             Command::ListRates => self.cmd_list_rates(),
+            Command::ListJobs(list) => {
+                self.stats.op_ct[OP_LIST_JOBS] += 1;
+                self.cmd_list_jobs(&list)
+            }
+            Command::ListReserved => {
+                self.stats.op_ct[OP_LIST_RESERVED] += 1;
+                self.cmd_list_reserved(conn_id)
+            }
             Command::Stats => {
                 self.stats.op_ct[OP_STATS] += 1;
                 self.cmd_stats()
@@ -1653,6 +1671,16 @@ impl ServerState {
                 self.cmd_pause_tube(&tube, delay)
             }
             Command::FlushTube { tube } => self.cmd_flush_tube(&tube),
+            Command::KickBuried {
+                tube,
+                bound,
+                reason,
+            } => {
+                self.stats.op_ct[OP_KICK_BURIED] += 1;
+                let kicked = self.kick_buried(&tube, bound, reason.as_deref());
+                self.process_queue();
+                Response::Kicked(kicked)
+            }
             Command::FlushBuried { tube } => self.cmd_flush_buried(&tube),
             Command::Drain => {
                 self.drain_mode = true;
@@ -2302,7 +2330,11 @@ impl ServerState {
             self.stats.urgent_ct = self.stats.urgent_ct.saturating_sub(1);
         }
 
-        self.bury_job(job_id, StateChangeReason::Bury);
+        self.bury_job(
+            job_id,
+            StateChangeReason::Bury,
+            Some("unreadable-body".into()),
+        );
 
         tracing::error!(
             "TOAST: body for job {} unreadable; auto-burying to keep tube '{}' flowing",
@@ -2906,7 +2938,7 @@ impl ServerState {
         Response::Released
     }
 
-    fn cmd_bury(&mut self, conn_id: u64, id: u64, pri: u32) -> Response {
+    fn cmd_bury(&mut self, conn_id: u64, id: u64, pri: u32, reason: Option<Box<str>>) -> Response {
         let job = match self.jobs.get(&id) {
             Some(j) => j,
             None => return Response::NotFound,
@@ -2932,7 +2964,7 @@ impl ServerState {
         if let Some(job) = self.jobs.get_mut(&id) {
             job.priority = pri;
         }
-        self.bury_job(id, StateChangeReason::Bury);
+        self.bury_job(id, StateChangeReason::Bury, reason);
 
         // Freeing a concurrency slot can unblock a parked waiter; mirror
         // cmd_delete/cmd_release so waiters wake now rather than on the next tick.
@@ -2987,16 +3019,17 @@ impl ServerState {
     }
 
     /// Bury a job that's already out of its queue, or off the connection that
-    /// held it, and journal why.
-    fn bury_job(&mut self, job_id: u64, reason: StateChangeReason) {
-        let buried_at = self.next_buried_at();
+    /// held it, and journal it. `change` is what buried it, for the counters,
+    /// and `reason` what the job is to say (`stats-job`, `list-jobs`).
+    fn bury_job(&mut self, job_id: u64, change: StateChangeReason, reason: Option<Box<str>>) {
+        let at = self.next_buried_at();
         let Some(job) = self.jobs.get_mut(&job_id) else {
             return;
         };
         let now = Instant::now();
         let held = (job.state == JobState::Reserved).then(|| now.duration_since(job.state_since));
         Self::set_job_state(&mut self.cons, &mut self.rates, &mut self.state_times, job, JobState::Buried);
-        job.buried_at = buried_at;
+        job.bury = Some(Box::new(Bury { at, reason }));
         job.reserver_id = None;
         job.deadline_at = None;
         let pri = job.priority;
@@ -3024,7 +3057,7 @@ impl ServerState {
             pri,
             Duration::ZERO,
             0,
-            reason,
+            change,
         );
     }
 
@@ -3204,49 +3237,10 @@ impl ServerState {
             .map(|c| c.use_tube.clone())
             .unwrap_or_else(|| "default".to_string());
 
-        let mut kicked = 0u32;
-
-        // Kick buried first, then delayed. An after-job whose group is
-        // incomplete is passed over in both, keeping its place; if every
-        // buried job is passed over, the delayed ones are kicked instead.
-        let mut passed_over = Vec::new();
-        while kicked < bound {
-            let Some(job_id) = self
-                .tubes
-                .get_mut(&*tube_name)
-                .and_then(|t| t.buried.pop_front())
-            else {
-                break;
-            };
-            if self
-                .jobs
-                .get(&job_id)
-                .is_some_and(|j| self.held_by_group(j))
-            {
-                passed_over.push(job_id);
-                continue;
-            }
-            if let Some(tube) = self.tubes.get_mut(&*tube_name) {
-                tube.stat.buried_ct = tube.stat.buried_ct.saturating_sub(1);
-            }
-            self.stats.buried_ct = self.stats.buried_ct.saturating_sub(1);
-
-            // Group tracking: un-bury decrements buried count
-            if let Some(job) = self.jobs.get(&job_id)
-                && let Some(grp) = job.group()
-                && let Some(gs) = self.groups.get_mut(grp)
-            {
-                gs.buried = gs.buried.saturating_sub(1);
-            }
-
-            self.requeue_job(job_id, Duration::ZERO, StateChangeReason::Kick);
-            kicked += 1;
-        }
-        if let Some(tube) = self.tubes.get_mut(&*tube_name) {
-            for &id in passed_over.iter().rev() {
-                tube.buried.push_front(id);
-            }
-        }
+        // Kick buried jobs, or delayed ones if there are none. A delayed
+        // after-job whose group is incomplete is passed over, keeping its
+        // place.
+        let mut kicked = self.kick_buried(&tube_name, bound, None);
 
         if kicked == 0 {
             let mut passed_over = Vec::new();
@@ -3277,6 +3271,53 @@ impl ServerState {
 
         self.process_queue();
         Response::Kicked(kicked)
+    }
+
+    /// Kick up to `bound` of a tube's buried jobs, oldest bury first: only
+    /// those buried for `reason`, if there is one, while the rest keep their
+    /// places. Returns how many; the caller runs `process_queue`.
+    fn kick_buried(&mut self, tube_name: &str, bound: u32, reason: Option<&str>) -> u32 {
+        let mut kicked = 0u32;
+        let mut passed_over = Vec::new();
+        while kicked < bound {
+            let Some(job_id) = self
+                .tubes
+                .get_mut(tube_name)
+                .and_then(|t| t.buried.pop_front())
+            else {
+                break;
+            };
+            if reason.is_some()
+                && self
+                    .jobs
+                    .get(&job_id)
+                    .is_some_and(|j| j.bury_reason() != reason)
+            {
+                passed_over.push(job_id);
+                continue;
+            }
+            if let Some(tube) = self.tubes.get_mut(tube_name) {
+                tube.stat.buried_ct = tube.stat.buried_ct.saturating_sub(1);
+            }
+            self.stats.buried_ct = self.stats.buried_ct.saturating_sub(1);
+
+            // Group tracking: un-bury decrements buried count
+            if let Some(job) = self.jobs.get(&job_id)
+                && let Some(grp) = job.group()
+                && let Some(gs) = self.groups.get_mut(grp)
+            {
+                gs.buried = gs.buried.saturating_sub(1);
+            }
+
+            self.requeue_job(job_id, Duration::ZERO, StateChangeReason::Kick);
+            kicked += 1;
+        }
+        if let Some(tube) = self.tubes.get_mut(tube_name) {
+            for &id in passed_over.iter().rev() {
+                tube.buried.push_front(id);
+            }
+        }
+        kicked
     }
 
     fn cmd_kick_job(&mut self, id: u64) -> Response {
@@ -3379,23 +3420,10 @@ impl ServerState {
         let now = Instant::now();
         let (con_limit, con_interval) = self.con_in_force(job);
         let age = now.duration_since(job.created_at).as_secs() as i64;
-        let time_left = match job.state {
-            JobState::Reserved | JobState::Delayed => job
-                .deadline_at
-                .map(|d| {
-                    if d > now {
-                        d.duration_since(now).as_secs() as i64
-                    } else {
-                        0
-                    }
-                })
-                .unwrap_or(0),
-            _ => 0,
-        };
-
         let in_state = now.saturating_duration_since(job.state_since).as_secs();
         let time_ready = if job.state == JobState::Ready { in_state } else { 0 };
         let time_reserved = if job.state == JobState::Reserved { in_state } else { 0 };
+        let buried_at = job.buried_time().map(|t| t.to_string());
 
         let yaml = format!(
             "---\n\
@@ -3409,6 +3437,8 @@ impl ServerState {
              time-left: {}\n\
              time-ready: {}\n\
              time-reserved: {}\n\
+             buried-at: {}\n\
+             bury-reason: {}\n\
              file: {}\n\
              reserves: {}\n\
              timeouts: {}\n\
@@ -3433,9 +3463,13 @@ impl ServerState {
             age,
             job.delay.as_secs(),
             job.ttr.as_secs(),
-            time_left,
+            job.time_left(now).as_secs(),
             time_ready,
             time_reserved,
+            // Bare, a YAML reader makes a time of it: Ruby's `YAML.load`
+            // refuses the whole reply, and others round it.
+            Quoted(buried_at.as_deref().unwrap_or("")),
+            Quoted(job.bury_reason().unwrap_or("")),
             job.wal_seq().unwrap_or(0),
             job.reserve_ct,
             job.timeout_ct,
@@ -3817,6 +3851,9 @@ impl ServerState {
              cmd-pause-tube: {}\n\
              cmd-reserve-mode: {}\n\
              cmd-reserve-meta: {}\n\
+             cmd-list-jobs: {}\n\
+             cmd-list-reserved: {}\n\
+             cmd-kick-buried: {}\n\
              job-timeouts: {}\n\
              job-disconnects: {}\n\
              job-loss-buries: {}\n\
@@ -3828,6 +3865,7 @@ impl ServerState {
              max-put-batch-bytes: {}\n\
              max-reserve-batch: {}\n\
              max-delete-batch: {}\n\
+             max-list-jobs: {}\n\
              accounting-drift-events: {}\n\
              current-tubes: {}\n\
              current-connections: {}\n\
@@ -3919,6 +3957,9 @@ impl ServerState {
             self.stats.op_ct[OP_PAUSE_TUBE],
             self.stats.op_ct[OP_RESERVE_MODE],
             self.stats.op_ct[OP_RESERVE_META],
+            self.stats.op_ct[OP_LIST_JOBS],
+            self.stats.op_ct[OP_LIST_RESERVED],
+            self.stats.op_ct[OP_KICK_BURIED],
             self.stats.timeout_ct,
             self.stats.disconnect_ct,
             self.stats.loss_bury_ct,
@@ -3932,6 +3973,7 @@ impl ServerState {
             protocol::put_batch_bytes_limit(self.max_job_size),
             protocol::MAX_RESERVE_BATCH,
             MAX_DELETE_BATCH,
+            MAX_LIST_JOBS,
             self.stats.accounting_drift_events,
             self.tubes.len(),
             self.conns.len(),
@@ -4708,7 +4750,7 @@ impl ServerState {
         }
     }
 
-    /// A new `Job::buried_at`: the time now, or just after the last bury's if
+    /// A new `Bury::at`: the time now, or just after the last bury's if
     /// the clock has gone back since, so buried jobs always sort in the order
     /// they were buried.
     fn next_buried_at(&mut self) -> u64 {
@@ -7143,6 +7185,7 @@ async fn handle_connection<R, W>(
 }
 
 mod cons;
+mod lists;
 mod losses;
 mod rates;
 mod schedules;

@@ -96,6 +96,16 @@ tuber-cli stats-group batch-1
 printf 'list-groups\r\n' | nc -w 1 localhost 11300
 printf 'stats-idp emails welcome-user-42\r\n' | nc -w 1 localhost 11300
 # id, state (deleted = in cooldown) and cooldown-left; NOT_FOUND = not queued
+
+# A tube's buried jobs, oldest first, with buried-at, bury-reason (if its worker
+# gave one) and the job's stats (tuber after 0.30.0; tuber-cli has no command
+# for it yet). Up to 1000; for the next page, after=<the last line's buried-at>.
+printf 'list-jobs emails buried limit=20\r\n' | nc -w 1 localhost 11300
+printf 'list-jobs emails buried after=2026-12-15T14:00:00Z reason=Net::ReadTimeout\r\n' | nc -w 1 localhost 11300
+
+# Retry up to 100 of the jobs buried for one reason, and no others. Never put
+# reason= on plain `kick`: beanstalkd ignores it and kicks any jobs.
+printf 'kick-buried emails 100 reason=Net::ReadTimeout\r\n' | nc -w 1 localhost 11300
 ```
 
 To see what a worker would get next, use `peek-ready`, not `reserve` — a
@@ -421,7 +431,7 @@ timeout 300 tuber work -t thumbs  # bounded run: work for 5 minutes, then stop c
 | The command… | The job is… |
 | --- | --- |
 | exits 0 | deleted |
-| exits non-zero | buried (look with `peek-buried`, retry with `kick`) |
+| exits non-zero | buried (look with `peek-buried`, retry with `kick`; after tuber 0.30.0 `bury-reason` in `stats-job` is `exit-<code>` or `signal-<n>`) |
 | is still running | touched every ttr/2, so long commands keep their reservation |
 | is running when the worker gets SIGINT/SIGTERM | killed, and the job released to ready |
 
@@ -510,7 +520,8 @@ These have no working `tuber-cli` equivalent by design (see the trap above):
 
 ```bash
 # Bury a job this connection reserved
-bury <id> <pri>\r\n                   # BURIED | NOT_FOUND
+bury <id> <pri> [reason=<name>]\r\n   # BURIED | NOT_FOUND; reason (tuber after 0.30.0) is one
+                                      # word, e.g. Net::ReadTimeout. BAD_FORMAT: send it without
 
 # Release a reserved job back to ready (or delayed)
 release <id> <pri> <delay>\r\n        # RELEASED | BURIED | NOT_FOUND
@@ -523,6 +534,10 @@ touch <id>\r\n                        # TOUCHED | NOT_FOUND
 # serially, so long batches need this or the tail expires. Takes no ids: jobs
 # already deleted/released/buried aren't in your reserved set.
 touch-all\r\n                         # TOUCHED_ALL <n>
+
+# Which jobs this connection still holds, with time-left (tuber after 0.30.0).
+# Always all of them: one that isn't listed is no longer yours.
+list-reserved\r\n                     # OK <bytes>, then YAML, "- <id> key=value ..." lines
 
 # Watch set and reserve strategy
 watch <tube> [weight]\r\n             # WATCHING <count>

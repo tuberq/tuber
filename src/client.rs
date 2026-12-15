@@ -333,6 +333,19 @@ impl TuberClient {
         self.read_line().await
     }
 
+    /// `bury`, saying why. A server that takes no reason, beanstalkd or an
+    /// older tuber, refuses the line and leaves the job reserved, so it's
+    /// buried without one.
+    pub async fn bury_for(&mut self, id: u64, pri: u32, reason: &str) -> io::Result<String> {
+        self.send_line(&format!("bury {id} {pri} reason={reason}"))
+            .await?;
+        let resp = self.read_line().await?;
+        if resp.trim() == "BAD_FORMAT" {
+            return self.bury(id, pri).await;
+        }
+        Ok(resp)
+    }
+
     pub async fn release(&mut self, id: u64, pri: u32, delay: u32) -> io::Result<String> {
         self.send_line(&format!("release {id} {pri} {delay}"))
             .await?;
@@ -547,7 +560,32 @@ pub fn resolve_addr(flag: Option<&str>, env: impl Fn(&str) -> Option<String>) ->
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_addr, validate_token};
+    use super::{TuberClient, resolve_addr, validate_token};
+
+    #[tokio::test]
+    async fn bury_for_does_without_a_reason_on_an_older_server() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = conn.split();
+            let mut lines = BufReader::new(reader).lines();
+            let mut seen = Vec::new();
+            for reply in ["BAD_FORMAT\r\n", "BURIED\r\n"] {
+                seen.push(lines.next_line().await.unwrap().unwrap());
+                writer.write_all(reply.as_bytes()).await.unwrap();
+            }
+            seen
+        });
+        let mut client = TuberClient::connect(&addr).await.unwrap();
+        let resp = client.bury_for(7, 0, "exit-1").await.unwrap();
+        assert_eq!(resp.trim(), "BURIED");
+        assert_eq!(
+            server.await.unwrap(),
+            ["bury 7 0 reason=exit-1", "bury 7 0"]
+        );
+    }
 
     fn env<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
         move |k| {
