@@ -1,5 +1,9 @@
 # Changes
 
+## Unreleased
+
+**Kick a lot of buried jobs a few at a time: `kick-buried <tube> <count> before=<time>`.** A job that fails again is buried again behind the rest, so kicking 100 at a time, over and over, came round to the same jobs and never ran out. With `before=`, set to when you started, only the jobs that were buried by then are kicked, and `KICKED 0` means they've all been tried. It takes the times `list-jobs` does, and goes with `reason=`. Tuber 0.31.0 answers it `BAD_FORMAT` and kicks nothing. [More](docs/protocol.md#kick-buried-tube-count-beforetime-reasonnamern).
+
 ## v0.31.0
 
 **Upgrading from 0.30.0: check two things.**
@@ -13,7 +17,7 @@ The WAL (v10) and TOAST (v2) formats are unchanged. An older v10 tuber started o
 
 **`bury` takes a reason**: `bury <id> <pri> reason=Net::ReadTimeout`. `list-jobs` and `stats-job` show it, and `list-jobs ... reason=Net::ReadTimeout` lists only those jobs. It's a name, not a message. Tuber says why it buried a job too: `timeout` or `disconnect` for one lost too often, and `unreadable-body`. Beanstalkd and older tubers answer `BAD_FORMAT` and leave the job reserved, so a client can send the `bury` again without it.
 
-**Retry only the jobs a fix covers: `kick-buried <tube> <count> [reason=<name>]`.** It kicks a tube's buried jobs, oldest first, and with a reason only those buried for it. Unlike `kick`, it never kicks delayed jobs. [More](docs/protocol.md#kick-buried-tube-count-reasonnamern).
+**Retry only the jobs a fix covers: `kick-buried <tube> <count> [reason=<name>]`.** It kicks a tube's buried jobs, oldest first, and with a reason only those buried for it. Unlike `kick`, it never kicks delayed jobs. [More](docs/protocol.md#kick-buried-tube-count-beforetime-reasonnamern).
 
 **`tuber work` says why it buried a job**: `exit-1`, say, for a command that failed, `signal-9` for one that was killed, or `cannot-run` for a body no shell can be given.
 

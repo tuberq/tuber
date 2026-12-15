@@ -104,6 +104,8 @@ pub enum Command {
     KickBuried {
         tube: String,
         bound: u32,
+        /// Kick only those buried before this, in nanoseconds since the epoch.
+        before: Option<u64>,
         /// Kick only those buried for this.
         reason: Option<Box<str>>,
     },
@@ -1352,19 +1354,28 @@ fn parse_flush_tube(rest: &str) -> Result<Command, Response> {
     })
 }
 
+/// `kick-buried`'s arguments: a tube, the most jobs to kick, then
+/// `name=value` fields, each at most once.
 fn parse_kick_buried(rest: &str) -> Result<Command, Response> {
-    let parts: Vec<&str> = rest.split_whitespace().collect();
-    let (tube, bound, reason) = match parts[..] {
-        [tube, bound] => (tube, bound, None),
-        [tube, bound, reason] => (tube, bound, Some(parse_reason_option(reason)?)),
-        _ => return Err(Response::BadFormat),
-    };
+    let mut parts = rest.split_whitespace();
+    let tube = parts.next().ok_or(Response::BadFormat)?;
     if !is_valid_tube_name(tube) {
         return Err(Response::BadFormat);
     }
+    let bound = parse_uint(parts.next().ok_or(Response::BadFormat)?)?;
+    let (mut before, mut reason) = (None, None);
+    for part in parts {
+        let (name, value) = part.split_once('=').ok_or(Response::BadFormat)?;
+        match name {
+            "before" => once(&mut before, parse_time(value)?)?,
+            "reason" => once(&mut reason, parse_reason(value)?)?,
+            _ => return Err(Response::BadFormat),
+        }
+    }
     Ok(Command::KickBuried {
         tube: tube.to_string(),
-        bound: parse_uint(bound)?,
+        bound,
+        before,
         reason,
     })
 }
@@ -1666,17 +1677,26 @@ mod tests {
 
     #[test]
     fn test_parse_kick_buried() {
-        let kick = |bound, reason: Option<&str>| {
+        let kick = |before, reason: Option<&str>| {
             Ok(Command::KickBuried {
                 tube: "q".into(),
-                bound,
+                bound: 10,
+                before,
                 reason: reason.map(Into::into),
             })
         };
-        assert_eq!(parse_command("kick-buried q 10"), kick(10, None));
+        assert_eq!(parse_command("kick-buried q 10"), kick(None, None));
         assert_eq!(
             parse_command("kick-buried q 10 reason=Net::ReadTimeout"),
-            kick(10, Some("Net::ReadTimeout"))
+            kick(None, Some("Net::ReadTimeout"))
+        );
+        assert_eq!(
+            parse_command("kick-buried q 10 before=1970-01-01T00:00:01.5Z"),
+            kick(Some(1_500_000_000), None)
+        );
+        assert_eq!(
+            parse_command("kick-buried q 10 before=1970-01-01T00:00:01.5Z reason=E"),
+            kick(Some(1_500_000_000), Some("E"))
         );
         // `kick` takes no reason: beanstalkd ignores one, and kicks any job.
         assert_eq!(

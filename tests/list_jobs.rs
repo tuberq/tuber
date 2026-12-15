@@ -598,6 +598,82 @@ async fn kick_buried_wakes_a_waiting_worker() {
     assert_eq!(woken.expect("not woken").0, id);
 }
 
+/// Jobs that fail again are buried again behind the rest, so kicking a few at
+/// a time would never run out of them. `before` holds it to the jobs that were
+/// there at the start.
+#[tokio::test]
+async fn kick_buried_before_a_time_leaves_the_jobs_buried_since() {
+    let srv = TestServer::start().await;
+    let mut c = srv.connect().await;
+    let mut all = Vec::new();
+    for why in ["KeyError", "E2", "KeyError", "KeyError"] {
+        all.push(bury_for(&mut c, why).await);
+    }
+    let lines = list(&mut c, "list-jobs default buried").await;
+    let last = value(&lines[3], "buried-at")
+        .expect("buried-at")
+        .to_string();
+
+    // Not the job buried at that very time.
+    let kick = format!("kick-buried default 1 before={last}");
+    for id in &all[..3] {
+        c.ck(&kick, "KICKED 1").await;
+        // It fails again.
+        c.send("reserve-with-timeout 0\r\n").await;
+        assert_eq!(c.read_reserved().await.0, *id);
+        c.ck(&format!("bury {id} 0 reason=KeyError"), "BURIED")
+            .await;
+    }
+    c.ck(&kick, "KICKED 0").await;
+    let left = ids(&mut c, "list-jobs default buried").await;
+    assert_eq!(left, [all[3], all[0], all[1], all[2]]);
+}
+
+/// The two go together in either order, and the jobs either passes over keep
+/// their places.
+#[tokio::test]
+async fn kick_buried_takes_a_reason_and_a_time() {
+    let srv = TestServer::start().await;
+    let mut c = srv.connect().await;
+    let mut all = Vec::new();
+    for why in ["E2", "KeyError", "E2", "KeyError", "KeyError"] {
+        all.push(bury_for(&mut c, why).await);
+    }
+    let lines = list(&mut c, "list-jobs default buried").await;
+    let at = |i: usize| {
+        value(&lines[i], "buried-at")
+            .expect("buried-at")
+            .to_string()
+    };
+    c.ck(
+        &format!("kick-buried default 100 reason=KeyError before={}", at(4)),
+        "KICKED 2",
+    )
+    .await;
+    let left = ids(&mut c, "list-jobs default buried").await;
+    assert_eq!(left, [all[0], all[2], all[4]]);
+    c.ck(
+        &format!("kick-buried default 100 before={} reason=E2", at(2)),
+        "KICKED 1",
+    )
+    .await;
+    assert_eq!(
+        ids(&mut c, "list-jobs default buried").await,
+        [all[2], all[4]]
+    );
+    // Any zone, and a time before them all.
+    c.ck(
+        "kick-buried default 100 before=2020-01-01T10:00:00+10:00",
+        "KICKED 0",
+    )
+    .await;
+    c.ck(
+        "kick-buried default 100 before=2100-01-01T00:00:00Z",
+        "KICKED 2",
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn kick_buried_refuses_bad_input() {
     let srv = TestServer::start().await;
@@ -613,6 +689,12 @@ async fn kick_buried_refuses_bad_input() {
         "kick-buried default 1 reason=KeyError:",
         "kick-buried default 1 reason=a reason=b",
         "kick-buried default 1 why=KeyError",
+        "kick-buried default 1 before=",
+        "kick-buried default 1 before=yesterday",
+        // No zone.
+        "kick-buried default 1 before=2026-12-15T14:00:00",
+        "kick-buried default 1 before=2100-01-01T00:00:00Z before=2100-01-01T00:00:00Z",
+        "kick-buried default 1 reason=KeyError before=",
         "kick-buried -q 1",
         // `kick`'s arguments, with a reason.
         "kick-buried 1 reason=KeyError",
