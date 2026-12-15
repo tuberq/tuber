@@ -445,6 +445,11 @@ async fn stats_schedule_reports_the_entry_in_its_zone() {
     assert_eq!(stat(&s, "catchup"), "\"once within 300s\"");
     assert_eq!(stat(&s, "last-fire"), "\"\"");
     assert_eq!(stat(&s, "total-fires"), "0");
+    // Every time is quoted: Ruby's YAML.load refuses a reply with a bare one.
+    for key in ["synced-at", "next-fire", "next-fire-2", "next-fire-3"] {
+        let t = stat(&s, key);
+        assert!(t.starts_with("\"20") && t.ends_with('"'), "{key}: {t}");
+    }
     for key in ["next-fire", "next-fire-2", "next-fire-3"] {
         let t = stat(&s, key);
         // 02:00 local, at +10:00 or +11:00 depending on the season.

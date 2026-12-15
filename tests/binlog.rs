@@ -3711,7 +3711,7 @@ async fn ck_wal_v9_fixture(c: &mut TestConn) {
         &[
             "spec: \"39 8 10 12 * UTC\"",
             "tags: \"con:cron\"",
-            "last-fire: 2026-12-10T08:39:00+00:00",
+            "last-fire: \"2026-12-10T08:39:00+00:00\"",
         ],
     )
     .await;

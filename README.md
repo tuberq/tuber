@@ -1117,7 +1117,7 @@ See [Recurring Schedules](#recurring-schedules) and [docs/protocol.md](docs/prot
 | **+** `kick-buried <tube> <count> [reason=<name>]\r\n` | Kick a tube's oldest buried jobs, with `reason` only those buried for it, and never delayed ones. Returns `KICKED <count>`. |
 | `kick-job <id>\r\n` | Kick a specific buried or delayed job. Returns `KICKED` or `NOT_FOUND`. |
 | `pause-tube <tube> <delay>\r\n` | Pause a tube for `<delay>` seconds. Returns `PAUSED`. |
-| **+** `flush-tube <tube>\r\n` | Delete all jobs from a tube. Returns `FLUSHED <count>`. |
+| **+** `flush-tube <tube>\r\n` | Delete all of a tube's jobs, reserved ones too, and end its `idp:` cooldowns. Returns `FLUSHED <count>`. |
 | **+** `flush-buried <tube>\r\n` | Delete all buried jobs from a tube; leaves ready/delayed/reserved jobs. Returns `FLUSHED <count>`. |
 | `stats\r\n` | Server-wide statistics in YAML. See [Statistics Reference](docs/statistics.md). |
 | `stats-job <id>\r\n` | Statistics for a single job in YAML. See [Statistics Reference](docs/statistics.md#job-stats-stats-job-id). |

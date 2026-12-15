@@ -152,11 +152,11 @@ delay: 0
 ttr: 120
 tags: "con:maintenance"
 catchup: "once"
-synced-at: 2026-10-11T15:02:11+11:00
-next-fire: 2026-10-12T02:00:00+11:00
-next-fire-2: 2026-10-13T02:00:00+11:00
-next-fire-3: 2026-10-14T02:00:00+11:00
-last-fire: 2026-10-11T02:00:00+11:00
+synced-at: "2026-10-11T15:02:11+11:00"
+next-fire: "2026-10-12T02:00:00+11:00"
+next-fire-2: "2026-10-13T02:00:00+11:00"
+next-fire-3: "2026-10-14T02:00:00+11:00"
+last-fire: "2026-10-11T02:00:00+11:00"
 last-result: "INSERTED 48213"
 total-fires: 38
 total-inserted: 38
