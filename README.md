@@ -720,6 +720,30 @@ address clients can reach (below). The proxy has to pass the
 upgrade through. Caddy's `reverse_proxy` does; check any other, as some pass
 only websockets.
 
+One name can serve several tubers, each under a path of its own. tuber only
+knows `/tuber`, `/status` and `/metrics`, so the proxy has to take the prefix
+off, as Caddy's `handle_path` does (`handle` doesn't):
+
+```
+http://queue.example.com {
+	handle_path /client1/* {
+		reverse_proxy 127.0.0.1:8081   # tuber server --http-port 8081 ...
+	}
+	handle_path /client2/* {
+		reverse_proxy 127.0.0.1:8082
+	}
+	respond 404
+}
+```
+
+A client gives the whole path, `/tuber` included, as the path in an address
+replaces `/tuber` rather than going before it:
+
+```bash
+tuber stats -a http://queue.example.com/client1/tuber
+curl http://queue.example.com/client1/status
+```
+
 - **Clients.** The `tuber` commands take `-a http://host[:port][/path]`: port
   80 and path `/tuber` unless given, the path for a proxy that puts tuber
   elsewhere. A refused upgrade is an error naming the status, as `answered 401
