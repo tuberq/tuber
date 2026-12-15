@@ -407,12 +407,16 @@ The two record types number their fields separately. A FullJob's:
 | `2` | buried at   | when the job was buried, if it still is: u64 LE, nanoseconds since the epoch |
 | `3` | disconnects | `disconnect_ct`, if not 0: u32 LE                      |
 | `4` | loss streak | timeouts and disconnects in a row, if not 0: u32 LE    |
+| `5` | bury reason | why the job was buried, if it still is and has one: UTF-8 |
+| `6` | session     | taken, for [#53](https://github.com/tuberq/tuber/issues/53) |
 
 A StateChange's:
 
 | Id  | Field     | Value                                                    |
 |-----|-----------|----------------------------------------------------------|
 | `1` | buried at | on a change to Buried: as a FullJob's                    |
+| `2` | bury reason | on a change to Buried: as a FullJob's                  |
+| `3` | session   | taken, for [#53](https://github.com/tuberq/tuber/issues/53) |
 
 A record with no fields is what v9 wrote.
 

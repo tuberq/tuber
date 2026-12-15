@@ -243,11 +243,25 @@ Release a reserved job back to ready (or delayed).
 
 Response: `RELEASED\r\n`, `BURIED\r\n`, or `NOT_FOUND\r\n`
 
-### bury \<id\> \<pri\>\r\n
+### bury \<id\> \<pri\> [reason=\<name\>]\r\n
 
 Bury a reserved job.
 
-Response: `BURIED\r\n` or `NOT_FOUND\r\n`
+`reason` says why, as one word: an exception's class, say. `stats-job` and
+`list-jobs` show it as `bury-reason`, and `list-jobs` and `kick-buried` can
+pick jobs by it. It goes when the job is kicked or reserved. It's up to 200 characters, of those a
+tube name can have and `:`, so `Net::ReadTimeout` fits. It can't start with
+`-` or end in `:`. For a message or a backtrace, use an error tracker.
+
+Tuber gives a reason for the jobs it buries itself: `timeout` or `disconnect`
+for one [lost](../README.md#lost-jobs) too many times in a row, by how it was
+lost last, and `unreadable-body` for one whose body it can't read.
+
+With `-b` a reason is kept over a restart.
+
+Response: `BURIED\r\n`, `NOT_FOUND\r\n`, or `BAD_FORMAT\r\n`, which leaves the
+job reserved. Beanstalkd, and tuber up to 0.30.0, answer any `reason` with
+`BAD_FORMAT`, so a client that gets it can send the `bury` again without one.
 
 ### touch \<id\>\r\n
 
@@ -262,6 +276,25 @@ own TTR. The heartbeat for `reserve-batch` workers.
 
 Response: `TOUCHED_ALL <n>\r\n`, the number of jobs still reserved. Fewer
 than expected means some ran out their TTR and went back to the queue.
+`list-reserved` says which are left.
+
+### list-reserved\r\n
+
+Every job this connection has reserved, whatever its tube, by id. Always all of
+them, so a job that isn't listed is no longer this connection's.
+
+```
+list-reserved
+OK <bytes>
+---
+- 42 tube=emails pri=100 delay=0 ttr=120 age=31 time-reserved=2 time-left=118 reserves=1 timeouts=0 disconnects=0 loss-streak=0 releases=0 buries=0 kicks=0
+```
+
+Each line is the job's id, then fields as for [`list-jobs`](#list-jobs-tube-buried-limitn-aftertime-reasonnamern),
+with `time-reserved` and `time-left` in place of `buried-at` and
+`bury-reason`.
+
+Response: `OK <bytes>\r\n<yaml>\r\n`
 
 ### watch \<tube\> [weight]\r\n
 
@@ -616,11 +649,61 @@ reserved job.
 Response: `FOUND <id> <bytes>\r\n<body>\r\n` or `NOT_FOUND\r\n`, or
 `INTERNAL_ERROR\r\n` (`-b`) when the job's body can't be read.
 
+### list-jobs \<tube\> buried [limit=\<n\>] [after=\<time\>] [reason=\<name\>]\r\n
+
+A tube's buried jobs, oldest bury first, which is the order `kick` takes them
+in. `buried` is the only state it lists so far, and has to be given.
+
+```
+list-jobs emails buried limit=2
+OK <bytes>
+---
+- 42 tube=emails pri=100 delay=0 ttr=120 age=9120 buried-at=2026-12-15T14:03:11.482019553Z bury-reason=Net::ReadTimeout reserves=3 timeouts=0 disconnects=0 loss-streak=0 releases=2 buries=1 kicks=0
+- 57 tube=emails pri=100 delay=0 ttr=120 age=8800 buried-at=2026-12-15T14:05:40.007113Z reserves=1 timeouts=0 disconnects=0 loss-streak=0 releases=0 buries=1 kicks=0 group=import
+```
+
+Each line is the job's id, then the `key=value` fields
+[`reserve-meta`](#reserve-meta-onoffrn) puts on a `RESERVED` line, under the
+same rules: split on spaces, then at the first `=`; find fields by key, as they
+come in no fixed order; ignore keys you don't know. In place of `time-ready` is
+`buried-at`, when the job was buried, and `bury-reason` if it has one. The body
+isn't there: `peek <id>` gives it.
+
+- `limit`: the most jobs to list, 1 to 1000, and 1000 without one. `stats` has
+  it as `max-list-jobs`.
+- `after`: only jobs buried after this time, in RFC 3339 with a zone, so
+  `after=2026-12-15T14:00:00Z` lists what was buried since a deploy at 14:00.
+- `reason`: only jobs buried for exactly this (`bury`).
+
+**To page through them, send the last line's `buried-at` as the next `after`**,
+just as it came, until a page is empty. No two jobs share a time, and it holds
+the place whether or not that job is still buried, so jobs can be kicked or
+deleted between pages. A job buried again goes to the end, with a new time.
+
+A tube that doesn't exist has no buried jobs, so its list is empty.
+
+Response: `OK <bytes>\r\n<yaml>\r\n` or `BAD_FORMAT\r\n`
+
 ### kick \<bound\>\r\n
 
 Kick up to `<bound>` buried/delayed jobs in the use tube. Buried jobs are kicked if any can be, otherwise delayed ones. An `aft:` job its group still holds is passed over.
 
 Response: `KICKED <count>\r\n`
+
+### kick-buried \<tube\> \<count\> [reason=\<name\>]\r\n
+
+Kick up to `<count>` of a tube's buried jobs, oldest bury first. With `reason`,
+only those buried for exactly that: once a `KeyError` is fixed,
+`kick-buried emails 1000 reason=KeyError` tries those jobs again and leaves the
+rest buried, in their places.
+
+Unlike `kick`, it names its tube, and never kicks delayed jobs. `kick` takes no
+`reason`: tuber refuses one, but beanstalkd ignores it and kicks whatever jobs
+come first.
+
+A tube that doesn't exist has none to kick: `KICKED 0`.
+
+Response: `KICKED <count>\r\n` or `BAD_FORMAT\r\n`
 
 ### kick-job \<id\>\r\n
 
@@ -714,6 +797,8 @@ Close the connection.
 | Default max job size | 1 MiB (1048576 bytes) — beanstalkd's default is 65535 |
 | Max possible job size | 1GB |
 | Max jobs in `put-batch`, `reserve-batch`, `delete-batch` | 1000 each |
+| Max jobs in a `list-jobs` page | 1000 |
+| Max `bury` reason length | 200 chars |
 | Max `con:` keys with settings | 10,000 |
 | Max `rate:` keys with an interval | 10,000 |
 | `rate-set` and `con-set` interval | 1 ms to 1 day (86,400,000 ms) |

@@ -222,7 +222,7 @@ async fn worker_loop(
                             }
                         } else {
                             let code = status.code().unwrap_or(-1);
-                            let resp = client.bury(id, 0).await?;
+                            let resp = client.bury_for(id, 0, &failure(status)).await?;
                             if resp.trim() == "BURIED" {
                                 crate::errln!(
                                     "worker {worker_id}: job {id} failed (exit {code}), buried"
@@ -236,7 +236,7 @@ async fn worker_loop(
                         }
                     }
                     JobOutcome::CantRun(e) => {
-                        let resp = client.bury(id, 0).await?;
+                        let resp = client.bury_for(id, 0, "cannot-run").await?;
                         if resp.trim() == "BURIED" {
                             crate::errln!(
                                 "worker {worker_id}: job {id} can't be run ({e}), buried"
@@ -275,6 +275,17 @@ async fn worker_loop(
 
     crate::errln!("worker {worker_id}: stopped");
     Ok(())
+}
+
+/// How a command failed, as the reason its job is buried for: `exit-1`, or
+/// `signal-9` for one a signal killed.
+fn failure(status: std::process::ExitStatus) -> String {
+    use std::os::unix::process::ExitStatusExt;
+    match (status.code(), status.signal()) {
+        (Some(code), _) => format!("exit-{code}"),
+        (None, Some(signal)) => format!("signal-{signal}"),
+        (None, None) => "unknown".to_string(),
+    }
 }
 
 /// Run a job's body as a shell command, touching it every ~ttr/2 to keep the

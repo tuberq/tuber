@@ -1,5 +1,21 @@
 # Changes
 
+## Unreleased
+
+**Upgrading from 0.30.0: nothing to do.** The WAL (v10) and TOAST (v2) formats are unchanged. An older v10 tuber started on this one's WAL skips the bury reasons.
+
+**List a tube's buried jobs: `list-jobs <tube> buried`.** `peek-buried` shows one job, so finding which others had failed meant kicking or deleting it to see the next. This lists up to 1000 at a time, oldest first, each with when it was buried and the stats `reserve-meta` gives. `after=` takes a time: the last line's `buried-at` for the next page, or any other, for what was buried since a deploy. [More](docs/protocol.md#list-jobs-tube-buried-limitn-aftertime-reasonnamern).
+
+**`bury` takes a reason**: `bury <id> <pri> reason=Net::ReadTimeout`. `list-jobs` and `stats-job` show it, and `list-jobs ... reason=Net::ReadTimeout` lists only those jobs. It's a name, not a message. Tuber says why it buried a job too: `timeout` or `disconnect` for one lost too often, and `unreadable-body`. Beanstalkd and older tubers answer `BAD_FORMAT` and leave the job reserved, so a client can send the `bury` again without it.
+
+**Retry only the jobs a fix covers: `kick-buried <tube> <count> [reason=<name>]`.** It kicks a tube's buried jobs, oldest first, and with a reason only those buried for it. Unlike `kick`, it never kicks delayed jobs. [More](docs/protocol.md#kick-buried-tube-count-reasonnamern).
+
+**`tuber work` says why it buried a job**: `exit-1`, say, for a command that failed, `signal-9` for one that was killed, or `cannot-run` for a body no shell can be given.
+
+**`list-reserved` lists the jobs a connection has reserved.** `touch-all` says how many are left, but not which were lost.
+
+**`stats-job` has `buried-at` and `bury-reason`**, and `stats` has `max-list-jobs`.
+
 ## v0.30.0
 
 **Upgrading from 0.29.0: nothing to do.** The WAL (v10) and TOAST (v2) formats are unchanged, and the server behaves as before unless it's given `--http-port` or `--http-listen`.

@@ -613,6 +613,9 @@ async fn gather_metrics(beanstalk_addr: &str) -> io::Result<String> {
         "cmd-list-tube-used",
         "cmd-list-tubes-watched",
         "cmd-pause-tube",
+        "cmd-list-jobs",
+        "cmd-list-reserved",
+        "cmd-kick-buried",
     ];
 
     out.push_str("# HELP tuber_cmd_total Total commands by type\n");

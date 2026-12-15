@@ -121,25 +121,30 @@ impl Server {
     /// over the protocol directly so the check doesn't depend on the client
     /// code under test.
     fn tube_stat(&self, tube: &str, field: &str) -> u64 {
-        let mut conn = TcpStream::connect(self.addr()).unwrap();
-        conn.write_all(format!("stats-tube {tube}\r\n").as_bytes())
-            .unwrap();
-        let mut reader = BufReader::new(conn);
-        let mut header = String::new();
-        reader.read_line(&mut header).unwrap();
-        if header.starts_with("NOT_FOUND") {
+        let Some(body) = self.stats(&format!("stats-tube {tube}")) else {
             return 0;
-        }
-        let len: usize = header.trim().strip_prefix("OK ").unwrap().parse().unwrap();
-        let mut body = vec![0u8; len + 2];
-        reader.read_exact(&mut body).unwrap();
-        String::from_utf8(body)
-            .unwrap()
-            .lines()
+        };
+        body.lines()
             .find_map(|l| l.strip_prefix(field)?.strip_prefix(": "))
             .unwrap()
             .parse()
             .unwrap()
+    }
+
+    /// A stats command's reply, `None` for `NOT_FOUND`.
+    fn stats(&self, cmd: &str) -> Option<String> {
+        let mut conn = TcpStream::connect(self.addr()).unwrap();
+        conn.write_all(format!("{cmd}\r\n").as_bytes()).unwrap();
+        let mut reader = BufReader::new(conn);
+        let mut header = String::new();
+        reader.read_line(&mut header).unwrap();
+        if header.starts_with("NOT_FOUND") {
+            return None;
+        }
+        let len: usize = header.trim().strip_prefix("OK ").unwrap().parse().unwrap();
+        let mut body = vec![0u8; len + 2];
+        reader.read_exact(&mut body).unwrap();
+        Some(String::from_utf8(body).unwrap())
     }
 }
 
@@ -615,6 +620,36 @@ fn work_buries_a_job_no_shell_can_run_and_carries_on() {
     let log = std::fs::read_to_string(log.path()).unwrap();
     assert_eq!(log.matches("can't be run").count(), 2, "{log}");
     assert!(!log.contains("session ended"), "{log}");
+}
+
+#[test]
+fn work_says_why_it_buried_a_job() {
+    let server = Server::start(&["-z", "4m"]);
+    for body in ["exit 3", "kill -9 $$"] {
+        run(&["put", "-a", &server.addr(), "-t", "w", body], &[], None);
+    }
+    server.put_raw("w", b"true\0x");
+    let mut worker = spawn(
+        &["work", "-a", &server.addr(), "-t", "w"],
+        &[],
+        None,
+        Stdio::null(),
+        Stdio::null(),
+    );
+    let buried = (0..100).any(|_| {
+        std::thread::sleep(Duration::from_millis(50));
+        server.tube_stat("w", "current-jobs-buried") == 3
+    });
+    worker.kill().unwrap();
+    worker.wait().unwrap();
+    assert!(buried, "they weren't all buried");
+    for (id, why) in [(1, "exit-3"), (2, "signal-9"), (3, "cannot-run")] {
+        let stats = server.stats(&format!("stats-job {id}")).unwrap();
+        assert!(
+            stats.contains(&format!("\nbury-reason: \"{why}\"\n")),
+            "{stats}"
+        );
+    }
 }
 
 #[test]

@@ -84,7 +84,12 @@ impl ServerState {
                 tracing::warn!(
                     "job {job_id} in tube '{tube_name}' was lost {losses} times in a row; burying it"
                 );
-                self.bury_job(job_id, reason);
+                let why = if reason == StateChangeReason::Timeout {
+                    "timeout"
+                } else {
+                    "disconnect"
+                };
+                self.bury_job(job_id, reason, Some(why.into()));
             }
         }
     }
