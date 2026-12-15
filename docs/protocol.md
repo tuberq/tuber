@@ -758,12 +758,20 @@ Kick up to `<bound>` buried/delayed jobs in the use tube. Buried jobs are kicked
 
 Response: `KICKED <count>\r\n`
 
-### kick-buried \<tube\> \<count\> [reason=\<name\>]\r\n
+### kick-buried \<tube\> \<count\> [before=\<time\>] [reason=\<name\>]\r\n
 
-Kick up to `<count>` of a tube's buried jobs, oldest bury first. With `reason`,
-only those buried for exactly that: once a `KeyError` is fixed,
-`kick-buried emails 1000 reason=KeyError` tries those jobs again and leaves the
-rest buried, in their places.
+Kick up to `<count>` of a tube's buried jobs, oldest bury first. The rest stay
+buried, in their places.
+
+- `reason`: only jobs buried for exactly this (`bury`). Once a `KeyError` is
+  fixed, `kick-buried emails 1000 reason=KeyError` tries those jobs again.
+- `before`: only jobs buried before this time, in RFC 3339 with a zone, as
+  `after` is for `list-jobs`. A job buried at that very time isn't kicked.
+
+**To kick a lot of jobs a few at a time, give each kick the same `before`**, the
+time you started, until one answers `KICKED 0`. A job that fails again is
+buried again behind the rest, so without it the kicks come round to the same
+jobs and never run out.
 
 Unlike `kick`, it names its tube, and never kicks delayed jobs. `kick` takes no
 `reason`: tuber refuses one, but beanstalkd ignores it and kicks whatever jobs

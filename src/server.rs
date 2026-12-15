@@ -1801,10 +1801,11 @@ impl ServerState {
             Command::KickBuried {
                 tube,
                 bound,
+                before,
                 reason,
             } => {
                 self.stats.op_ct[OP_KICK_BURIED] += 1;
-                let kicked = self.kick_buried(&tube, bound, reason.as_deref());
+                let kicked = self.kick_buried(&tube, bound, before, reason.as_deref());
                 self.process_queue();
                 Response::Kicked(kicked)
             }
@@ -3393,7 +3394,7 @@ impl ServerState {
         // Kick buried jobs, or delayed ones if there are none. A delayed
         // after-job whose group is incomplete is passed over, keeping its
         // place.
-        let mut kicked = self.kick_buried(&tube_name, bound, None);
+        let mut kicked = self.kick_buried(&tube_name, bound, None, None);
 
         if kicked == 0 {
             let mut passed_over = Vec::new();
@@ -3427,19 +3428,33 @@ impl ServerState {
     }
 
     /// Kick up to `bound` of a tube's buried jobs, oldest bury first: only
-    /// those buried for `reason`, if there is one, while the rest keep their
-    /// places. Returns how many; the caller runs `process_queue`.
-    fn kick_buried(&mut self, tube_name: &str, bound: u32, reason: Option<&str>) -> u32 {
+    /// those buried `before` a time and for `reason`, if given, while the
+    /// rest keep their places. Returns how many; the caller runs
+    /// `process_queue`.
+    fn kick_buried(
+        &mut self,
+        tube_name: &str,
+        bound: u32,
+        before: Option<u64>,
+        reason: Option<&str>,
+    ) -> u32 {
         let mut kicked = 0u32;
         let mut passed_over = Vec::new();
         while kicked < bound {
-            let Some(job_id) = self
-                .tubes
-                .get_mut(tube_name)
-                .and_then(|t| t.buried.pop_front())
-            else {
+            let Some(buried) = self.tubes.get_mut(tube_name).map(|t| &mut t.buried) else {
                 break;
             };
+            let Some(&job_id) = buried.front() else {
+                break;
+            };
+            // They're in the order they were buried, so the rest are later.
+            if let Some(before) = before
+                && let Some(bury) = self.jobs.get(&job_id).and_then(|j| j.bury.as_ref())
+                && bury.at >= before
+            {
+                break;
+            }
+            buried.pop_front();
             if reason.is_some()
                 && self
                     .jobs

@@ -1114,7 +1114,7 @@ See [Recurring Schedules](#recurring-schedules) and [docs/protocol.md](docs/prot
 | Command | Description |
 |---|---|
 | `kick <bound>\r\n` | Kick up to `<bound>` buried/delayed jobs in the used tube. Returns `KICKED <count>`. |
-| **+** `kick-buried <tube> <count> [reason=<name>]\r\n` | Kick a tube's oldest buried jobs, with `reason` only those buried for it, and never delayed ones. Returns `KICKED <count>`. |
+| **+** `kick-buried <tube> <count> [before=<time>] [reason=<name>]\r\n` | Kick a tube's oldest buried jobs, with `before` only those buried before that time, with `reason` only those buried for it, and never delayed ones. Returns `KICKED <count>`. |
 | `kick-job <id>\r\n` | Kick a specific buried or delayed job. Returns `KICKED` or `NOT_FOUND`. |
 | `pause-tube <tube> <delay>\r\n` | Pause a tube for `<delay>` seconds. Returns `PAUSED`. |
 | **+** `flush-tube <tube>\r\n` | Delete all of a tube's jobs, reserved ones too, and end its `idp:` cooldowns. Returns `FLUSHED <count>`. |
