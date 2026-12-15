@@ -18,6 +18,9 @@
 //! - **Nothing else turns up.** No job no one put, and every body is the one
 //!   put. An `idp:` key names its job, or after a delete its cooldown.
 //! - **No id is given twice** to jobs a client was told about.
+//! - **A session's jobs wait for its worker** (#53). One of the workers is in
+//!   a session, and reconnects to the same one in each round: what it held is
+//!   still reserved, and no other worker gets it. The other worker's go back.
 //! - **A crash needs no repair.** `tuber check` says the directory opens
 //!   cleanly, and the server starts on it without `--wal-skip-corrupt`.
 //!
@@ -79,22 +82,21 @@ async fn run(strict: bool) {
     // but the server's next id goes on from it.
     let mut seen = 0;
     let mut server = start(&dir, strict).await;
+    // How many jobs the starts found held for the session.
+    let mut kept = 0;
 
     for round in 0..rounds {
+        let found = |want: State| {
+            let mut ids: Vec<u64> = (jobs.iter())
+                .filter(|(_, job)| job.origin.is_some_and(|s| s.op.state() == want))
+                .map(|(id, _)| *id)
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+        let (buried, held) = (found(State::Buried), found(State::Reserved));
+        kept += held.len();
         let shared = Arc::new(Mutex::new(std::mem::take(&mut jobs)));
-        let mut buried: Vec<u64> = (shared.lock().unwrap().iter())
-            .filter(|(_, job)| {
-                matches!(
-                    job.origin,
-                    Some(Step {
-                        op: Op::Found(State::Buried),
-                        ..
-                    })
-                )
-            })
-            .map(|(id, _)| *id)
-            .collect();
-        buried.sort_unstable();
 
         let port = server.port;
         let mut clients = Vec::new();
@@ -109,27 +111,24 @@ async fn run(strict: bool) {
                 floor,
             )));
         }
+        let mut workers = Vec::new();
         for w in 0..WORKERS {
             let rng = Rng::new(rng.below(u64::MAX));
             let mine: Vec<u64> = buried.iter().skip(w).step_by(WORKERS).copied().collect();
-            let shared = shared.clone();
-            clients.push(tokio::spawn(async move {
-                work(port, shared, rng, mine).await;
-                None
-            }));
+            let session = (w == 0).then(|| held.clone());
+            workers.push(tokio::spawn(work(port, shared.clone(), rng, mine, session)));
         }
 
         let ran = Duration::from_millis(10 + rng.below(MAX_RUN_MS));
         tokio::time::sleep(ran).await;
         let kill = Instant::now();
         server.kill().await;
-        let mut pending = Vec::new();
+        let mut pending = Pending::default();
         for client in clients {
-            let left = tokio::time::timeout(Duration::from_secs(30), client)
-                .await
-                .expect("a client still running 30 s after the kill")
-                .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()));
-            pending.extend(left);
+            pending.puts.extend(finished(client).await);
+        }
+        for worker in workers {
+            pending.reserve |= finished(worker).await;
         }
         let mut jobs_now = Arc::into_inner(shared).unwrap().into_inner().unwrap();
 
@@ -158,7 +157,7 @@ async fn run(strict: bool) {
             &mut jobs_now,
             kill,
             strict,
-            &pending,
+            pending,
             floor,
             seen,
         )
@@ -177,6 +176,18 @@ async fn run(strict: bool) {
         seen = seen.max(found.seen);
         jobs = jobs_now;
     }
+    assert!(
+        rounds < 5 || kept > 0,
+        "no round found a job held for the session"
+    );
+}
+
+/// What a client returned, once the server it was talking to is gone.
+async fn finished<T>(client: tokio::task::JoinHandle<T>) -> T {
+    tokio::time::timeout(Duration::from_secs(30), client)
+        .await
+        .expect("a client still running 30 s after the kill")
+        .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
 }
 
 // ---------------------------------------------------------------------------
@@ -187,6 +198,8 @@ async fn run(strict: bool) {
 enum State {
     Gone,
     Ready,
+    /// In the session: a restart puts back any other.
+    Reserved,
     Delayed,
     Buried,
 }
@@ -198,6 +211,8 @@ enum Op {
     Put {
         delayed: bool,
     },
+    /// By the worker in the session.
+    Reserve,
     Delete,
     Bury,
     Release {
@@ -213,6 +228,7 @@ impl Op {
             Op::Found(state) => state,
             Op::Put { delayed } | Op::Release { delayed } if delayed => State::Delayed,
             Op::Put { .. } | Op::Release { .. } | Op::Kick => State::Ready,
+            Op::Reserve => State::Reserved,
             Op::Delete => State::Gone,
             Op::Bury => State::Buried,
         }
@@ -291,6 +307,14 @@ fn allowed(steps: &[Step], durable: &dyn Fn(Ack) -> bool) -> Vec<(usize, State)>
 
 type Shared = Arc<Mutex<HashMap<u64, Job>>>;
 
+/// What the server died without answering.
+#[derive(Default)]
+struct Pending {
+    puts: Vec<PendingPut>,
+    /// The session's worker sent a reserve, which may have got a job.
+    reserve: bool,
+}
+
 /// A put sent when the server died, unanswered.
 struct PendingPut {
     body: Vec<u8>,
@@ -365,9 +389,27 @@ async fn produce(
 }
 
 /// Reserve jobs until the server dies, and delete, bury or release each;
-/// now and then kick one of the buried ones.
-async fn work(port: u16, jobs: Shared, mut rng: Rng, mut buried: Vec<u64>) {
+/// now and then kick one of the buried ones. With a `session`, the jobs it
+/// should still hold from the last round, resume it and finish those too, and
+/// leave some jobs reserved for a while. True if a reserve in the session was
+/// sent and not answered.
+async fn work(
+    port: u16,
+    jobs: Shared,
+    mut rng: Rng,
+    mut buried: Vec<u64>,
+    session: Option<Vec<u64>>,
+) -> bool {
     let mut c = Conn::open(port).await.expect("connecting a worker");
+    let in_session = session.is_some();
+    let mut held = session.unwrap_or_default();
+    if in_session {
+        let Ok(line) = c.ask(b"session the-worker\r\n").await else {
+            return false;
+        };
+        let known = if held.is_empty() { "new" } else { "resumed" };
+        assert_eq!(line, format!("SESSION {known}"), "holding {held:?}");
+    }
     loop {
         if !buried.is_empty() && rng.below(10) == 0 {
             let id = buried.swap_remove(rng.below(buried.len() as u64) as usize);
@@ -381,24 +423,42 @@ async fn work(port: u16, jobs: Shared, mut rng: Rng, mut buried: Vec<u64>) {
             )
             .await
             {
-                return;
+                return false;
+            }
+            continue;
+        }
+        if !held.is_empty() && rng.below(3) == 0 {
+            let id = held.swap_remove(rng.below(held.len() as u64) as usize);
+            if !finish(&mut c, &jobs, &mut rng, id, &mut buried).await {
+                return false;
             }
             continue;
         }
         let Ok(line) = c.ask(b"reserve-with-timeout 0\r\n").await else {
-            return;
+            return in_session;
         };
+        let at = Instant::now();
         if line == "TIMED_OUT" {
             tokio::time::sleep(Duration::from_millis(2)).await;
             continue;
         }
         let (id, len) = parse_reserved(&line);
         let Ok(body) = c.data(len).await else {
-            return;
+            return in_session;
         };
         {
             let mut jobs = jobs.lock().unwrap();
             let job = jobs.entry(id).or_default();
+            assert!(
+                job.all().last().unwrap().op.state() != State::Reserved,
+                "job {id}: reserved while the session held it"
+            );
+            if in_session {
+                job.steps.push(Step {
+                    op: Op::Reserve,
+                    ack: Ack::At(at),
+                });
+            }
             if job.body.is_empty() {
                 job.body = body;
             } else {
@@ -408,28 +468,42 @@ async fn work(port: u16, jobs: Shared, mut rng: Rng, mut buried: Vec<u64>) {
                 );
             }
         }
-        let pri = rng.below(2000);
-        let (op, cmd, ok) = match rng.below(100) {
-            0..55 => (Op::Delete, format!("delete {id}\r\n"), "DELETED"),
-            55..75 => (Op::Bury, format!("bury {id} {pri}\r\n"), "BURIED"),
-            75..90 => (
-                Op::Release { delayed: false },
-                format!("release {id} {pri} 0\r\n"),
-                "RELEASED",
-            ),
-            _ => (
-                Op::Release { delayed: true },
-                format!("release {id} {pri} 3600\r\n"),
-                "RELEASED",
-            ),
-        };
-        if !step(&mut c, &jobs, id, op, &cmd, ok).await {
-            return;
-        }
-        if let Op::Bury = op {
-            buried.push(id);
+        if in_session && held.len() < 20 && rng.below(2) == 0 {
+            held.push(id);
+        } else if !finish(&mut c, &jobs, &mut rng, id, &mut buried).await {
+            return false;
         }
     }
+}
+
+/// Delete, bury or release job `id`. False once the server is gone.
+async fn finish(
+    c: &mut Conn,
+    jobs: &Shared,
+    rng: &mut Rng,
+    id: u64,
+    buried: &mut Vec<u64>,
+) -> bool {
+    let pri = rng.below(2000);
+    let (op, cmd, ok) = match rng.below(100) {
+        0..55 => (Op::Delete, format!("delete {id}\r\n"), "DELETED"),
+        55..75 => (Op::Bury, format!("bury {id} {pri}\r\n"), "BURIED"),
+        75..90 => (
+            Op::Release { delayed: false },
+            format!("release {id} {pri} 0\r\n"),
+            "RELEASED",
+        ),
+        _ => (
+            Op::Release { delayed: true },
+            format!("release {id} {pri} 3600\r\n"),
+            "RELEASED",
+        ),
+    };
+    let alive = step(c, jobs, id, op, &cmd, ok).await;
+    if alive && let Op::Bury = op {
+        buried.push(id);
+    }
+    alive
 }
 
 /// Note `op` on job `id`, send `cmd`, and note the answer, which must be
@@ -469,7 +543,7 @@ async fn verify(
     jobs: &mut HashMap<u64, Job>,
     kill: Instant,
     strict: bool,
-    pending: &[PendingPut],
+    mut pending: Pending,
     floor: u64,
     seen: u64,
 ) -> Found {
@@ -491,6 +565,15 @@ async fn verify(
     for (&id, &state) in ids.iter().zip(&states) {
         let job = &jobs[&id];
         let ok = allowed(&job.all(), &durable);
+        // The one reserve the session's worker never heard about.
+        if state == State::Reserved
+            && pending.reserve
+            && !ok.iter().any(|&(_, s)| s == state)
+            && ok.iter().any(|&(_, s)| s == State::Ready)
+        {
+            pending.reserve = false;
+            continue;
+        }
         if !ok.iter().any(|&(_, s)| s == state) {
             fail(
                 id,
@@ -594,13 +677,13 @@ async fn verify(
     // Jobs no one was answered about: only puts that were unanswered.
     let mut unknown = Vec::new();
     let seen = seen.max(floor).max(ids.last().copied().unwrap_or(0));
-    let top = seen + pending.len() as u64;
+    let top = seen + pending.puts.len() as u64;
     let probe: Vec<u64> = (floor + 1..=top)
         .filter(|id| !jobs.contains_key(id))
         .collect();
     for (id, body) in probe.iter().zip(bodies(&mut c, &probe).await) {
         let Some(body) = body else { continue };
-        match pending.iter().find(|p| p.body == body) {
+        match pending.puts.iter().find(|p| p.body == body) {
             Some(p) => unknown.push((*id, body, p.delayed)),
             None => failures.push(format!(
                 "job {id}: no one put its body of {} bytes",
@@ -622,7 +705,9 @@ async fn verify(
         } else {
             State::Ready
         };
-        if *state != put {
+        if *state == State::Reserved && pending.reserve && put == State::Ready {
+            pending.reserve = false;
+        } else if *state != put {
             failures.push(format!(
                 "job {id}: unanswered put came back {state:?}, not {put:?}"
             ));
@@ -733,9 +818,10 @@ async fn verify(
         seen: seen.max(new_floor),
         summary: format!(
             "{new_puts} puts and {} other steps answered, {unanswered} unanswered, {lost}; \
-             now {} ready, {} delayed, {} buried",
+             now {} ready, {} held for the session, {} delayed, {} buried",
             steps - new_puts,
             count(State::Ready),
+            count(State::Reserved),
             count(State::Delayed),
             count(State::Buried),
         ),
@@ -752,6 +838,7 @@ async fn job_states(c: &mut Conn, ids: &[u64]) -> Vec<State> {
             |(id, (line, yaml))| match (line.as_str(), field(&yaml, "state").as_str()) {
                 ("NOT_FOUND", _) => State::Gone,
                 (_, "ready") => State::Ready,
+                (_, "reserved") => State::Reserved,
                 (_, "delayed") => State::Delayed,
                 (_, "buried") => State::Buried,
                 (line, state) => panic!("stats-job {id}: {line}, state {state:?}"),
@@ -787,6 +874,7 @@ fn state_name(state: State) -> &'static str {
     match state {
         State::Gone => "gone",
         State::Ready => "ready",
+        State::Reserved => "reserved",
         State::Delayed => "delayed",
         State::Buried => "buried",
     }

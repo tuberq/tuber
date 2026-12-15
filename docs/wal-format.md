@@ -408,7 +408,7 @@ The two record types number their fields separately. A FullJob's:
 | `3` | disconnects | `disconnect_ct`, if not 0: u32 LE                      |
 | `4` | loss streak | timeouts and disconnects in a row, if not 0: u32 LE    |
 | `5` | bury reason | why the job was buried, if it still is and has one: UTF-8 |
-| `6` | session     | taken, for [#53](https://github.com/tuberq/tuber/issues/53) |
+| `6` | session     | while the job is reserved in one, its ID: 1 to 36 bytes of ASCII |
 
 A StateChange's:
 
@@ -416,7 +416,7 @@ A StateChange's:
 |-----|-----------|----------------------------------------------------------|
 | `1` | buried at | on a change to Buried: as a FullJob's                    |
 | `2` | bury reason | on a change to Buried: as a FullJob's                  |
-| `3` | session   | taken, for [#53](https://github.com/tuberq/tuber/issues/53) |
+| `3` | session   | on a change to Reserved, in a session: as a FullJob's    |
 
 A record with no fields is what v9 wrote.
 
@@ -488,7 +488,11 @@ or failing that its place in the log.
 
 State adjustments during replay:
 
-- **Reserved → Ready** — reservations don't survive restarts
+- **Reserved → Ready**, unless the record has a session — a reservation ends
+  with the connection that held it, but a session's worker may be back for it.
+  One in a session stays Reserved, held for that session with no connection,
+  and takes its `con:` key again. Its deadline isn't on disk: it's the job's TTR,
+  or 30 seconds if that's longer, from when the server starts serving
 - **Delayed** — `deadline_at` reconstructed as `Instant::now() + delay`
 - `reserver_id` always set to `None`
 

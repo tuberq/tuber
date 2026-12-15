@@ -46,6 +46,7 @@ Returns server-wide statistics in YAML format.
 | `current-jobs-delayed` | Jobs waiting for their delay to expire |
 | `current-jobs-held` | `aft:` jobs waiting for their group to complete. `stats-job` shows them as `delayed`, but they are in no delay queue, so `peek-delayed` and `kick` don't reach them; `stats-group` says what they wait on |
 | `current-jobs-buried` | Buried jobs |
+| `current-jobs-detached` | Reserved jobs held for a [session](protocol.md#session-idrn) with no connection, until its worker is back or their TTR runs out. Also in `current-jobs-reserved`. It jumps when a proxy or tuber restarts and falls as workers reconnect; jobs that stay in it are those of workers that died |
 | `total-jobs` | Cumulative jobs created since server start |
 
 ### Connections
@@ -57,6 +58,7 @@ Returns server-wide statistics in YAML format.
 | `current-workers` | Connections that have issued `reserve` |
 | `current-waiting` | Connections blocked waiting for a job |
 | `total-connections` | Cumulative connections since server start |
+| `current-sessions` | [Sessions](protocol.md#session-idrn), with a connection or without |
 | `current-tubes` | Number of tubes |
 
 ### Command counters
@@ -64,7 +66,8 @@ Returns server-wide statistics in YAML format.
 Each is the cumulative count since server start:
 
 `cmd-put`, `cmd-put-batch`, `cmd-reserve`, `cmd-reserve-with-timeout`,
-`cmd-reserve-batch`, `cmd-reserve-mode`, `cmd-reserve-meta`, `cmd-delete`,
+`cmd-reserve-batch`, `cmd-reserve-mode`, `cmd-reserve-meta`, `cmd-session`,
+`cmd-delete`,
 `cmd-delete-batch`, `cmd-release`, `cmd-bury`, `cmd-kick`, `cmd-touch`,
 `cmd-touch-all`, `cmd-use`, `cmd-watch`, `cmd-ignore`,
 `cmd-stats`, `cmd-stats-job`, `cmd-stats-tube`,
@@ -110,7 +113,7 @@ give the size of a batch: `cmd-put` counts single puts as well as batched ones.
 | `puts-refused-memory` | Cumulative jobs refused with `OUT_OF_MEMORY` for being over `--max-jobs-size`, schedules' included. A `put-batch` stops at its first. Alert on this and the next: clients that didn't try again have lost them |
 | `puts-refused-storage` | The same, with `OUT_OF_STORAGE`, for `--max-storage-bytes` |
 | `job-timeouts` | Cumulative TTR expirations |
-| `job-disconnects` | Cumulative jobs put back because the connection holding them closed (including `quit`) |
+| `job-disconnects` | Cumulative jobs put back because the connection holding them closed (including `quit`), or, in a [session](protocol.md#session-idrn), because it closed and no other came back for them in time |
 | `job-loss-buries` | Cumulative jobs buried for being [lost](../README.md#lost-jobs) `--max-losses` times in a row. Alert on this: such a job is probably hanging or crashing its workers |
 | `current-concurrency-keys` | Active concurrency keys |
 | `current-schedules` | Recurring schedule entries held, across all owners |
@@ -367,7 +370,7 @@ Returns per-job statistics in YAML format.
 | `bury-reason` | Why: the name its worker gave `bury`, or `timeout`, `disconnect` or `unreadable-body` if tuber buried it (empty if none, or not buried) |
 | `reserves` | Times this job has been reserved |
 | `timeouts` | Times this job has timed out (TTR expired) |
-| `disconnects` | Times this job was put back because the connection holding it closed (including `quit`) |
+| `disconnects` | Times this job was put back because the connection holding it closed (including `quit`), as `job-disconnects` counts |
 | `loss-streak` | Times in a row this job has been [lost](../README.md#lost-jobs): its timeouts and disconnects since it was last released, buried by a worker, or kicked |
 | `releases` | Times this job has been released |
 | `buries` | Times this job has been buried |
@@ -488,7 +491,9 @@ how the server is.
 | `tuber_jobs_delayed` | Current delayed jobs |
 | `tuber_jobs_held` | Current `aft:` jobs waiting for their group |
 | `tuber_jobs_buried` | Current buried jobs |
+| `tuber_jobs_detached` | Current reserved jobs held for a session with no connection |
 | `tuber_connections_current` | Current connections |
+| `tuber_sessions_current` | Current sessions |
 | `tuber_producers_current` | Current producers |
 | `tuber_workers_current` | Current workers |
 | `tuber_waiting_current` | Current waiting connections |

@@ -7,6 +7,7 @@ use crate::job::{JobExt, MAX_TUBE_NAME_LEN};
 use crate::rate::RateSet;
 use crate::schedule::spec::Spec;
 use crate::schedule::{Catchup, Line, SyncCounts};
+use crate::session::SessionId;
 
 /// Commands parsed from the beanstalkd text protocol.
 #[derive(Debug, Clone, PartialEq)]
@@ -35,6 +36,11 @@ pub enum Command {
     /// carry the job's stats after the byte count.
     ReserveMeta {
         on: bool,
+    },
+    /// `session <id>`: the connection's reservations outlast it, for the next
+    /// one that sends the same ID. See `server::sessions`.
+    Session {
+        id: SessionId,
     },
     Delete {
         id: u64,
@@ -239,6 +245,12 @@ pub enum Response {
     ReservedBatch(Vec<ReservedJob>),
     /// Reply to `reserve-meta`: `RESERVE_META on` or `RESERVE_META off`.
     ReserveMeta(bool),
+    /// Reply to `session`: `SESSION resumed` if tuber knew it, or
+    /// `SESSION new`.
+    Session { resumed: bool },
+    /// Another connection has resumed this one's session. The command isn't
+    /// run, and the connection closes.
+    SessionTaken,
     DeletedBatch { deleted: u32, not_found: u32 },
     /// Reply to `put-batch`: what `put` would have answered for each job
     /// tried, in order. A refusal is always last, since it stops the batch;
@@ -334,6 +346,10 @@ impl Response {
             Response::ReserveMeta(on) => {
                 let _ = write!(buf, "RESERVE_META {}\r\n", if *on { "on" } else { "off" });
             }
+            Response::Session { resumed } => {
+                let _ = write!(buf, "SESSION {}\r\n", if *resumed { "resumed" } else { "new" });
+            }
+            Response::SessionTaken => buf.extend_from_slice(b"SESSION_TAKEN\r\n"),
             Response::DeletedBatch { deleted, not_found } => {
                 let _ = write!(buf, "DELETED_BATCH {deleted} {not_found}\r\n");
             }
@@ -399,7 +415,7 @@ fn write_job_line(buf: &mut Vec<u8>, word: &str, id: u64, len: usize, meta: Opti
     buf.extend_from_slice(b"\r\n");
 }
 
-fn is_valid_name_byte(b: u8) -> bool {
+pub(crate) fn is_valid_name_byte(b: u8) -> bool {
     matches!(b,
         b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' |
         b'-' | b'+' | b'/' | b';' | b'.' | b'$' | b'_' | b'(' | b')'
@@ -469,6 +485,10 @@ pub fn parse_command(line: &str) -> Result<Command, Response> {
             "off" => Ok(Command::ReserveMeta { on: false }),
             _ => Err(Response::BadFormat),
         }
+    } else if let Some(rest) = line.strip_prefix("session ") {
+        SessionId::new(rest.as_bytes())
+            .map(|id| Command::Session { id })
+            .ok_or(Response::BadFormat)
     } else if let Some(rest) = line.strip_prefix("reserve-with-timeout ") {
         parse_reserve_with_timeout(rest)
     } else if let Some(rest) = line.strip_prefix("reserve-job ") {

@@ -5,6 +5,7 @@ use std::time::SystemTime;
 
 use jiff::Timestamp;
 
+use crate::session::SessionId;
 use crate::wal::StateChangeReason;
 
 pub const MAX_TUBE_NAME_LEN: usize = 200;
@@ -272,6 +273,10 @@ pub struct Job {
 
     /// Connection ID of the reserver, if reserved.
     pub reserver_id: Option<u64>,
+    /// The session it's reserved in, if any, for the WAL: a start keeps such a
+    /// job reserved. Shared with the connection's, so a reserve allocates
+    /// nothing.
+    pub session: Option<Arc<SessionId>>,
 
     /// When the job entered the state it's in: how long a ready one has waited
     /// for a worker, and a worker has held a reserved one.
@@ -361,6 +366,7 @@ impl Job {
             created_at: now,
             deadline_at,
             reserver_id: None,
+            session: None,
             state_since: now,
             reserve_ct: 0,
             timeout_ct: 0,

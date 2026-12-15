@@ -16,6 +16,7 @@ use crate::body_store::BodyStore;
 use crate::body_store::DurablePoint;
 use crate::job::{BodyId, BodyRef, Bury, Job, JobExt, JobState};
 use crate::progress::{Progress, percent};
+use crate::session::SessionId;
 
 // --- Constants ---
 
@@ -97,12 +98,12 @@ const EXT_BURIED_AT: u8 = 2;
 const EXT_DISCONNECTS: u8 = 3;
 const EXT_LOSS_STREAK: u8 = 4;
 const EXT_BURY_REASON: u8 = 5;
-// 6 is taken, for a session's id (#53)
+const EXT_SESSION: u8 = 6;
 
 // And a StateChange's, numbered separately
 const STATE_CHANGE_EXT_BURIED_AT: u8 = 1;
 const STATE_CHANGE_EXT_BURY_REASON: u8 = 2;
-// 3 is taken, for a session's id (#53)
+const STATE_CHANGE_EXT_SESSION: u8 = 3;
 
 /// Size of an id-mark record: type(1) + high_water(8) + payload_len(4) + crc(4).
 #[cfg(test)]
@@ -528,6 +529,9 @@ pub struct StateChange {
     pub buried_at: u64,
     /// And its `Bury::reason`.
     pub bury_reason: Option<Box<str>>,
+    /// For a change to reserved, the session it's reserved in (v10+), if any:
+    /// a replay keeps such a job reserved, and puts back any other.
+    pub session: Option<SessionId>,
 }
 
 #[derive(Debug)]
@@ -960,6 +964,11 @@ pub fn serialize_full_job(job: &Job) -> Vec<u8> {
     if job.loss_streak != 0 {
         p.ext_field(EXT_LOSS_STREAK, &job.loss_streak.to_le_bytes());
     }
+    if job.state == JobState::Reserved
+        && let Some(session) = &job.session
+    {
+        p.ext_field(EXT_SESSION, session.as_bytes());
+    }
 
     p.frame(RECORD_TYPE_FULL_JOB, job.id)
 }
@@ -983,6 +992,9 @@ pub fn serialize_state_change(change: &StateChange) -> Vec<u8> {
     }
     if let Some(reason) = &change.bury_reason {
         p.ext_field(STATE_CHANGE_EXT_BURY_REASON, reason.as_bytes());
+    }
+    if let Some(session) = &change.session {
+        p.ext_field(STATE_CHANGE_EXT_SESSION, session.as_bytes());
     }
     p.frame(RECORD_TYPE_STATE_CHANGE, change.job_id)
 }
@@ -1565,6 +1577,7 @@ fn deserialize_full_job(data: &[u8], version: u32) -> Result<(WalRecord, usize),
     let mut bury_reason = None;
     let mut disconnect_ct = 0;
     let mut loss_streak = 0;
+    let mut session = None;
     if version >= WAL_VERSION_EXT_FIELDS {
         let mut ext = PayloadReader(&payload[off..]);
         while let Some((id, value)) = ext.ext_field()? {
@@ -1574,6 +1587,7 @@ fn deserialize_full_job(data: &[u8], version: u32) -> Result<(WalRecord, usize),
                 EXT_BURIED_AT => buried_at = u64::from_le_bytes(ext_bytes(value)?),
                 EXT_DISCONNECTS => disconnect_ct = u32::from_le_bytes(ext_bytes(value)?),
                 EXT_LOSS_STREAK => loss_streak = u32::from_le_bytes(ext_bytes(value)?),
+                EXT_SESSION => session = Some(ext_session(value)?),
                 _ => {}
             }
         }
@@ -1592,8 +1606,9 @@ fn deserialize_full_job(data: &[u8], version: u32) -> Result<(WalRecord, usize),
     let since_put = Duration::from_secs(now_epoch.saturating_sub(created_at_epoch));
 
     let (replay_state, deadline_at) = match state {
-        // Reserved jobs replay as Ready
-        JobState::Reserved => (JobState::Ready, None),
+        // A reserved job replays as Ready, unless it's in a session, whose
+        // worker may be back for it.
+        JobState::Reserved if session.is_none() => (JobState::Ready, None),
         JobState::Delayed => {
             // Replay with the *remaining* delay, not the full original delay,
             // so a delayed job doesn't reset its countdown on every restart
@@ -1617,6 +1632,9 @@ fn deserialize_full_job(data: &[u8], version: u32) -> Result<(WalRecord, usize),
     job.body = body_ref;
     job.delay = delay;
     job.state = replay_state;
+    job.session = session
+        .filter(|_| replay_state == JobState::Reserved)
+        .map(Arc::new);
     job.deadline_at = deadline_at;
     job.created_at_epoch = created_at_epoch;
     if state == JobState::Buried {
@@ -1669,6 +1687,11 @@ fn ext_str(value: &[u8]) -> Result<Box<str>, WalError> {
     Ok(text.into())
 }
 
+/// A session's ID, from an extension field.
+fn ext_session(value: &[u8]) -> Result<SessionId, WalError> {
+    SessionId::new(value).ok_or(WalError::InvalidData)
+}
+
 fn deserialize_state_change(data: &[u8], version: u32) -> Result<(WalRecord, usize), WalError> {
     // The payload's length gives its version: v3 (21), v4-v6 (22) or v7
     // (30), so a newer reader can still decode older, shorter records. From
@@ -1706,10 +1729,12 @@ fn deserialize_state_change(data: &[u8], version: u32) -> Result<(WalRecord, usi
     };
     let mut buried_at = 0;
     let mut bury_reason = None;
+    let mut session = None;
     while let Some((id, value)) = r.ext_field()? {
         match id {
             STATE_CHANGE_EXT_BURIED_AT => buried_at = u64::from_le_bytes(ext_bytes(value)?),
             STATE_CHANGE_EXT_BURY_REASON => bury_reason = Some(ext_str(value)?),
+            STATE_CHANGE_EXT_SESSION => session = Some(ext_session(value)?),
             // As in a `FullJob`, one it doesn't know is skipped.
             _ => {}
         }
@@ -1726,6 +1751,7 @@ fn deserialize_state_change(data: &[u8], version: u32) -> Result<(WalRecord, usi
             change_epoch_secs,
             buried_at,
             bury_reason,
+            session,
         }),
         total_len,
     ))
@@ -2668,6 +2694,10 @@ impl Wal {
             Some(JobState::Buried) => job.bury.as_deref(),
             _ => None,
         };
+        let session = match new_state {
+            Some(JobState::Reserved) => job.session.as_deref().copied(),
+            _ => None,
+        };
         let change = StateChange {
             job_id: job.id,
             new_state,
@@ -2678,6 +2708,7 @@ impl Wal {
             change_epoch_secs,
             buried_at: bury.map_or(0, |b| b.at),
             bury_reason: bury.and_then(|b| b.reason.clone()),
+            session,
         };
         self.append(
             &serialize_state_change(&change),
@@ -3313,6 +3344,7 @@ impl Wal {
                                 change_epoch_secs,
                                 buried_at: saved_buried_at,
                                 bury_reason,
+                                session,
                             }) => {
                                 if job_id > max_id {
                                     max_id = job_id;
@@ -3353,17 +3385,19 @@ impl Wal {
                                     Some(state) => {
                                         if let Some(job) = jobs.get_mut(&job_id) {
                                             // Update state
-                                            let replay_state = match state {
-                                                JobState::Reserved => JobState::Ready,
-                                                other => other,
-                                            };
+                                            // As in a `FullJob`: only a
+                                            // session keeps a job reserved.
+                                            let put_back =
+                                                state == JobState::Reserved && session.is_none();
+                                            let replay_state =
+                                                if put_back { JobState::Ready } else { state };
                                             job.state_since = match state {
-                                                // Put back by the restart.
-                                                JobState::Reserved => replay_started,
+                                                // By the restart.
+                                                _ if put_back => replay_started,
                                                 // An `idp:` put only raised its
                                                 // priority.
-                                                JobState::Ready
-                                                    if job.state == JobState::Ready
+                                                JobState::Ready | JobState::Reserved
+                                                    if job.state == state
                                                         && reason == StateChangeReason::None =>
                                                 {
                                                     job.state_since
@@ -3380,6 +3414,7 @@ impl Wal {
                                                 }
                                             };
                                             job.state = replay_state;
+                                            job.session = session.map(Arc::new);
                                             job.bury = (state == JobState::Buried).then(|| {
                                                 let at =
                                                     buried_at(saved_buried_at, change_epoch_secs);
@@ -4160,8 +4195,10 @@ mod tests {
             change_epoch_secs,
             buried_at,
             bury_reason,
+            session,
         }) = rec
         {
+            assert_eq!(session, None);
             assert_eq!(job_id, 99);
             assert_eq!(new_state, Some(JobState::Buried));
             assert_eq!(new_priority, 500);
@@ -4174,6 +4211,42 @@ mod tests {
         } else {
             panic!("expected StateChange");
         }
+    }
+
+    /// A reserved job's session, in both records that can say it's reserved.
+    /// Its fields' numbers are for good.
+    #[test]
+    fn a_reserved_job_is_read_back_with_its_session() {
+        let id = SessionId::new(b"worker-1").unwrap();
+        let change = StateChange {
+            job_id: 99,
+            new_state: Some(JobState::Reserved),
+            session: Some(id),
+            ..StateChange::default()
+        };
+        let record = serialize_state_change(&change);
+        assert_eq!(record.len(), STATE_CHANGE_RECORD_SIZE + 3 + 8);
+        assert_eq!(record[STATE_CHANGE_RECORD_SIZE - 4], 3);
+        match deserialize_record(&record, WAL_VERSION).unwrap().0 {
+            WalRecord::StateChange(read) => assert_eq!(read, change),
+            other => panic!("expected a StateChange, got {other:?}"),
+        }
+
+        let read = |job: &Job| match deserialize_record(&serialize_full_job(job), WAL_VERSION) {
+            Ok((WalRecord::FullJob(job), _)) => (job.state, job.session.as_deref().copied()),
+            other => panic!("expected a FullJob, got {other:?}"),
+        };
+        let mut job = make_test_job(9, b"x");
+        job.state = JobState::Reserved;
+        assert_eq!(read(&job), (JobState::Ready, None));
+        let plain = serialize_full_job(&job);
+        job.session = Some(Arc::new(id));
+        assert_eq!(read(&job), (JobState::Reserved, Some(id)));
+        let field = [&[6, 8, 0][..], b"worker-1"].concat();
+        assert!(serialize_full_job(&job)[plain.len() - 4..].starts_with(&field));
+        // Nobody holds it any more.
+        job.state = JobState::Buried;
+        assert_eq!(read(&job), (JobState::Buried, None));
     }
 
     #[test]

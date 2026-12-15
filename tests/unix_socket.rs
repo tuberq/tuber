@@ -404,3 +404,33 @@ fn metrics_are_served_for_a_unix_socket_server() {
     assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
     assert!(reply.contains("tuber_tcp_keepalive_seconds 0"), "{reply}");
 }
+
+/// A worker that says `quit` while it waits in a reserve, and goes, is done
+/// with its session. Its `quit` is read only once the reserve is answered, and
+/// on a Unix socket writing that answer fails at once.
+#[test]
+fn a_quit_behind_a_reserve_still_ends_the_session() {
+    let (_dir, socket) = socket_dir();
+    let _server = Server::start(&socket, &[]);
+    let mut other = Conn::open(&socket);
+    let mut worker = Conn::open(&socket);
+    other.send("put 0 0 600 1\r\na\r\n");
+    assert_eq!(other.line(), "INSERTED 1");
+    assert_eq!(worker.ask("session s"), "SESSION new");
+    assert_eq!(worker.ask("reserve"), "RESERVED 1 1");
+    assert_eq!(worker.line(), "a");
+    worker.send("reserve\r\n");
+    assert!(eventually(|| {
+        Conn::open(&socket).tube_stat("default", "current-waiting") == "1"
+    }));
+    worker.send("quit\r\n");
+    drop(worker);
+
+    other.send("put 0 0 600 1\r\nb\r\n");
+    assert_eq!(other.line(), "INSERTED 2");
+    assert!(
+        eventually(|| { Conn::open(&socket).tube_stat("default", "current-jobs-ready") == "2" }),
+        "reserved: {}",
+        other.tube_stat("default", "current-jobs-reserved")
+    );
+}

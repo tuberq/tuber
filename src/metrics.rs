@@ -249,10 +249,24 @@ async fn gather_metrics(beanstalk_addr: &str) -> io::Result<String> {
     );
     prom_gauge(
         &mut out,
+        "tuber_jobs_detached",
+        "Current reserved jobs held for a session with no connection",
+        &stats,
+        "current-jobs-detached",
+    );
+    prom_gauge(
+        &mut out,
         "tuber_connections_current",
         "Current connections",
         &stats,
         "current-connections",
+    );
+    prom_gauge(
+        &mut out,
+        "tuber_sessions_current",
+        "Current sessions, with a connection or without",
+        &stats,
+        "current-sessions",
     );
     // File-descriptor budget. The alertable signal is
     // tuber_fd_connections_used / tuber_fd_max_connections approaching 1, or any
@@ -596,6 +610,7 @@ async fn gather_metrics(beanstalk_addr: &str) -> io::Result<String> {
         "cmd-reserve-batch",
         "cmd-reserve-mode",
         "cmd-reserve-meta",
+        "cmd-session",
         "cmd-delete",
         "cmd-delete-batch",
         "cmd-release",

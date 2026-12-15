@@ -13,6 +13,8 @@
 //! - **A crash loses the last steps, not ones between.** Everything is as
 //!   one step left it, give or take the one after it, which may be partly
 //!   there.
+//! - **A job reserved in a session is still that session's**, and everything
+//!   that says who holds what agrees. One reserved outside one goes back.
 //! - **A schedule's tick is never fired twice.** A job a tick put is there
 //!   only with that tick's stamp.
 //! - **A restart after that finds the same**, and so does one after a crash
@@ -64,20 +66,24 @@ enum Item {
 fn view(s: &ServerState) -> View {
     let mut v = View::new();
     for (id, job) in &s.jobs {
-        // A restart puts a reserved job back.
-        let state = match job.state {
-            JobState::Reserved => JobState::Ready,
-            other => other,
+        // A restart puts a reserved job back, unless it's in a session.
+        let state = match (job.state, &job.session) {
+            (JobState::Reserved, Some(id)) => {
+                format!("reserved by {}", String::from_utf8_lossy(id.as_bytes()))
+            }
+            (JobState::Reserved, None) => JobState::Ready.as_str().into(),
+            (other, _) => other.as_str().into(),
         };
         let body = s.fetch_body(job).map(|b| (b.len(), crc32fast::hash(&b)));
         v.insert(
             Item::Job(*id),
             format!(
-                "{} {} pri={} body={body:?} reserves={} releases={} buries={} kicks={} reason={:?}",
+                "{} {state} pri={} body={body:?} reserves={} losses={} releases={} buries={} kicks={} \
+                 reason={:?}",
                 job.tube_name,
-                state.as_str(),
                 job.priority,
                 job.reserve_ct,
+                job.loss_streak,
                 job.release_ct,
                 job.bury_ct,
                 job.kick_ct,
@@ -124,8 +130,7 @@ fn open(dir: &Path, strict: bool) -> io::Result<ServerState> {
     })
 }
 
-fn register(s: &mut ServerState) -> u64 {
-    let id = 1;
+fn register(s: &mut ServerState, id: u64) -> u64 {
     s.conns.insert(id, ConnState::new(id));
     s.ensure_tube("default");
     id
@@ -149,6 +154,8 @@ struct Driver {
     faults: Faults,
     /// How many TOAST operations have failed.
     failed: u32,
+    /// How many sessions were resumed.
+    resumed: u32,
     /// The mirror: the manifests published, the segments handed over, and
     /// the directory each manifest described, with the steps then.
     dir: PathBuf,
@@ -173,7 +180,7 @@ impl Driver {
     fn start(dir: &Path, strict: bool, faults: Faults) -> Driver {
         let rec = Recorder::start(dir);
         let mut s = open(dir, strict).unwrap();
-        let conn = register(&mut s);
+        let conn = register(&mut s, 1);
         let history = vec![view(&s)];
         let hub = Hub::new();
         let tap = hub.tap();
@@ -189,6 +196,7 @@ impl Driver {
             fired: BTreeMap::new(),
             faults,
             failed: 0,
+            resumed: 0,
             dir: dir.to_path_buf(),
             manifests,
             tap,
@@ -243,6 +251,7 @@ impl Driver {
         let before: BTreeSet<u64> = self.s.jobs.keys().copied().collect();
         let r = f(&mut self.s, self.conn);
         self.history.push(view(&self.s));
+        super::sessions::assert_reservations_agree(&self.s);
         self.mirror();
         // Only the schedule puts into its tube: by `fire`, or by a tick
         // whose clock passed its time.
@@ -361,6 +370,46 @@ impl Driver {
         self.commit();
     }
 
+    /// The worker connects again, in one of two sessions or in none, after
+    /// its connection dropped, or it quit, or with it still open.
+    fn reconnect(&mut self, rng: &mut Rng) {
+        let old = self.conn;
+        let how = rng.below(4);
+        if how != 0 {
+            self.step(|s, _| {
+                if how == 1 {
+                    s.end_session(old);
+                }
+                s.unregister_conn(old);
+            });
+        }
+        self.conn = old + 1;
+        register(&mut self.s, self.conn);
+        if rng.below(4) != 0 {
+            let reply = self.cmd(&format!("session s{}", rng.below(2)));
+            assert!(matches!(reply, Response::Session { .. }), "{reply:?}");
+            self.resumed += (reply == Response::Session { resumed: true }) as u32;
+        }
+        if how == 0 {
+            self.step(|s, _| s.unregister_conn(old));
+        }
+        self.cmd("watch other");
+    }
+
+    /// The time runs out of every job held for a session with no connection.
+    fn expire_detached(&mut self) {
+        self.step(|s, _| {
+            for conn in s.conns.values_mut().filter(|c| c.detached) {
+                conn.min_deadline = None;
+                for id in &conn.reserved_jobs {
+                    s.jobs.get_mut(id).unwrap().deadline_at = Some(Instant::now());
+                }
+            }
+            s.tick();
+        });
+        self.commit();
+    }
+
     /// A job to act on, if there is one in `state`.
     fn pick(&self, rng: &mut Rng, state: Option<JobState>) -> Option<u64> {
         let ids: Vec<u64> = {
@@ -388,9 +437,14 @@ fn body(n: usize, len: usize) -> Vec<u8> {
 /// delays, `con:` keys and batches; reserves, releases, buries, kicks and
 /// deletes; schedule fires, settings, ticks, and passes of TOAST
 /// compaction. In strict mode commands are answered in group commits of one
-/// to three; in relaxed mode the timed fsync comes every few steps.
+/// to three; in relaxed mode the timed fsync comes every few steps. The
+/// worker drops its connection, quits and reconnects, in sessions and out.
 fn workload(d: &mut Driver, rng: &mut Rng, steps: usize) {
+    // Hold a job in a session from the start, so every run has one.
+    d.cmd("session s0");
     d.cmd("watch other");
+    d.put(0, 0, "", &body(0, 50));
+    d.cmd("reserve-with-timeout 0");
     d.cmd("schedule-begin app");
     d.send("schedule-put tick ticks 0 0 600 4 every 60s", Some(b"tick"));
     d.cmd("schedule-commit");
@@ -447,7 +501,7 @@ fn workload(d: &mut Driver, rng: &mut Rng, steps: usize) {
             }
             46..=57 => {
                 if let Response::Reserved { id, .. } = d.cmd("reserve-with-timeout 0") {
-                    match rng.below(6) {
+                    match rng.below(8) {
                         0..=2 => {
                             d.cmd(&format!("delete {id}"));
                         }
@@ -490,6 +544,8 @@ fn workload(d: &mut Driver, rng: &mut Rng, steps: usize) {
                 d.cmd(&format!("use {tube}"));
             }
             81..=87 => d.tick(),
+            88..=91 => d.reconnect(rng),
+            92 => d.expire_detached(),
             _ => d.compact_toast(),
         }
         if d.strict {
@@ -534,6 +590,7 @@ fn recover(image: &Image, strict: bool) -> Result<Recovered, Failure> {
         changed_disk: !changes.is_empty(),
         lost: changes.iter().filter(|c| c.lost).map(|c| c.to_string()).collect(),
     };
+    super::sessions::assert_reservations_agree(&s);
     drop(s);
     let again =
         open(dir.path(), strict).map_err(|e| ("a restart after it was refused", e.to_string()))?;
@@ -649,7 +706,7 @@ fn crash_test(strict: bool, faults: Faults) {
     let dir = tempfile::tempdir().unwrap();
     let mut d = Driver::start(dir.path(), strict, faults);
     workload(&mut d, &mut rng, steps);
-    let Driver { s, rec, history, fired, failed, mirrored, .. } = d;
+    let Driver { s, rec, history, fired, failed, resumed, mirrored, .. } = d;
     assert!(failed > 0 || faults == Faults::None, "no TOAST operation failed");
     let points: Vec<CrashPoint> = rec.finish();
     drop(s);
@@ -746,9 +803,15 @@ fn crash_test(strict: bool, faults: Faults) {
         }
     }
 
+    // Starts that found a job held for a session.
+    let held = (tried.values().flatten())
+        .filter(|got| got.view.values().any(|job| job.contains(" reserved by ")))
+        .count();
+    assert!(held > 0, "no start found a job held for a session");
     eprintln!(
         "crash test ({}{}): {} steps, {} points, {} images ({} distinct), {} starts that \
-         changed the disk, {} images of a crash during one, {} manifests",
+         changed the disk, {} images of a crash during one, {} manifests, {resumed} sessions \
+         resumed, {held} starts with a job held for one",
         if strict { "strict" } else { "relaxed" },
         match faults {
             Faults::None => String::new(),

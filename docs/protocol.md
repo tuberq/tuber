@@ -186,7 +186,7 @@ Responses:
   store, or isn't the body the WAL wrote. The job is buried, so the next
   reserve moves on to another; `peek-buried` and `kick` reach it. (A server
   whose WAL fails exits instead of answering, closing the connection; its
-  restart puts the job back to ready.)
+  restart puts the job back to ready, or keeps it for the worker's session.)
 
 ### reserve-job \<id\>\r\n
 
@@ -313,6 +313,67 @@ Response: `WATCHING <count>\r\n` or `NOT_IGNORED\r\n`
 Set reserve mode to `fifo` (the default), `weighted` or `weighted-fair`.
 
 Response: `USING <mode>\r\n` or `BAD_FORMAT\r\n`
+
+### session \<id\>\r\n
+
+Keep this connection's reservations if it drops. They stay reserved until their
+TTR runs out, for the next connection that sends the same ID, rather than going
+back to the queue at once. With `-b` they outlast a restart of tuber too.
+
+The client makes the ID and sends the same command to start a session and to
+resume it, so it needn't know which it's doing. It's 1 to 36 characters of those
+a tube name can have: a UUID fits, with its dashes or without. Make it random,
+and a new one for each connection a worker holds (and in each forked child):
+**two workers with one ID take each other's jobs**. Keep it secret, as whoever
+has it can take the worker's jobs. tuber never shows one, in `stats` or its log.
+
+Send it before the connection's first reserve, and once.
+
+Responses:
+- `SESSION new\r\n` — tuber didn't know the ID.
+- `SESSION resumed\r\n` — it did, and what that session held is this
+  connection's now, to `delete`, `release`, `bury` or `touch`. Send
+  [`list-reserved`](#list-reservedrn) to see which jobs those are. One that
+  isn't listed has gone back to the queue, or was deleted.
+  **There can be some the worker never saw**, if the old connection dropped as
+  tuber handed it a job, or a batch. `release` those, with the `pri` listed, or
+  `touch-all` would keep them from everyone else for as long as the worker runs.
+- `BAD_FORMAT\r\n` — a bad ID, a second `session`, or one after a reserve.
+- `UNKNOWN_COMMAND\r\n` — from beanstalkd or a tuber without the command. Carry
+  on without a session.
+
+What happens to a session:
+
+- **Its connection drops.** Its jobs stay reserved, and keep their `con:` keys,
+  while their TTR runs on. A job whose time runs out with nobody connected was
+  [lost](../README.md#lost-jobs) to a disconnect, not a timeout.
+- **`quit`** ends it, and any jobs go back at once, as without a session. Send
+  it when the worker stops.
+- **Another connection sends its ID** while the old one is still open. The new
+  one gets the jobs, since tuber may not have noticed yet that the old one is
+  dead. The old one is answered `SESSION_TAKEN\r\n` and closed: at once if it's
+  waiting in a reserve, otherwise when it next sends a command, which isn't run.
+  A client that gets that should start again with a new ID, as two sharing one
+  by mistake would otherwise go on taking it from each other.
+- **tuber restarts, with `-b`.** Its jobs are still reserved and hold their
+  `con:` keys, and their time starts again once tuber is serving: the TTR, or
+  30 seconds if that's longer, since the worker couldn't `touch` them while
+  tuber was down. A worker that finished its job meanwhile can delete it. A
+  crash can lose reservations of the last `--sync-interval`, and those jobs go
+  back.
+- **It has no connection and no jobs left.** tuber forgets it.
+
+Only reservations are kept. `use`, `watch`, `reserve-mode`, `reserve-meta` and an
+unfinished schedule sync end with the connection, so a client that reconnects
+sends those again.
+
+A worker that's killed looks the same as one whose connection dropped, so in a
+session its jobs wait out their TTR rather than going back at once. With a fixed
+ID, one started again under it finds them, and can `quit` and reconnect to give
+them back. Don't `release` them instead: that starts the job's count of losses
+again, so a job that kills its worker every time would never be buried. A fixed
+ID is only safe where two workers never run under it at once, as they can during
+a deploy.
 
 ### reserve-meta \<on|off\>\r\n
 
@@ -785,7 +846,8 @@ Response: `NOT_DRAINING\r\n`
 
 ### quit\r\n
 
-Close the connection.
+Close the connection. Any jobs it has reserved go back, in a
+[session](#session-idrn) or not.
 
 ## Constants
 
@@ -794,6 +856,7 @@ Close the connection.
 | Default port | 11300 |
 | Max tube name length | 200 chars |
 | Tube name chars | `A-Za-z0-9` `-+/;.$_()` |
+| Max session ID length | 36 chars, of a tube name's |
 | Default max job size | 1 MiB (1048576 bytes) — beanstalkd's default is 65535 |
 | Max possible job size | 1GB |
 | Max jobs in `put-batch`, `reserve-batch`, `delete-batch` | 1000 each |

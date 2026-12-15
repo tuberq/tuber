@@ -304,7 +304,10 @@ once, send every reserved job back, and have every worker hit clinch
 together. `stream_close_delay` keeps them open that long after a reload: set
 it longer than tuber's maximum age, so each connection retires itself first.
 A Caddy restart, as against a reload, still drops everything, as a tuber
-restart does.
+restart does. A worker in a session (`session <id>` in
+[`protocol.md`](protocol.md#session-idrn)) keeps its jobs through all of these.
+Its ID is all it takes to resume one today: once tuber knows who a client is,
+only the user who started a session should be able to.
 
 ## Credentials
 

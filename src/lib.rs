@@ -31,6 +31,7 @@ pub mod protocol;
 pub mod rate;
 pub mod schedule;
 pub mod server;
+pub mod session;
 pub mod shrink;
 pub mod state_times;
 pub mod telemetry;
