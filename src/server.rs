@@ -1621,10 +1621,12 @@ impl ServerState {
                 delay,
                 ttr,
                 bytes: _,
+                tube,
                 ext,
             } => {
                 self.stats.op_ct[OP_PUT] += 1;
-                self.cmd_put(conn_id, pri, delay, ttr, body, ext)
+                let tube = tube.unwrap_or_else(|| self.used_tube(conn_id));
+                self.put_job(Some(conn_id), tube, pri, delay, ttr, body, ext)
             }
             Command::PutBatch { jobs, .. } => {
                 self.stats.op_ct[OP_PUT_BATCH] += 1;
@@ -1862,21 +1864,13 @@ impl ServerState {
 
     // --- Command implementations ---
 
-    fn cmd_put(
-        &mut self,
-        conn_id: u64,
-        pri: u32,
-        delay: u32,
-        ttr: u32,
-        body: Option<Vec<u8>>,
-        ext: JobExt,
-    ) -> Response {
-        let tube_name = self
-            .conns
+    /// The connection's `use` tube, where its puts go unless they name
+    /// another (`tube:`).
+    fn used_tube(&self, conn_id: u64) -> String {
+        self.conns
             .get(&conn_id)
             .map(|c| c.use_tube.clone())
-            .unwrap_or_else(|| "default".to_string());
-        self.put_job(Some(conn_id), tube_name, pri, delay, ttr, body, ext)
+            .unwrap_or_else(|| "default".to_string())
     }
 
     /// The answer to a put whose `idp:` key names a job in `tube_name`, live
@@ -2023,8 +2017,8 @@ impl ServerState {
         Response::InsertedDup(id, KICKED, raised)
     }
 
-    /// Put a job into `tube_name`: a client's `put` into its `use` tube
-    /// (`producer` is its connection), or a schedule entry firing (`None`).
+    /// Put a job into `tube_name`: a client's `put` (`producer` is its
+    /// connection), or a schedule entry firing (`None`).
     /// Both get the same checks, dedup and reply.
     #[allow(clippy::too_many_arguments)]
     fn put_job(
@@ -2072,11 +2066,12 @@ impl ServerState {
     /// than the first job alone, and a waiting `reserve` gets the batch's
     /// most urgent job rather than its first.
     fn cmd_put_batch(&mut self, conn_id: u64, jobs: Vec<BatchJob>) -> Response {
-        let tube_name = self
-            .conns
-            .get(&conn_id)
-            .map(|c| c.use_tube.clone())
-            .unwrap_or_else(|| "default".to_string());
+        let used = self.used_tube(conn_id);
+        // The tube all the jobs go into, if they say the same.
+        let only = jobs
+            .first()
+            .filter(|first| jobs.iter().all(|job| job.tube == first.tube))
+            .map(|first| first.tube.clone().unwrap_or_else(|| used.clone()));
         // Read before a job can fail the WAL, which drops it.
         let strict = self.wal_is_strict();
         let mut replies = Vec::with_capacity(jobs.len());
@@ -2085,7 +2080,7 @@ impl ServerState {
             self.stats.op_ct[OP_PUT] += 1;
             let resp = self.add_job(
                 Some(conn_id),
-                &tube_name,
+                job.tube.as_deref().unwrap_or(&used),
                 job.pri,
                 job.delay,
                 job.ttr,
@@ -2126,7 +2121,10 @@ impl ServerState {
             .filter_map(queued_by)
             .any(|id| self.reservable_now(id));
         if reservable {
-            self.serve_waiters(Some(&tube_name));
+            // Jobs in several tubes are one pass over them all, not a pass
+            // each: whoever has waited longest is served first, whichever of
+            // them it watches.
+            self.serve_waiters(only.as_deref());
         }
         Response::InsertedBatch(replies)
     }

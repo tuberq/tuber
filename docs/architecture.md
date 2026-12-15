@@ -41,7 +41,7 @@ The default tube is named `"default"`.
 ### Connections
 
 Each TCP connection has:
-- **use tube** -- the tube that `put` commands insert into (default: `"default"`)
+- **use tube** -- the tube that `put` commands insert into, unless one names another with `tube:` (default: `"default"`)
 - **watch set** -- the set of tubes that `reserve` commands draw from (default: `{"default"}`)
 - **reserved jobs** -- jobs currently reserved by this connection
 - **reserve mode** -- FIFO (default) or weighted selection across watched tubes

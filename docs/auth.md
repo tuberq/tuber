@@ -271,10 +271,10 @@ Start with two levels and grow later:
 | authenticated | the ordinary producer/worker surface |
 | admin group | `drain`, `undrain`, `flush-tube`, `flush-buried`, `pause-tube` |
 
-Per-tube scoping (`use`/`watch` against a pattern from the group claim) is the
-natural third level. Retrofitting a permission check into thirty-odd command
-handlers is far easier if the seam exists from the first commit, so add the
-check site even while it always returns "allowed".
+Per-tube scoping (`use`, `watch` and a put's `tube:` against a pattern from the
+group claim) is the natural third level. Retrofitting a permission check into
+thirty-odd command handlers is far easier if the seam exists from the first
+commit, so add the check site even while it always returns "allowed".
 
 ## Connection lifetime
 

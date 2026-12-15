@@ -498,6 +498,7 @@ pub(super) fn workload(d: &mut Driver, rng: &mut Rng, steps: usize) {
                         pri: 0,
                         delay: 0,
                         ttr: 600,
+                        tube: None,
                         ext: JobExt::default(),
                         body: body(n + i, if i % 2 == 0 { 30 } else { 600 }),
                     })

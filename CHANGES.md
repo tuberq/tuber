@@ -13,6 +13,10 @@ The WAL and TOAST formats are unchanged.
 
 `total-deduped-buried`, `buried-streak` and their metrics count what they did, the puts and fires that found the job buried, so an alert on them now says the job keeps failing rather than that it isn't running. `tuber put` still warns on stderr, and says it kicked the job.
 
+**A put can name its tube: `put 0 0 60 5 tube:emails`.** The tube came only from the last `use` on the connection, so threads sharing one could send each other's jobs to the wrong tube, with nothing in the reply to show it. `tube:` is for that job alone and doesn't change the tube in `use`. Each line of a `put-batch` can have its own, so one batch can go into several tubes. Tuber 0.31.0 answers it `BAD_FORMAT` and puts nothing, and beanstalkd would read the body as commands, so a client should know its server first. [More](docs/protocol.md#naming-the-tube-on-the-put).
+
+With `--max-job-size` over 16 MiB, `max-put-batch-bytes` is 256 bytes larger, to fit the longer line.
+
 **Kick a lot of buried jobs a few at a time: `kick-buried <tube> <count> before=<time>`.** A job that fails again is buried again behind the rest, so kicking 100 at a time, over and over, came round to the same jobs and never ran out. With `before=`, set to when you started, only the jobs that were buried by then are kicked, and `KICKED 0` means they've all been tried. It takes the times `list-jobs` does, and goes with `reason=`. Tuber 0.31.0 answers it `BAD_FORMAT` and kicks nothing. [More](docs/protocol.md#kick-buried-tube-count-beforetime-reasonnamern).
 
 ## v0.31.0
