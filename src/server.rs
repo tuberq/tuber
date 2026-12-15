@@ -6963,6 +6963,19 @@ async fn write_all_vectored<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+/// How long [`quit_is_next`] waits: what a client sent before it closed is
+/// already here.
+const QUIT_WAIT: Duration = Duration::from_secs(1);
+
+/// Whether a client that a reply couldn't be written to had sent `quit` next.
+/// It can while it waits in a reserve, and close without reading the answer.
+/// It's done with its session then, and hasn't just lost its connection.
+async fn quit_is_next<R: AsyncRead + Unpin>(reader: &mut BufReader<R>) -> bool {
+    let mut line = [0; b"quit\r\n".len()];
+    let read = tokio::time::timeout(QUIT_WAIT, reader.read_exact(&mut line)).await;
+    matches!(read, Ok(Ok(_))) && line == *b"quit\r\n"
+}
+
 /// Serve the protocol on a connection. `reader` is buffered by the caller, so
 /// one from the HTTP front keeps what arrived behind its request.
 async fn handle_connection<R, W>(
@@ -7091,6 +7104,7 @@ async fn handle_connection<R, W>(
                         .await
                         .is_err()
                     {
+                        quit = quit_is_next(&mut reader).await;
                         break;
                     }
                     continue;
@@ -7211,9 +7225,14 @@ async fn handle_connection<R, W>(
         };
         match reply {
             Ok(resp) => {
-                if send_response(&mut writer, &mut resp_buf, &resp).await.is_err()
-                    || matches!(resp, Response::SessionTaken)
+                if send_response(&mut writer, &mut resp_buf, &resp)
+                    .await
+                    .is_err()
                 {
+                    quit = quit_is_next(&mut reader).await;
+                    break;
+                }
+                if matches!(resp, Response::SessionTaken) {
                     break;
                 }
             }
