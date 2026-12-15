@@ -63,18 +63,23 @@ Returns server-wide statistics in YAML format.
 
 ### Command counters
 
-Each is the cumulative count since server start:
+Every command but `quit` has one, the cumulative count since server start.
+`kick-job` counts as `cmd-kick`, and `reserve-job` as `cmd-reserve`:
 
 `cmd-put`, `cmd-put-batch`, `cmd-reserve`, `cmd-reserve-with-timeout`,
 `cmd-reserve-batch`, `cmd-reserve-mode`, `cmd-reserve-meta`, `cmd-session`,
 `cmd-delete`,
 `cmd-delete-batch`, `cmd-release`, `cmd-bury`, `cmd-kick`, `cmd-touch`,
 `cmd-touch-all`, `cmd-use`, `cmd-watch`, `cmd-ignore`,
-`cmd-stats`, `cmd-stats-job`, `cmd-stats-tube`,
+`cmd-stats`, `cmd-stats-job`, `cmd-stats-tube`, `cmd-stats-group`,
+`cmd-stats-idp`, `cmd-stats-con`, `cmd-stats-rate`, `cmd-stats-schedule`,
 `cmd-peek`, `cmd-peek-ready`, `cmd-peek-delayed`, `cmd-peek-buried`,
 `cmd-peek-reserved`, `cmd-list-tubes`, `cmd-list-tube-used`,
 `cmd-list-tubes-watched`, `cmd-list-jobs`, `cmd-list-reserved`,
-`cmd-kick-buried`, `cmd-pause-tube`.
+`cmd-list-groups`, `cmd-list-cons`, `cmd-list-rates`, `cmd-list-schedules`,
+`cmd-kick-buried`, `cmd-flush-tube`, `cmd-flush-buried`, `cmd-pause-tube`,
+`cmd-con-set`, `cmd-rate-set`, `cmd-schedule-begin`, `cmd-schedule-put`,
+`cmd-schedule-commit`, `cmd-schedule-abort`, `cmd-drain`, `cmd-undrain`.
 
 Each counts commands received, not jobs affected: one `touch-all` heartbeat
 adds 1 to `cmd-touch-all` whether it extended 1000 jobs or none, and never

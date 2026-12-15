@@ -1,5 +1,5 @@
 use crate::client::{TuberClient, parse_yaml_list, parse_yaml_map};
-use crate::server::Status;
+use crate::server::{CMD_COUNTERS, Status};
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
@@ -597,46 +597,10 @@ async fn gather_metrics(beanstalk_addr: &str) -> io::Result<String> {
     );
 
     // Command counters (labeled)
-    let cmd_keys = [
-        "cmd-put",
-        "cmd-put-batch",
-        "cmd-peek",
-        "cmd-peek-ready",
-        "cmd-peek-delayed",
-        "cmd-peek-buried",
-        "cmd-peek-reserved",
-        "cmd-reserve",
-        "cmd-reserve-with-timeout",
-        "cmd-reserve-batch",
-        "cmd-reserve-mode",
-        "cmd-reserve-meta",
-        "cmd-session",
-        "cmd-delete",
-        "cmd-delete-batch",
-        "cmd-release",
-        "cmd-bury",
-        "cmd-kick",
-        "cmd-touch",
-        "cmd-touch-all",
-        "cmd-use",
-        "cmd-watch",
-        "cmd-ignore",
-        "cmd-stats",
-        "cmd-stats-job",
-        "cmd-stats-tube",
-        "cmd-list-tubes",
-        "cmd-list-tube-used",
-        "cmd-list-tubes-watched",
-        "cmd-pause-tube",
-        "cmd-list-jobs",
-        "cmd-list-reserved",
-        "cmd-kick-buried",
-    ];
-
     out.push_str("# HELP tuber_cmd_total Total commands by type\n");
     out.push_str("# TYPE tuber_cmd_total counter\n");
-    for key in &cmd_keys {
-        if let Some(val) = stats.get(*key) {
+    for (key, _) in CMD_COUNTERS {
+        if let Some(val) = stats.get(key) {
             let label = &key[4..]; // strip "cmd-" prefix
             out.push_str(&format!("tuber_cmd_total{{cmd=\"{label}\"}} {val}\n"));
         }
