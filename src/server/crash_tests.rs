@@ -32,10 +32,14 @@
 //! refused, a compaction gives up, or a sync fails and drops the WAL, and
 //! still the checks above hold, from the last step known durable.
 //!
+//! And a server killed, rather than the machine stopping, then started again,
+//! then a power cut: what that start answered is still there, along with
+//! everything it found ([`kill_test`]).
+//!
 //! The workload is drawn from a seed, and so are the images tried at each
 //! point. `TUBER_CRASH_SEED`, `TUBER_CRASH_STEPS`, `TUBER_CRASH_IMAGES` (per
-//! point) and `TUBER_CRASH_AGAIN` (starts to crash during) change them, for a
-//! longer run than CI's. `TUBER_CRASH_KEEP` names a directory to keep the
+//! point), `TUBER_CRASH_AGAIN` (starts to crash during) and `TUBER_CRASH_KILLS`
+//! (kills to start after) change them, for a longer run than CI's. `TUBER_CRASH_KEEP` names a directory to keep the
 //! first failing image of each kind in.
 
 use super::*;
@@ -52,10 +56,10 @@ const SIZES: SegmentSizes = SegmentSizes {
 };
 
 /// What a restart should bring back, item by item.
-type View = BTreeMap<Item, String>;
+pub(super) type View = BTreeMap<Item, String>;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Item {
+pub(super) enum Item {
     Job(u64),
     Cooldown(String, String),
     LastFire(String, String),
@@ -63,7 +67,7 @@ enum Item {
     Paused(String),
 }
 
-fn view(s: &ServerState) -> View {
+pub(super) fn view(s: &ServerState) -> View {
     let mut v = View::new();
     for (id, job) in &s.jobs {
         // A restart puts a reserved job back, unless it's in a session.
@@ -116,6 +120,11 @@ fn view(s: &ServerState) -> View {
 const CON_KEY: &str = "k";
 
 fn open(dir: &Path, strict: bool) -> io::Result<ServerState> {
+    start_on(dir, strict, false)
+}
+
+/// Start on `dir`, with `--promote` or without.
+pub(super) fn start_on(dir: &Path, strict: bool, promote: bool) -> io::Result<ServerState> {
     build_state(StateConfig {
         max_job_size: 65535,
         max_storage_bytes: Some(1 << 30),
@@ -125,6 +134,7 @@ fn open(dir: &Path, strict: bool) -> io::Result<ServerState> {
         } else {
             Duration::from_millis(100)
         },
+        promote,
         segment_sizes: SIZES,
         ..StateConfig::default()
     })
@@ -138,7 +148,7 @@ fn register(s: &mut ServerState, id: u64) -> u64 {
 
 /// Runs a workload's steps on a server, keeping the crash points and what
 /// each step left.
-struct Driver {
+pub(super) struct Driver {
     s: ServerState,
     conn: u64,
     rec: Recorder,
@@ -162,12 +172,12 @@ struct Driver {
     manifests: tokio::sync::watch::Receiver<Arc<Manifest>>,
     tap: Arc<Tap>,
     removed: HashMap<(Store, u64), Removed>,
-    mirrored: Vec<(Steps, Image)>,
+    pub(super) mirrored: Vec<(Steps, Image)>,
 }
 
 /// Which of TOAST's I/O a crash test makes fail now and then.
 #[derive(Clone, Copy, PartialEq)]
-enum Faults {
+pub(super) enum Faults {
     None,
     /// Writes, a segment's creation included. The WAL carries on.
     Writes,
@@ -177,7 +187,7 @@ enum Faults {
 }
 
 impl Driver {
-    fn start(dir: &Path, strict: bool, faults: Faults) -> Driver {
+    pub(super) fn start(dir: &Path, strict: bool, faults: Faults) -> Driver {
         let rec = Recorder::start(dir);
         let mut s = open(dir, strict).unwrap();
         let conn = register(&mut s, 1);
@@ -439,7 +449,7 @@ fn body(n: usize, len: usize) -> Vec<u8> {
 /// compaction. In strict mode commands are answered in group commits of one
 /// to three; in relaxed mode the timed fsync comes every few steps. The
 /// worker drops its connection, quits and reconnects, in sessions and out.
-fn workload(d: &mut Driver, rng: &mut Rng, steps: usize) {
+pub(super) fn workload(d: &mut Driver, rng: &mut Rng, steps: usize) {
     // Hold a job in a session from the start, so every run has one.
     d.cmd("session s0");
     d.cmd("watch other");
@@ -616,7 +626,7 @@ fn recover(image: &Image, strict: bool) -> Result<Recovered, Failure> {
     Ok(recovered)
 }
 
-fn diff(a: &View, b: &View) -> String {
+pub(super) fn diff(a: &View, b: &View) -> String {
     let keys: BTreeSet<&Item> = a.keys().chain(b.keys()).collect();
     let mut out = String::new();
     for k in keys {
@@ -703,7 +713,7 @@ fn judge(
     failures
 }
 
-fn env(name: &str, default: u64) -> u64 {
+pub(super) fn env(name: &str, default: u64) -> u64 {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
@@ -850,6 +860,97 @@ fn crash_test(strict: bool, faults: Faults) {
         }
         panic!("{report}");
     }
+}
+
+/// Put a job with its body in TOAST, as a client would, and sync it: in strict
+/// mode it would be answered now.
+pub(super) fn put_synced(s: &mut ServerState) {
+    let conn = register(s, 1);
+    let put = protocol::parse_line(b"put 0 0 600 700").unwrap();
+    let reply = s.handle_command(conn, put, Some(vec![b'z'; 700]));
+    assert!(matches!(reply, Response::Inserted(_)), "{reply:?}");
+    assert!(s.sync_wal());
+}
+
+/// The server killed, started again, and then a power cut. The kernel had all
+/// that the killed one wrote, so the next start goes by it, the power cut can
+/// still lose what wasn't fsynced, and the start must have seen to that before
+/// it answers anyone.
+fn kill_test(strict: bool) {
+    let seed = env("TUBER_CRASH_SEED", 14);
+    let steps = env("TUBER_CRASH_STEPS", 160) as usize;
+    let mut rng = Rng::new(seed);
+    let _fast = crate::crash_sim::skip_fsyncs();
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::start(dir.path(), strict, Faults::None);
+    workload(&mut d, &mut rng, steps);
+    let Driver { s, rec, .. } = d;
+    let points = rec.finish();
+    drop(s);
+
+    let mut tried = 0;
+    let stride = (points.len() / env("TUBER_CRASH_KILLS", 40).max(1) as usize).max(1);
+    for point in points.iter().step_by(stride) {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = Recorder::after_kill(dir.path(), point);
+        let mut s = open(dir.path(), strict).unwrap();
+        let found = view(&s);
+        rec.set_steps(Steps {
+            durable: 0,
+            begun: 1,
+        });
+        put_synced(&mut s);
+        let answered = view(&s);
+        assert_eq!(answered.len(), found.len() + 1);
+        rec.set_steps(Steps {
+            durable: 1,
+            begun: 1,
+        });
+        rec.point("the job is synced");
+        drop(s);
+        for cut in rec.finish() {
+            for image in cut.images(4, &mut rng) {
+                tried += 1;
+                let at = || {
+                    format!(
+                        "killed at {:?}, started again, then a power cut at {:?} (seed {seed})",
+                        point.what, cut.what
+                    )
+                };
+                let got = recover(&image, strict).unwrap_or_else(|(kind, detail)| {
+                    panic!(
+                        "{}: {kind}\n{detail}\nthe image:\n{}",
+                        at(),
+                        image.describe()
+                    )
+                });
+                // Before the answer, what the killed server hadn't synced may
+                // go still, as the last test has it.
+                if cut.steps.durable == 1 && got.view != answered {
+                    panic!(
+                        "{}: it found something else:\n{}\nthe image:\n{}",
+                        at(),
+                        diff(&answered, &got.view),
+                        image.describe()
+                    );
+                }
+            }
+        }
+    }
+    eprintln!(
+        "kill test ({}): {tried} images of a power cut",
+        if strict { "strict" } else { "relaxed" }
+    );
+}
+
+#[test]
+fn a_power_cut_after_a_kill_and_a_restart_loses_nothing_answered_in_strict_mode() {
+    kill_test(true);
+}
+
+#[test]
+fn a_power_cut_after_a_kill_and_a_restart_loses_nothing_synced_in_relaxed_mode() {
+    kill_test(false);
 }
 
 #[test]

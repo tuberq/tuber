@@ -21,6 +21,7 @@ side by side:
 ```
 wal-dir/
   lock              # flock — prevents concurrent access
+  mirror            # only in a standby's copy: what it holds (src/standby.rs)
   binlog.000001     # oldest WAL segment
   binlog.000002
   binlog.000003     # current writable WAL segment
@@ -647,6 +648,14 @@ drops its cached pages (`posix_fadvise(POSIX_FADV_DONTNEED)`,
 `src/page_cache.rs`), and reads what the disk has. An fsync error stops the
 start. That fsync also reports, once, a failed write that no process was told
 about. `tuber check` does the same to the directory it copies.
+
+It fsyncs the folder too. A server killed just after it created a segment may
+not have fsynced the folder holding its name. The restart finds the segment and
+appends to it, and without that fsync a power cut could take the whole file,
+with the jobs the restart acknowledged. That comes from the crash simulator
+(`kill_test` in `src/server/crash_tests.rs`), not from a real disk: ext4, XFS
+and btrfs normally make a new file's name durable with its first fsync, though
+POSIX doesn't promise it.
 
 Without this, on dm-flakey (a device failing its writes for about 2 s), the
 restart served every acknowledged job, including those whose writes had

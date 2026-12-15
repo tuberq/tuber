@@ -5075,6 +5075,7 @@ struct StateConfig<'a> {
     sync_interval: Duration,
     migrate_wal: bool,
     wal_skip_corrupt: bool,
+    promote: bool,
     loss_policy: LossPolicy,
     name: Option<String>,
     fd_budget: Arc<FdBudget>,
@@ -5115,6 +5116,7 @@ impl Default for StateConfig<'_> {
             sync_interval: crate::wal::DEFAULT_SYNC_INTERVAL,
             migrate_wal: false,
             wal_skip_corrupt: false,
+            promote: false,
             loss_policy: LossPolicy::default(),
             name: None,
             // `Some(0)` is the unlimited sentinel: tests must not inherit
@@ -5137,6 +5139,7 @@ pub struct CheckConfig<'a> {
     pub max_job_bytes: Option<u64>,
     pub migrate_wal: bool,
     pub wal_skip_corrupt: bool,
+    pub promote: bool,
 }
 
 /// What a start on a WAL directory gave, for `tuber check`.
@@ -5175,6 +5178,7 @@ pub fn check_startup(cfg: CheckConfig<'_>) -> io::Result<StartupCheck> {
         wal_dir: Some(cfg.dir),
         migrate_wal: cfg.migrate_wal,
         wal_skip_corrupt: cfg.wal_skip_corrupt,
+        promote: cfg.promote,
         ..StateConfig::default()
     })?;
     let mut changes = Vec::new();
@@ -5221,6 +5225,7 @@ fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
         sync_interval,
         migrate_wal,
         wal_skip_corrupt,
+        promote,
         loss_policy,
         name,
         fd_budget,
@@ -5259,15 +5264,25 @@ fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
         // cleanly with no on-disk side effects. Opening it refuses a segment
         // a newer tuber wrote (`wal::NewerFormat`): a rollback mustn't take
         // it for damage.
-        let mut wal = Wal::open(
+        //
+        // Before that, a standby's copy is refused, or with --promote made
+        // what its `mirror` file says it is.
+        let lock = crate::wal::DirLock::take(dir)?;
+        let mut promotion =
+            crate::standby::Promotion::begin(dir, promote, wal_skip_corrupt, &lock)?;
+        let mut wal = Wal::open_locked(
             dir,
             crate::wal::WalConfig {
                 max_file_size: Some(segment_sizes.wal),
                 sync_interval,
                 skip_corrupt: wal_skip_corrupt,
             },
+            lock,
         )?;
         wal.set_progress(progress.clone());
+        if let Some(promotion) = &mut promotion {
+            wal.add_startup_changes(promotion.take_changes());
+        }
 
         // Legacy-format gate: pre-v5 records carry inline bodies that the
         // replay path lifts into the body store. We refuse to migrate
@@ -5301,6 +5316,12 @@ fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
                 min_version,
                 crate::wal::WAL_VERSION,
             );
+        }
+
+        // What's refused above leaves a standby's copy one still. From here
+        // the start writes.
+        if let Some(promotion) = &mut promotion {
+            promotion.starting(wal.generation())?;
         }
 
         // Body store sits next to the WAL in `<dir>/toast/`. Open it after
@@ -5493,6 +5514,12 @@ fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
         state.restore_jobs(jobs, next_id, tombstones);
         state.restore_settings(wal.settings());
 
+        // Before any record a client caused, so that what this server writes
+        // can be told from what the old primary may still be writing.
+        if let Some(promotion) = &promotion {
+            promotion.raise(&mut wal)?;
+        }
+
         // Attach the observer only now, after replay and the reap pass
         // above, so the tee begins at a well-defined point: everything
         // below `wal.end_position()` is history (reachable by `WalReader`
@@ -5527,6 +5554,14 @@ fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
                      --max-jobs-size or move the binlog aside and restart."
                 ),
             ));
+        }
+
+        // Only a start that can serve is one that promoted the standby. If
+        // its WAL failed, the next start with --promote tries again.
+        if let Some(promotion) = promotion
+            && !state.wal_failed
+        {
+            promotion.finish()?;
         }
 
         tracing::info!(
@@ -5584,6 +5619,10 @@ pub struct ServerConfig {
     /// Start past a damaged WAL or TOAST segment, keeping it as
     /// `<segment>.corrupt`, instead of refusing (`--wal-skip-corrupt`).
     pub wal_skip_corrupt: bool,
+    /// Serve from a standby's copy, instead of refusing to start on one
+    /// (`--promote`, [`crate::standby`]). Nothing changes for a directory
+    /// that isn't one.
+    pub promote: bool,
     /// What happens to a job its workers keep losing.
     pub loss_policy: LossPolicy,
     /// Serve Prometheus metrics on this port; `None` = disabled.
@@ -5627,6 +5666,7 @@ impl Default for ServerConfig {
             sync_interval: crate::wal::DEFAULT_SYNC_INTERVAL,
             migrate_wal: false,
             wal_skip_corrupt: false,
+            promote: false,
             loss_policy: LossPolicy::default(),
             metrics_port: None,
             metrics_listen: None,
@@ -5674,6 +5714,7 @@ pub async fn run(config: ServerConfig) -> io::Result<()> {
         sync_interval,
         migrate_wal,
         wal_skip_corrupt,
+        promote,
         loss_policy,
         metrics_port,
         metrics_listen,
@@ -5743,6 +5784,7 @@ pub async fn run(config: ServerConfig) -> io::Result<()> {
         sync_interval,
         migrate_wal,
         wal_skip_corrupt,
+        promote,
         loss_policy,
         name: name.clone(),
         fd_budget: Arc::clone(&fd_budget),
@@ -7415,3 +7457,5 @@ mod tick;
 mod tests;
 #[cfg(test)]
 mod crash_tests;
+#[cfg(test)]
+mod promote_tests;

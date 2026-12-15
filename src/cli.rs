@@ -263,6 +263,14 @@ pub struct ServerArgs {
     #[arg(long, env = "TUBER_WAL_SKIP_CORRUPT")]
     pub wal_skip_corrupt: bool,
 
+    /// Make a standby's copy of another tuber's files the primary: serve
+    /// from it. Without this a start on one is refused, since its primary
+    /// may still be running: stop that for good first. Changes nothing for a
+    /// directory that isn't a standby's, so it can stay set.
+    // Hidden until a standby can be run (`ee/docs/replication.md`).
+    #[arg(long, env = "TUBER_PROMOTE", hide = true)]
+    pub promote: bool,
+
     /// Increase verbosity (-V for info, -VV for debug)
     #[arg(short = 'V', action = clap::ArgAction::Count, env = "TUBER_VERBOSE")]
     pub verbose: u8,
@@ -504,6 +512,7 @@ fn server_config(args: ServerArgs, server: &ArgMatches) -> ServerConfig {
         max_storage_bytes,
         migrate_wal,
         wal_skip_corrupt,
+        promote,
         verbose: _,
         metrics_port,
         metrics_listen,
@@ -540,6 +549,11 @@ fn server_config(args: ServerArgs, server: &ArgMatches) -> ServerConfig {
                 "--wal-skip-corrupt / TUBER_WAL_SKIP_CORRUPT is ignored without --binlog-dir (running in-memory)"
             );
         }
+        if promote {
+            tracing::warn!(
+                "--promote / TUBER_PROMOTE is ignored without --binlog-dir (running in-memory)"
+            );
+        }
         if max_storage_bytes.is_some() {
             tracing::warn!(
                 "--max-storage-bytes / TUBER_MAX_STORAGE_BYTES is ignored without --binlog-dir (running in-memory)"
@@ -574,6 +588,7 @@ fn server_config(args: ServerArgs, server: &ArgMatches) -> ServerConfig {
         sync_interval,
         migrate_wal,
         wal_skip_corrupt,
+        promote,
         loss_policy: LossPolicy {
             max_losses,
             delay: Duration::from_secs(loss_delay),

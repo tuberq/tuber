@@ -12,6 +12,8 @@
 //! (`docs/wal-format.md`, "Starting after a failed write"). So before a
 //! start reads a segment, [`drop_cached`] makes the cache match the disk.
 
+use crate::body_store::{fsync_dir, fsync_file};
+use std::fs::{self, File};
 use std::io;
 use std::path::Path;
 
@@ -29,34 +31,35 @@ use std::path::Path;
 ///   the disk has.
 /// - `POSIX_FADV_DONTNEED` then drops the file's pages, including those a
 ///   failed writeback left marked clean. A filesystem that refuses the
-///   advice gets a warning, not a refusal.
+///   advice gets a warning, not a refusal. Only on Linux, which is where the
+///   failed writeback has been seen; macOS has no `posix_fadvise`.
+/// - The fsync of `dir` does for names what the first does for bytes. A
+///   server killed just after it created a segment, or removed one, left a
+///   folder that says so and a disk that may not. The next start appends to
+///   that segment, and a power cut could then take the whole file.
 ///
-/// A missing `dir` is fine: it's a first start. The call does nothing
-/// outside Linux, which is where the failed writeback has been seen;
-/// macOS has no `posix_fadvise`.
+/// A missing `dir` is fine: it's a first start.
 pub fn drop_cached(dir: &Path, prefix: &str) -> io::Result<()> {
-    #[cfg(target_os = "linux")]
-    {
-        use std::fs::{self, File};
-        use std::os::fd::AsRawFd;
-        let entries = match fs::read_dir(dir) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e),
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() || !entry.file_name().to_string_lossy().starts_with(prefix)
+        {
+            continue;
+        }
+        let path = entry.path();
+        let context = |what: &str, e: io::Error| {
+            io::Error::new(e.kind(), format!("{what} {}: {e}", path.display()))
         };
-        for entry in entries {
-            let entry = entry?;
-            if !entry.file_type()?.is_file()
-                || !entry.file_name().to_string_lossy().starts_with(prefix)
-            {
-                continue;
-            }
-            let path = entry.path();
-            let context = |what: &str, e: io::Error| {
-                io::Error::new(e.kind(), format!("{what} {}: {e}", path.display()))
-            };
-            let file = File::open(&path).map_err(|e| context("opening", e))?;
-            file.sync_all().map_err(|e| context("fsync", e))?;
+        let file = File::open(&path).map_err(|e| context("opening", e))?;
+        fsync_file(&path, || file.sync_all()).map_err(|e| context("fsync", e))?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
             // SAFETY: `file` is open for the duration of the call.
             let rc =
                 unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
@@ -73,7 +76,5 @@ pub fn drop_cached(dir: &Path, prefix: &str) -> io::Result<()> {
             }
         }
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = (dir, prefix);
-    Ok(())
+    fsync_dir(dir).map_err(|e| io::Error::new(e.kind(), format!("fsync {}: {e}", dir.display())))
 }

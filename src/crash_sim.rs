@@ -15,7 +15,8 @@
 //!   fsync may still have its old bytes.
 //! - A file or directory created since its directory's last fsync may be
 //!   missing, and one removed since may still be there, as its last fsync
-//!   left it.
+//!   left it. A name a rename has put another file under since may still be
+//!   the old file's.
 //!
 //! Not modelled: a tail of zeros or garbage (every cut is a prefix), pages of
 //! one file written back out of order, and a rename seen half done (its two
@@ -84,6 +85,9 @@ struct Recording {
     /// Each directory's names as its last fsync left them, or as they were
     /// when recording began. A directory with no entry has none durable.
     durable_names: HashMap<PathBuf, BTreeSet<OsString>>,
+    /// What each name a rename has put another file under held before, until
+    /// its directory is fsynced.
+    replaced: HashMap<PathBuf, Bytes>,
     /// Which paths were directories, for one removed since.
     dirs: BTreeSet<PathBuf>,
     steps: Steps,
@@ -95,14 +99,7 @@ impl Recorder {
     /// durable. Panics if this thread is recording already.
     pub fn start(root: &Path) -> Recorder {
         let root = root.to_path_buf();
-        let mut recording = Recording {
-            root: root.clone(),
-            durable: HashMap::new(),
-            durable_names: HashMap::new(),
-            dirs: BTreeSet::new(),
-            steps: Steps::default(),
-            points: Vec::new(),
-        };
+        let mut recording = Recording::of(&root);
         let mut found = BTreeMap::new();
         walk(&root, &mut found);
         recording.durable_names.insert(root.clone(), names_in(&root));
@@ -117,6 +114,49 @@ impl Recorder {
                 }
             }
         }
+        Recorder::of(recording)
+    }
+
+    /// Put back in `root`, which must be empty, what a process killed at
+    /// `point` left, and record from there. The kernel still has all the
+    /// process wrote, so that's what's there to read, but no more of it is
+    /// durable than was. A power cut can then still undo what the next
+    /// process goes by.
+    pub fn after_kill(root: &Path, point: &CrashPoint) -> Recorder {
+        let mut recording = Recording::of(root);
+        recording
+            .durable_names
+            .insert(root.to_path_buf(), BTreeSet::new());
+        for (relative, node) in &point.nodes {
+            let path = root.join(relative);
+            if node.entry_durable {
+                let dir = path.parent().unwrap().to_path_buf();
+                let names = recording.durable_names.entry(dir).or_default();
+                names.insert(path.file_name().unwrap().to_os_string());
+            }
+            match &node.kind {
+                Kind::Dir => {
+                    if node.present {
+                        fs::create_dir(&path).unwrap();
+                    }
+                    recording.durable_names.entry(path.clone()).or_default();
+                    recording.dirs.insert(path.clone());
+                }
+                Kind::File { now, durable } => {
+                    if let Some(now) = now {
+                        fs::write(&path, now).unwrap();
+                    }
+                    recording.durable.insert(path.clone(), durable.clone());
+                }
+            }
+            if let Some(old) = &node.replaced {
+                recording.replaced.insert(path, old.clone());
+            }
+        }
+        Recorder::of(recording)
+    }
+
+    fn of(recording: Recording) -> Recorder {
         RECORDING.with(|r| {
             let mut r = r.borrow_mut();
             assert!(r.is_none(), "this thread is recording already");
@@ -205,6 +245,12 @@ pub fn fsync_dir(dir: &Path, fsync: impl FnOnce() -> io::Result<()>) -> io::Resu
     run_fsync(fsync)?;
     covering(dir, |r, dir| {
         let names = names_in(&dir);
+        // A file whose removal is durable is gone for good: another of its
+        // name starts with nothing durable.
+        r.durable.retain(|path, _| {
+            path.parent() != Some(&*dir) || path.file_name().is_some_and(|n| names.contains(n))
+        });
+        r.replaced.retain(|path, _| path.parent() != Some(&*dir));
         r.durable_names.insert(dir, names);
     });
     Ok(())
@@ -214,6 +260,11 @@ pub fn fsync_dir(dir: &Path, fsync: impl FnOnce() -> io::Result<()>) -> io::Resu
 /// `from` keeps it too, in case the rename doesn't survive.
 pub fn renamed(from: &Path, to: &Path) {
     covering(to, |r, to| {
+        if r.entry_durable(&to)
+            && let Some(old) = r.durable.get(&to).cloned()
+        {
+            r.replaced.entry(to.clone()).or_insert(old);
+        }
         if let Some(bytes) = r.durable.get(&absolute(from)).cloned() {
             r.durable.insert(to, bytes);
         }
@@ -221,6 +272,19 @@ pub fn renamed(from: &Path, to: &Path) {
 }
 
 impl Recording {
+    /// One of `root` with nothing known of it yet.
+    fn of(root: &Path) -> Recording {
+        Recording {
+            root: root.to_path_buf(),
+            durable: HashMap::new(),
+            durable_names: HashMap::new(),
+            replaced: HashMap::new(),
+            dirs: BTreeSet::new(),
+            steps: Steps::default(),
+            points: Vec::new(),
+        }
+    }
+
     fn take_point(&mut self, what: String) {
         let mut found = BTreeMap::new();
         walk(&self.root, &mut found);
@@ -233,12 +297,7 @@ impl Recording {
         }
         let mut nodes = BTreeMap::new();
         for path in paths {
-            let entry_durable = match (path.parent(), path.file_name()) {
-                (Some(dir), Some(name)) => {
-                    self.durable_names.get(dir).is_some_and(|names| names.contains(name))
-                }
-                _ => false,
-            };
+            let entry_durable = self.entry_durable(&path);
             let kind = match found.get(&path) {
                 Some(Found::Dir) => {
                     self.dirs.insert(path.clone());
@@ -261,6 +320,7 @@ impl Recording {
                     kind,
                     present: found.contains_key(&path),
                     entry_durable,
+                    replaced: self.replaced.get(&path).cloned(),
                 },
             );
         }
@@ -278,6 +338,16 @@ impl Recording {
             return;
         }
         self.points.push(point);
+    }
+
+    /// Whether `path`'s name was there at its directory's last fsync.
+    fn entry_durable(&self, path: &Path) -> bool {
+        match (path.parent(), path.file_name()) {
+            (Some(dir), Some(name)) => {
+                self.durable_names.get(dir).is_some_and(|names| names.contains(name))
+            }
+            _ => false,
+        }
     }
 
     /// Whether a directory no longer there could reappear: its own name is
@@ -351,6 +421,9 @@ struct Node {
     present: bool,
     /// Its name is durable in its directory.
     entry_durable: bool,
+    /// What the file whose name this was held, if a rename took the name
+    /// since its directory's last fsync.
+    replaced: Option<Bytes>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -518,8 +591,9 @@ impl Node {
             Kind::File { now: Some(now), durable } => contents(path, durable, now),
             Kind::File { now: None, durable } => vec![Left::File(durable.clone())],
         };
+        let old = self.replaced.iter().map(|old| Left::File(old.clone()));
         match (self.present, self.entry_durable) {
-            (true, true) => there,
+            (true, true) => old.chain(there).collect(),
             // Created since its directory's last fsync.
             (true, false) => std::iter::once(Left::Missing).chain(there).collect(),
             // Removed since.
@@ -683,6 +757,84 @@ mod tests {
             [Some(b"ab".to_vec()), Some(b"abcd".to_vec())],
             "a file other than a segment is cut where it was synced, or not at all"
         );
+    }
+
+    #[test]
+    fn a_name_renamed_onto_may_still_be_the_old_files_until_its_directory_is_synced() {
+        let dir = tempfile::tempdir().unwrap();
+        file(dir.path(), "f", b"old");
+        let rec = Recorder::start(dir.path());
+        let (tmp, f) = (dir.path().join("f.tmp"), dir.path().join("f"));
+        file(dir.path(), "f.tmp", b"new");
+        sync_file(&tmp);
+        fs::rename(&tmp, &f).unwrap();
+        renamed(&tmp, &f);
+        rec.point("renamed");
+        sync_dir(dir.path());
+        rec.point("synced");
+        let points = rec.finish();
+        let of_f = |i: usize| -> BTreeSet<Option<Vec<u8>>> {
+            all_images(&points[i])
+                .into_iter()
+                .map(|image| image["f"].clone())
+                .collect()
+        };
+        let (old, new) = (Some(b"old".to_vec()), Some(b"new".to_vec()));
+        assert_eq!(of_f(1), BTreeSet::from([old, new.clone()]));
+        assert_eq!(of_f(points.len() - 1), BTreeSet::from([new]));
+    }
+
+    #[test]
+    fn a_name_used_again_once_its_removal_is_synced_holds_nothing_of_the_old_file() {
+        let dir = tempfile::tempdir().unwrap();
+        file(dir.path(), "f", b"old");
+        let rec = Recorder::start(dir.path());
+        fs::remove_file(dir.path().join("f")).unwrap();
+        sync_dir(dir.path());
+        file(dir.path(), "f", b"new");
+        rec.point("created");
+        let points = rec.finish();
+        let left: Vec<_> = (all_images(points.last().unwrap()).into_iter())
+            .map(|image| image["f"].clone())
+            .collect();
+        assert_eq!(left, [None, Some(vec![]), Some(b"new".to_vec())]);
+    }
+
+    #[test]
+    fn a_kill_leaves_all_that_was_written_and_a_power_cut_after_it_may_not() {
+        let dir = tempfile::tempdir().unwrap();
+        file(dir.path(), "f", b"ab");
+        file(dir.path(), "gone", b"x");
+        let rec = Recorder::start(dir.path());
+        file(dir.path(), "f", b"abcd");
+        fs::remove_file(dir.path().join("gone")).unwrap();
+        rec.point("killed");
+        let points = rec.finish();
+
+        let next = tempfile::tempdir().unwrap();
+        let rec = Recorder::after_kill(next.path(), &points[0]);
+        assert_eq!(fs::read(next.path().join("f")).unwrap(), b"abcd");
+        assert!(!next.path().join("gone").exists());
+        rec.point("the next process changed nothing");
+        let f = next.path().join("f");
+        sync_file(&f);
+        sync_dir(next.path());
+        rec.point("it synced both");
+        let points = rec.finish();
+        // What's in each image, as "f gone", with - for a file that isn't there.
+        let images = |i: usize| -> BTreeSet<String> {
+            let left = |image: &BTreeMap<String, Option<Vec<u8>>>, name: &str| {
+                let bytes = image.get(name).cloned().flatten();
+                bytes.map_or("-".into(), |b| String::from_utf8(b).unwrap())
+            };
+            all_images(&points[i])
+                .iter()
+                .map(|image| format!("{} {}", left(image, "f"), left(image, "gone")))
+                .collect()
+        };
+        let set = |images: &[&str]| images.iter().map(|s| s.to_string()).collect();
+        assert_eq!(images(0), set(&["ab -", "ab x", "abcd -", "abcd x"]));
+        assert_eq!(images(points.len() - 1), set(&["abcd -"]));
     }
 
     #[test]

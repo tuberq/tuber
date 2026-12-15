@@ -381,18 +381,7 @@ impl BodyStore {
         // in the cache.
         crate::page_cache::drop_cached(dir, TOAST_FILE_PREFIX)?;
 
-        let mut seqs: Vec<u64> = Vec::new();
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if let Some(s) = name.strip_prefix(TOAST_FILE_PREFIX)
-                && let Ok(seq) = s.parse::<u64>()
-            {
-                seqs.push(seq);
-            }
-        }
-        seqs.sort();
+        let seqs = list_segment_seqs(dir)?;
 
         // The scan below can cut a segment or move it aside, so a segment a
         // newer tuber wrote is refused before any is scanned. It isn't damage,
@@ -1493,8 +1482,13 @@ impl Inner {
 
 // --- File-level helpers ---
 
-fn segment_path(dir: &Path, seq: u64) -> PathBuf {
+pub(crate) fn segment_path(dir: &Path, seq: u64) -> PathBuf {
     dir.join(format!("{}{:06}", TOAST_FILE_PREFIX, seq))
+}
+
+/// The numbers of the segments in `dir`, oldest first.
+pub(crate) fn list_segment_seqs(dir: &Path) -> io::Result<Vec<u64>> {
+    crate::wal::list_seqs(dir, TOAST_FILE_PREFIX)
 }
 
 /// fsync a directory so file creations/unlinks inside it survive a crash.

@@ -366,6 +366,9 @@ pub enum ChangeAction {
     /// Left as it is: it ends before the TOAST recovery point, so the
     /// bodies that were past its end are gone.
     EndsEarly,
+    /// A standby's copy lacks some or all of a segment it had fsynced, and
+    /// was promoted without it.
+    Missing,
 }
 
 impl std::fmt::Display for StartupChange {
@@ -383,6 +386,7 @@ impl std::fmt::Display for StartupChange {
             ChangeAction::Removed => write!(f, "removed")?,
             ChangeAction::HeaderRewritten => write!(f, "header written again")?,
             ChangeAction::EndsEarly => write!(f, "the bodies past its end are gone")?,
+            ChangeAction::Missing => write!(f, "promoted without what it lacks")?,
         }
         if !self.lost {
             write!(f, " (what a crash leaves)")?;
@@ -1883,20 +1887,25 @@ pub(crate) fn format_bytes(n: u64) -> String {
 
 /// Path of segment `seq` in `dir`. The zero-padding is cosmetic (keeps
 /// `ls` sorted); parsing is lenient about width.
-fn segment_path(dir: &Path, seq: u64) -> PathBuf {
+pub(crate) fn segment_path(dir: &Path, seq: u64) -> PathBuf {
     dir.join(format!("{}{:06}", FILE_PREFIX, seq))
 }
 
 /// Sequence numbers of every segment present in `dir`, ascending.
 /// Non-segment names — including `.corrupt` quarantine sidecars, whose
 /// suffix fails the numeric parse — are skipped.
-fn list_segment_seqs(dir: &Path) -> io::Result<Vec<u64>> {
+pub(crate) fn list_segment_seqs(dir: &Path) -> io::Result<Vec<u64>> {
+    list_seqs(dir, FILE_PREFIX)
+}
+
+/// The numbers of the files in `dir` named `prefix` and a number, ascending.
+pub(crate) fn list_seqs(dir: &Path, prefix: &str) -> io::Result<Vec<u64>> {
     let mut seqs: Vec<u64> = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if let Some(seq_str) = name.strip_prefix(FILE_PREFIX)
+        if let Some(seq_str) = name.strip_prefix(prefix)
             && let Ok(seq) = seq_str.parse::<u64>()
         {
             seqs.push(seq);
@@ -1904,6 +1913,39 @@ fn list_segment_seqs(dir: &Path) -> io::Result<Vec<u64>> {
     }
     seqs.sort();
     Ok(seqs)
+}
+
+/// A WAL directory, held by this process until it's dropped: a server's, or
+/// a standby's receiver's. `tuber check` holds one shared.
+pub struct DirLock(#[allow(dead_code)] File); // held for flock's side effect
+
+impl DirLock {
+    /// Take `dir`'s lock, creating the directory if it's missing. Refused if
+    /// another process has it.
+    pub fn take(dir: &Path) -> io::Result<DirLock> {
+        fs::create_dir_all(dir)?;
+        let lock_path = dir.join("lock");
+        let f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+
+        // Use flock on unix
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let ret = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if ret != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "WAL directory is locked by another process",
+                ));
+            }
+        }
+
+        Ok(DirLock(f))
+    }
 }
 
 struct WalFile {
@@ -2030,8 +2072,7 @@ pub struct Wal {
     /// Lineage this process writes; stamped into the header of every
     /// segment it creates. See [`Wal::promote`].
     generation: u32,
-    #[allow(dead_code)] // held for flock side effect
-    lock_fd: Option<File>,
+    _lock: DirLock,
     #[cfg(test)]
     sync_count: u64,
     /// Test-only: when set, every write and sync after this many more fails
@@ -2131,9 +2172,12 @@ impl Wal {
     }
 
     pub fn open(dir: &Path, config: WalConfig) -> io::Result<Self> {
-        fs::create_dir_all(dir)?;
+        Self::open_locked(dir, config, DirLock::take(dir)?)
+    }
 
-        let lock_fd = Self::acquire_lock(dir)?;
+    /// [`open`](Self::open) with `dir`'s lock already held, for a start that
+    /// has something to do there first (`standby::Promotion`).
+    pub fn open_locked(dir: &Path, config: WalConfig, lock: DirLock) -> io::Result<Self> {
         // Read the segments from the disk, not from pages a failed write left
         // in the cache.
         crate::page_cache::drop_cached(dir, FILE_PREFIX)?;
@@ -2164,7 +2208,7 @@ impl Wal {
             observer: None,
             mirror: None,
             generation: 0,
-            lock_fd: Some(lock_fd),
+            _lock: lock,
             #[cfg(test)]
             sync_count: 0,
             #[cfg(test)]
@@ -2341,30 +2385,6 @@ impl Wal {
             }
         }
         None
-    }
-
-    fn acquire_lock(dir: &Path) -> io::Result<File> {
-        let lock_path = dir.join("lock");
-        let f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)?;
-
-        // Use flock on unix
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            let ret = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-            if ret != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "WAL directory is locked by another process",
-                ));
-            }
-        }
-
-        Ok(f)
     }
 
     fn scan_dir(&mut self) -> io::Result<()> {
@@ -2931,6 +2951,11 @@ impl Wal {
     /// each one it cut, set aside or removed, in order.
     pub fn startup_changes(&self) -> &[StartupChange] {
         &self.startup_changes
+    }
+
+    /// Add what the start did, or went without, before it opened the WAL.
+    pub fn add_startup_changes(&mut self, changes: Vec<StartupChange>) {
+        self.startup_changes.extend(changes);
     }
 
     /// Drop the reference a record holds on its segment, once what it
