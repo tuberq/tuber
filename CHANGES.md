@@ -6,6 +6,8 @@
 
 **`tuber work` buries a job no shell can be given**: one whose body has a NUL byte, or is longer than the system allows an argument (128 KiB on Linux). It had ended the worker's session, so the server put the job back, and the next worker failed on it the same way until the server buried it as lost.
 
+**A command that can't connect says where it tried**, as in `couldn't connect to localhost:11300: Connection refused`. It gave only the reason. For an `http://` address without a port, it adds that 80 is the default.
+
 ## v0.29.0
 
 **Upgrading from 0.28.0: run tuber under something that restarts it,** since a server whose disk fails now exits (below). And if a check or script reads `binlog-failed` (`tuber_binlog_failed` in `/metrics`), it's gone; tuber-cli, tuber-tui and the Ruby gem read a missing one as false. The WAL (v10) and TOAST (v2) formats are unchanged.

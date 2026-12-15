@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::io;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
 
 use crate::net;
 
@@ -118,9 +117,7 @@ impl TuberClient {
     pub async fn connect(addr: &str) -> io::Result<Self> {
         if let Some(http) = net::http_addr(addr) {
             let http = http?;
-            let stream = TcpStream::connect(&http.connect).await?;
-            stream.set_nodelay(true)?;
-            let (reader, writer) = stream.into_split();
+            let (reader, writer) = http.connect().await?.into_split();
             let mut reader = BufReader::new(Box::new(reader) as Reader);
             let mut writer: Writer = Box::new(writer);
             crate::http::request_upgrade(&mut reader, &mut writer, &http.host, &http.path).await?;
@@ -132,9 +129,7 @@ impl TuberClient {
                 (Box::new(reader), Box::new(writer))
             }
             None => {
-                let stream = TcpStream::connect(addr).await?;
-                stream.set_nodelay(true)?;
-                let (reader, writer) = stream.into_split();
+                let (reader, writer) = net::connect_tcp(addr).await?.into_split();
                 (Box::new(reader), Box::new(writer))
             }
         };

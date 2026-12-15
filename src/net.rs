@@ -18,9 +18,26 @@ pub fn unix_path(addr: &str) -> Option<&Path> {
 /// Dial the Unix socket at `path`. The error names it: "No such file or
 /// directory" alone doesn't say which file.
 pub async fn connect_unix(path: &Path) -> io::Result<UnixStream> {
-    UnixStream::connect(path)
+    UnixStream::connect(path).await.map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("couldn't connect to unix:{}: {e}", path.display()),
+        )
+    })
+}
+
+/// Dial `addr`, a `host:port`. The error names it, with `note` after it.
+async fn dial(addr: &str, note: &str) -> io::Result<TcpStream> {
+    let stream = TcpStream::connect(addr)
         .await
-        .map_err(|e| io::Error::new(e.kind(), format!("unix:{}: {e}", path.display())))
+        .map_err(|e| io::Error::new(e.kind(), format!("couldn't connect to {addr}{note}: {e}")))?;
+    stream.set_nodelay(true)?;
+    Ok(stream)
+}
+
+/// Dial a server's queue, at `host:port`. The error names it.
+pub async fn connect_tcp(addr: &str) -> io::Result<TcpStream> {
+    dial(addr, "").await
 }
 
 /// An `http://` address a client dials: a server's `--http-port`, or a proxy
@@ -34,6 +51,18 @@ pub struct HttpAddr {
     /// Where to ask for the upgrade: [`crate::http::TUBER_PATH`], unless the
     /// address has a path.
     pub path: String,
+}
+
+impl HttpAddr {
+    /// Dial it. The error names the port, and says so if it's the default:
+    /// `http://host` for a tuber on 8080 is an easy slip.
+    pub async fn connect(&self) -> io::Result<TcpStream> {
+        let note = match self.connect == self.host {
+            true => "",
+            false => " (the default port for http://)",
+        };
+        dial(&self.connect, note).await
+    }
 }
 
 /// The `http://` address in `addr`, or `None` if it isn't one. `https://` is
@@ -272,6 +301,29 @@ mod tests {
             let refused = http_addr(addr).unwrap().unwrap_err();
             assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "{addr}");
         }
+    }
+
+    /// A failed connection names where it tried, and says when the port is
+    /// one the address didn't give.
+    #[tokio::test]
+    async fn a_failed_connection_names_the_address() {
+        // Port 1 is tcpmux's, which nothing runs, and no test is given it.
+        let addr = "127.0.0.1:1";
+        let plain = connect_tcp(addr).await.unwrap_err();
+        assert_eq!(plain.kind(), io::ErrorKind::ConnectionRefused);
+        let tried = format!("couldn't connect to {addr}: ");
+        assert!(plain.to_string().starts_with(&tried), "{plain}");
+
+        let mut http = http_addr(&format!("http://{addr}")).unwrap().unwrap();
+        let given = http.connect().await.unwrap_err();
+        assert!(given.to_string().starts_with(&tried), "{given}");
+
+        // As if it were the default, since something may listen on port 80.
+        http.host = "127.0.0.1".to_string();
+        let default = http.connect().await.unwrap_err();
+        assert_eq!(default.kind(), io::ErrorKind::ConnectionRefused);
+        let tried = format!("couldn't connect to {addr} (the default port for http://): ");
+        assert!(default.to_string().starts_with(&tried), "{default}");
     }
 
     /// Of several servers started at once on the socket file a killed one
