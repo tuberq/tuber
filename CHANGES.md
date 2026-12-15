@@ -1,5 +1,13 @@
 # Changes
 
+## Unreleased
+
+**Upgrading from 0.31.0: nothing to do.** The WAL (v10) and TOAST (v2) formats are unchanged.
+
+**A tuber command sent without its argument is `BAD_FORMAT`.** A bare `flush-tube`, say, was answered `UNKNOWN_COMMAND`, which is how a client tells that a server is too old to have the command. So were `flush-buried`, `session`, `reserve-mode`, `reserve-meta`, `reserve-batch`, `delete-batch`, `stats-group`, `stats-idp`, `stats-con`, `stats-rate`, `schedule-begin` and `stats-schedule`. Beanstalkd's own commands answer as they did.
+
+**Every command has a counter in `stats`**, and in `/metrics` as `tuber_cmd_total`. 19 had none of their own, among them `flush-tube`, `flush-buried`, `con-set`, `rate-set`, `drain` and the schedule commands. `stats-group` was counted in `cmd-stats`; it's now in `cmd-stats-group`, so a server asked for groups' stats often will show a lower `cmd-stats`. [More](docs/statistics.md#command-counters).
+
 ## v0.31.0
 
 **Upgrading from 0.30.0: check anything that reads the times in `stats-schedule`**, which are now quoted (below). The Ruby gem up to 0.18.0 returns them from `schedules.stats` as Strings rather than Times. The WAL (v10) and TOAST (v2) formats are unchanged. An older v10 tuber started on this one's WAL skips the bury reasons, and puts back the jobs a session (below) kept reserved, as it does any reserved job.

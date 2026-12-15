@@ -313,8 +313,84 @@ const OP_LIST_JOBS: usize = 33;
 const OP_LIST_RESERVED: usize = 34;
 const OP_KICK_BURIED: usize = 35;
 const OP_SESSION: usize = 36;
+const OP_STATS_GROUP: usize = 37;
+const OP_LIST_GROUPS: usize = 38;
+const OP_STATS_IDP: usize = 39;
+const OP_CON_SET: usize = 40;
+const OP_STATS_CON: usize = 41;
+const OP_LIST_CONS: usize = 42;
+const OP_RATE_SET: usize = 43;
+const OP_STATS_RATE: usize = 44;
+const OP_LIST_RATES: usize = 45;
+const OP_FLUSH_TUBE: usize = 46;
+const OP_FLUSH_BURIED: usize = 47;
+const OP_SCHEDULE_BEGIN: usize = 48;
+const OP_SCHEDULE_PUT: usize = 49;
+const OP_SCHEDULE_COMMIT: usize = 50;
+const OP_SCHEDULE_ABORT: usize = 51;
+const OP_LIST_SCHEDULES: usize = 52;
+const OP_STATS_SCHEDULE: usize = 53;
+const OP_DRAIN: usize = 54;
+const OP_UNDRAIN: usize = 55;
 /// One more than the last of them.
-const OP_CT: usize = 37;
+const OP_CT: usize = 56;
+
+/// What `stats` calls each counter, in the order it lists them. `/metrics` has
+/// the same ones, as `tuber_cmd_total`.
+pub(crate) const CMD_COUNTERS: [(&str, usize); 52] = [
+    ("cmd-put", OP_PUT),
+    ("cmd-put-batch", OP_PUT_BATCH),
+    ("cmd-peek", OP_PEEKJOB),
+    ("cmd-peek-ready", OP_PEEK_READY),
+    ("cmd-peek-delayed", OP_PEEK_DELAYED),
+    ("cmd-peek-buried", OP_PEEK_BURIED),
+    ("cmd-peek-reserved", OP_PEEK_RESERVED),
+    ("cmd-reserve", OP_RESERVE),
+    ("cmd-reserve-with-timeout", OP_RESERVE_TIMEOUT),
+    ("cmd-reserve-batch", OP_RESERVE_BATCH),
+    ("cmd-delete", OP_DELETE),
+    ("cmd-delete-batch", OP_DELETE_BATCH),
+    ("cmd-release", OP_RELEASE),
+    ("cmd-use", OP_USE),
+    ("cmd-watch", OP_WATCH),
+    ("cmd-ignore", OP_IGNORE),
+    ("cmd-bury", OP_BURY),
+    ("cmd-kick", OP_KICK),
+    ("cmd-touch", OP_TOUCH),
+    ("cmd-touch-all", OP_TOUCH_ALL),
+    ("cmd-stats", OP_STATS),
+    ("cmd-stats-job", OP_STATSJOB),
+    ("cmd-stats-tube", OP_STATS_TUBE),
+    ("cmd-list-tubes", OP_LIST_TUBES),
+    ("cmd-list-tube-used", OP_LIST_TUBE_USED),
+    ("cmd-list-tubes-watched", OP_LIST_TUBES_WATCHED),
+    ("cmd-pause-tube", OP_PAUSE_TUBE),
+    ("cmd-reserve-mode", OP_RESERVE_MODE),
+    ("cmd-reserve-meta", OP_RESERVE_META),
+    ("cmd-list-jobs", OP_LIST_JOBS),
+    ("cmd-list-reserved", OP_LIST_RESERVED),
+    ("cmd-kick-buried", OP_KICK_BURIED),
+    ("cmd-session", OP_SESSION),
+    ("cmd-stats-group", OP_STATS_GROUP),
+    ("cmd-list-groups", OP_LIST_GROUPS),
+    ("cmd-stats-idp", OP_STATS_IDP),
+    ("cmd-con-set", OP_CON_SET),
+    ("cmd-stats-con", OP_STATS_CON),
+    ("cmd-list-cons", OP_LIST_CONS),
+    ("cmd-rate-set", OP_RATE_SET),
+    ("cmd-stats-rate", OP_STATS_RATE),
+    ("cmd-list-rates", OP_LIST_RATES),
+    ("cmd-flush-tube", OP_FLUSH_TUBE),
+    ("cmd-flush-buried", OP_FLUSH_BURIED),
+    ("cmd-schedule-begin", OP_SCHEDULE_BEGIN),
+    ("cmd-schedule-put", OP_SCHEDULE_PUT),
+    ("cmd-schedule-commit", OP_SCHEDULE_COMMIT),
+    ("cmd-schedule-abort", OP_SCHEDULE_ABORT),
+    ("cmd-list-schedules", OP_LIST_SCHEDULES),
+    ("cmd-stats-schedule", OP_STATS_SCHEDULE),
+    ("cmd-drain", OP_DRAIN),
+    ("cmd-undrain", OP_UNDRAIN),
+];
 
 /// Commands received, indexed by the `OP_*` constants: `stats`' `cmd-*`.
 /// A wrapper only because an array longer than 32 has no `Default`.
@@ -1655,17 +1731,41 @@ impl ServerState {
                 self.cmd_stats_tube(&tube)
             }
             Command::StatsGroup { group } => {
-                self.stats.op_ct[OP_STATS] += 1;
+                self.stats.op_ct[OP_STATS_GROUP] += 1;
                 self.cmd_stats_group(&group)
             }
-            Command::ListGroups => self.cmd_list_groups(),
-            Command::StatsIdp { tube, key } => self.cmd_stats_idp(&tube, &key),
-            Command::ConSet(cs) => self.cmd_con_set(&cs),
-            Command::StatsCon { key } => self.cmd_stats_con(&key),
-            Command::ListCons => self.cmd_list_cons(),
-            Command::RateSet(rs) => self.cmd_rate_set(&rs),
-            Command::StatsRate { key } => self.cmd_stats_rate(&key),
-            Command::ListRates => self.cmd_list_rates(),
+            Command::ListGroups => {
+                self.stats.op_ct[OP_LIST_GROUPS] += 1;
+                self.cmd_list_groups()
+            }
+            Command::StatsIdp { tube, key } => {
+                self.stats.op_ct[OP_STATS_IDP] += 1;
+                self.cmd_stats_idp(&tube, &key)
+            }
+            Command::ConSet(cs) => {
+                self.stats.op_ct[OP_CON_SET] += 1;
+                self.cmd_con_set(&cs)
+            }
+            Command::StatsCon { key } => {
+                self.stats.op_ct[OP_STATS_CON] += 1;
+                self.cmd_stats_con(&key)
+            }
+            Command::ListCons => {
+                self.stats.op_ct[OP_LIST_CONS] += 1;
+                self.cmd_list_cons()
+            }
+            Command::RateSet(rs) => {
+                self.stats.op_ct[OP_RATE_SET] += 1;
+                self.cmd_rate_set(&rs)
+            }
+            Command::StatsRate { key } => {
+                self.stats.op_ct[OP_STATS_RATE] += 1;
+                self.cmd_stats_rate(&key)
+            }
+            Command::ListRates => {
+                self.stats.op_ct[OP_LIST_RATES] += 1;
+                self.cmd_list_rates()
+            }
             Command::ListJobs(list) => {
                 self.stats.op_ct[OP_LIST_JOBS] += 1;
                 self.cmd_list_jobs(&list)
@@ -1694,7 +1794,10 @@ impl ServerState {
                 self.stats.op_ct[OP_PAUSE_TUBE] += 1;
                 self.cmd_pause_tube(&tube, delay)
             }
-            Command::FlushTube { tube } => self.cmd_flush_tube(&tube),
+            Command::FlushTube { tube } => {
+                self.stats.op_ct[OP_FLUSH_TUBE] += 1;
+                self.cmd_flush_tube(&tube)
+            }
             Command::KickBuried {
                 tube,
                 bound,
@@ -1705,23 +1808,46 @@ impl ServerState {
                 self.process_queue();
                 Response::Kicked(kicked)
             }
-            Command::FlushBuried { tube } => self.cmd_flush_buried(&tube),
+            Command::FlushBuried { tube } => {
+                self.stats.op_ct[OP_FLUSH_BURIED] += 1;
+                self.cmd_flush_buried(&tube)
+            }
             Command::Drain => {
+                self.stats.op_ct[OP_DRAIN] += 1;
                 self.drain_mode = true;
                 tracing::info!("entering drain mode (requested by connection {})", conn_id);
                 Response::Draining
             }
             Command::Undrain => {
+                self.stats.op_ct[OP_UNDRAIN] += 1;
                 self.drain_mode = false;
                 tracing::info!("exiting drain mode (requested by connection {})", conn_id);
                 Response::NotDraining
             }
-            Command::ScheduleBegin { owner } => self.cmd_schedule_begin(conn_id, owner),
-            Command::SchedulePut { line, .. } => self.cmd_schedule_put(conn_id, line, body),
-            Command::ScheduleCommit => self.cmd_schedule_commit(conn_id),
-            Command::ScheduleAbort => self.cmd_schedule_abort(conn_id),
-            Command::ListSchedules { owner } => self.cmd_list_schedules(owner.as_deref()),
-            Command::StatsSchedule { owner, name } => self.cmd_stats_schedule(&owner, &name),
+            Command::ScheduleBegin { owner } => {
+                self.stats.op_ct[OP_SCHEDULE_BEGIN] += 1;
+                self.cmd_schedule_begin(conn_id, owner)
+            }
+            Command::SchedulePut { line, .. } => {
+                self.stats.op_ct[OP_SCHEDULE_PUT] += 1;
+                self.cmd_schedule_put(conn_id, line, body)
+            }
+            Command::ScheduleCommit => {
+                self.stats.op_ct[OP_SCHEDULE_COMMIT] += 1;
+                self.cmd_schedule_commit(conn_id)
+            }
+            Command::ScheduleAbort => {
+                self.stats.op_ct[OP_SCHEDULE_ABORT] += 1;
+                self.cmd_schedule_abort(conn_id)
+            }
+            Command::ListSchedules { owner } => {
+                self.stats.op_ct[OP_LIST_SCHEDULES] += 1;
+                self.cmd_list_schedules(owner.as_deref())
+            }
+            Command::StatsSchedule { owner, name } => {
+                self.stats.op_ct[OP_STATS_SCHEDULE] += 1;
+                self.cmd_stats_schedule(&owner, &name)
+            }
             Command::Quit => Response::Deleted, // handled at connection level
         }
     }
@@ -3841,6 +3967,11 @@ impl ServerState {
             None => (0, 0, 0, 0, 0, 0),
         };
 
+        let cmd_counts: String = CMD_COUNTERS
+            .iter()
+            .map(|&(name, op)| format!("{name}: {}\n", self.stats.op_ct[op]))
+            .collect();
+
         let yaml = format!(
             "---\n\
              current-jobs-urgent: {}\n\
@@ -3850,39 +3981,7 @@ impl ServerState {
              current-jobs-held: {}\n\
              current-jobs-buried: {}\n\
              current-jobs-detached: {}\n\
-             cmd-put: {}\n\
-             cmd-put-batch: {}\n\
-             cmd-peek: {}\n\
-             cmd-peek-ready: {}\n\
-             cmd-peek-delayed: {}\n\
-             cmd-peek-buried: {}\n\
-             cmd-peek-reserved: {}\n\
-             cmd-reserve: {}\n\
-             cmd-reserve-with-timeout: {}\n\
-             cmd-reserve-batch: {}\n\
-             cmd-delete: {}\n\
-             cmd-delete-batch: {}\n\
-             cmd-release: {}\n\
-             cmd-use: {}\n\
-             cmd-watch: {}\n\
-             cmd-ignore: {}\n\
-             cmd-bury: {}\n\
-             cmd-kick: {}\n\
-             cmd-touch: {}\n\
-             cmd-touch-all: {}\n\
-             cmd-stats: {}\n\
-             cmd-stats-job: {}\n\
-             cmd-stats-tube: {}\n\
-             cmd-list-tubes: {}\n\
-             cmd-list-tube-used: {}\n\
-             cmd-list-tubes-watched: {}\n\
-             cmd-pause-tube: {}\n\
-             cmd-reserve-mode: {}\n\
-             cmd-reserve-meta: {}\n\
-             cmd-list-jobs: {}\n\
-             cmd-list-reserved: {}\n\
-             cmd-kick-buried: {}\n\
-             cmd-session: {}\n\
+             {}\
              job-timeouts: {}\n\
              job-disconnects: {}\n\
              job-loss-buries: {}\n\
@@ -3959,39 +4058,7 @@ impl ServerState {
             held_ct,
             self.stats.buried_ct,
             self.detached_jobs(),
-            self.stats.op_ct[OP_PUT],
-            self.stats.op_ct[OP_PUT_BATCH],
-            self.stats.op_ct[OP_PEEKJOB],
-            self.stats.op_ct[OP_PEEK_READY],
-            self.stats.op_ct[OP_PEEK_DELAYED],
-            self.stats.op_ct[OP_PEEK_BURIED],
-            self.stats.op_ct[OP_PEEK_RESERVED],
-            self.stats.op_ct[OP_RESERVE],
-            self.stats.op_ct[OP_RESERVE_TIMEOUT],
-            self.stats.op_ct[OP_RESERVE_BATCH],
-            self.stats.op_ct[OP_DELETE],
-            self.stats.op_ct[OP_DELETE_BATCH],
-            self.stats.op_ct[OP_RELEASE],
-            self.stats.op_ct[OP_USE],
-            self.stats.op_ct[OP_WATCH],
-            self.stats.op_ct[OP_IGNORE],
-            self.stats.op_ct[OP_BURY],
-            self.stats.op_ct[OP_KICK],
-            self.stats.op_ct[OP_TOUCH],
-            self.stats.op_ct[OP_TOUCH_ALL],
-            self.stats.op_ct[OP_STATS],
-            self.stats.op_ct[OP_STATSJOB],
-            self.stats.op_ct[OP_STATS_TUBE],
-            self.stats.op_ct[OP_LIST_TUBES],
-            self.stats.op_ct[OP_LIST_TUBE_USED],
-            self.stats.op_ct[OP_LIST_TUBES_WATCHED],
-            self.stats.op_ct[OP_PAUSE_TUBE],
-            self.stats.op_ct[OP_RESERVE_MODE],
-            self.stats.op_ct[OP_RESERVE_META],
-            self.stats.op_ct[OP_LIST_JOBS],
-            self.stats.op_ct[OP_LIST_RESERVED],
-            self.stats.op_ct[OP_KICK_BURIED],
-            self.stats.op_ct[OP_SESSION],
+            cmd_counts,
             self.stats.timeout_ct,
             self.stats.disconnect_ct,
             self.stats.loss_bury_ct,

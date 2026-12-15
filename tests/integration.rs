@@ -644,7 +644,7 @@ async fn test_reserve_meta_bad_format() {
     c.mustsend("reserve-meta yes\r\n").await;
     c.ckresp("BAD_FORMAT\r\n").await;
     c.mustsend("reserve-meta\r\n").await;
-    c.ckresp("UNKNOWN_COMMAND\r\n").await;
+    c.ckresp("BAD_FORMAT\r\n").await;
 }
 
 #[tokio::test]

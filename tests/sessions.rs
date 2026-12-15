@@ -151,7 +151,7 @@ async fn bad_input_is_refused_and_starts_nothing() {
     for id in ["", " a", "a b", "a:b", "a=b", &"x".repeat(37)] {
         c.ck(&format!("session {id}"), "BAD_FORMAT").await;
     }
-    c.ck("session", "UNKNOWN_COMMAND").await;
+    c.ck("session", "BAD_FORMAT").await;
     c.ck(&format!("session {ID}"), "SESSION new").await;
     c.ck(&format!("session {ID}"), "BAD_FORMAT").await;
     let mut c = srv.connect().await;
