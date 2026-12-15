@@ -85,27 +85,31 @@ tuber-cli peek-ready --tube series
 tuber-cli peek-buried --tube series
 tuber-cli peek-delayed --tube series
 
+# All of a tube's buried jobs: id, buried_at, bury_reason, counts, oldest first
+# (tuber 0.31.0). Start here when jobs have failed. Up to 1000 at once: for the
+# next page, pass the last buried_at as --after, until a page is empty.
+tuber-cli list-jobs series buried
+tuber-cli list-jobs series buried --reason Net::ReadTimeout --limit 20
+tuber-cli list-jobs series buried | jq -r '.[].bury_reason' | sort | uniq -c   # count by reason
+
 # Job statistics (state, pri, age, TTR, reserves, timeouts, etc.)
 tuber-cli stats-job 42
 
 # Group statistics (debug why aft: jobs aren't running)
 tuber-cli stats-group batch-1
 
-# Which groups are unfinished, and whether an idp: key is queued (tuber 0.23+;
-# tuber-cli has no commands for these yet)
-printf 'list-groups\r\n' | nc -w 1 localhost 11300
-printf 'stats-idp emails welcome-user-42\r\n' | nc -w 1 localhost 11300
-# id, state (deleted = in cooldown) and cooldown-left; NOT_FOUND = not queued
+# Which groups are unfinished (tuber 0.23.0)
+tuber-cli list-groups
 
-# A tube's buried jobs, oldest first, with buried-at, bury-reason (if its worker
-# gave one) and the job's stats (tuber after 0.30.0; tuber-cli has no command
-# for it yet). Up to 1000; for the next page, after=<the last line's buried-at>.
-printf 'list-jobs emails buried limit=20\r\n' | nc -w 1 localhost 11300
-printf 'list-jobs emails buried after=2026-12-15T14:00:00Z reason=Net::ReadTimeout\r\n' | nc -w 1 localhost 11300
+# The job an idp: key names, without putting one (tuber 0.23.0). state "deleted"
+# = in cooldown, for cooldown_left seconds; exit 3, NOT_FOUND = not queued
+tuber-cli stats-idp emails welcome-user-42
 
-# Retry up to 100 of the jobs buried for one reason, and no others. Never put
-# reason= on plain `kick`: beanstalkd ignores it and kicks any jobs.
-printf 'kick-buried emails 100 reason=Net::ReadTimeout\r\n' | nc -w 1 localhost 11300
+# con: and rate: keys: what each is set to, and its ready jobs
+tuber-cli list-cons               # those with settings (tuber 0.22.0)
+tuber-cli stats-con shopify       # limit, limit_set, interval, interval_left, reserved, ready
+tuber-cli list-rates              # those with an interval (tuber 0.24.0)
+tuber-cli stats-rate shopify      # interval, interval_left, ready
 ```
 
 To see what a worker would get next, use `peek-ready`, not `reserve` — a
@@ -205,15 +209,15 @@ sharing a key declare different limits, the key's limit is the smallest among
 its ready and reserved jobs; a delayed or buried job doesn't tighten it until
 it can run.
 
-**A key can also have settings in the server** (tuber after 0.21.0), set with
-`con-set` over [raw protocol](#concurrency-key-settings) since tuber-cli has no
-command for it yet: a `limit` that overrides every job's `:n`, up or down
-(`limit=0` pauses the key). Jobs then name only the key (`con:shopify`). With
-`-b` it's kept over a restart (tuber after 0.23.0). It takes an `interval`
-too, but that's deprecated: use `rate:`.
+**A key can also have settings in the server** (tuber 0.22.0), set with
+`con-set` over [raw protocol](#concurrency-key-settings), since tuber-cli can
+show them but not set them: a `limit` that overrides every job's `:n`, up or
+down (`limit=0` pauses the key). Jobs then name only the key (`con:shopify`).
+With `-b` it's kept over a restart (tuber 0.24.0). It takes an `interval` too,
+but that's deprecated: use `rate:`.
 
-**`con:` is how many run at once, `rate:` how often they start** (tuber after
-0.23.0; an older one answers the put `BAD_FORMAT`). `rate-set`, over
+**`con:` is how many run at once, `rate:` how often they start** (tuber 0.24.0;
+an older one answers the put `BAD_FORMAT`). `rate-set`, over
 [raw protocol](#rate-key-settings), gives a `rate:` key an interval in ms, the
 least time between starts of its jobs across every tube and worker, so
 `interval=500` is 2 a second. Until it has one, the key holds nothing back. A
@@ -253,14 +257,13 @@ it runs again, with its own body and not the one just put. To run a fixed body,
 delete the buried job first, then put. `BURIED` means nothing was queued, and
 nothing runs until that job is kicked or deleted: an older tuber leaves any
 buried job so, and a newer one only a job whose body it can't read (delete it).
-`tuber put` warns on stderr for both, and `tuber-cli put` for `BURIED`, still
-exiting 0. `stats-tube` counts both as `total_deduped_buried`; if it keeps
-rising, the work fails each time it's tried.
+`tuber-cli put` and `tuber put` warn on stderr for both (tuber-cli up to 0.30.0
+only for `BURIED`), still exiting 0. `stats-tube` counts both as
+`total_deduped_buried`; if it keeps rising, the work fails each time it's tried.
 
-A duplicate with a more urgent (lower)
-priority ratchets the existing job's priority down — never up; `stats-job`
-shows the result, and `tuber-cli put` reports the new priority as
-`"raised_pri"`.
+A duplicate with a more urgent (lower) priority ratchets the existing job's
+priority down — never up; `stats-job` shows the result, and `tuber-cli put`
+reports the new priority as `"raised_pri"`.
 
 > **Colons in keys are a trap.** Keys and group names allow letters, digits
 > and `- + / ; . $ _ ( )` — no colon. In `idp:` and `con:` the **last** colon
@@ -285,6 +288,11 @@ tuber-cli kick 10 --tube emails
 
 # Kick one specific job
 tuber-cli kick-job 42
+
+# Kick only buried jobs, never delayed ones, oldest first (tuber 0.31.0; count
+# defaults to 1). With --reason, only those buried for exactly that. Never put
+# reason= on a raw `kick`: beanstalkd ignores it and kicks any jobs.
+tuber-cli kick-buried emails 1000 --reason Net::ReadTimeout
 
 # Reserve -- see the trap below: these hand the job straight back on exit
 tuber-cli reserve --tube emails --timeout 5      # exits 4 with TIMED_OUT if empty
@@ -345,11 +353,15 @@ tuber-cli stats-schedule splat rollup     # spec, tags, next_fire..next_fire_3, 
 **An entry whose job keeps failing** shows `last=INSERTED <id> KICKED` and a
 non-zero `buried-streak` (`buried_streak` in `tuber-cli stats-schedule`): it
 has an `idp:` key, and each fire finds the job from an earlier one buried, and
-kicks it. `stats-job <id>` has its `bury-reason` while it's buried. Fix the
+kicks it. `stats-job <id>` has its `bury_reason` while it's buried. Fix the
 cause and the next fire runs it. If the job's body is the cause, delete it, and
-the next fire puts the entry's. `last=INSERTED <id> BURIED` means the fires
-queue nothing until the job is kicked or deleted: tuber up to 0.31.0 does that
-for any buried job.
+the next fire puts the entry's.
+
+`last=INSERTED <id> BURIED` means the fires queue nothing until the job is
+kicked or deleted: tuber up to 0.31.0 does that for any buried job. Find it with
+`tuber-cli list-jobs <tube> buried` (tuber 0.31.0; before that, `peek-buried
+--tube <tube>`, which shows only the oldest), fix the cause, and `tuber-cli
+kick-job <id>` or delete it.
 
 ### Syncing: a sync replaces the owner's whole set
 
@@ -420,7 +432,7 @@ by an IANA zone (`0 2 * * * Australia/Melbourne`; default UTC) or prefixed
 `catchup:<secs>`: after downtime, missed ticks fire **once** by default;
 `catchup:300` fires that one only if it's under 5 minutes stale, `catchup:0`
 never. Give recurring entries an `idp:` key so a fire is skipped while the last
-one's job is still waiting — but see the buried trap above.
+one's job is still waiting; a fire that finds it buried kicks it, as above.
 
 ---
 
@@ -440,7 +452,7 @@ timeout 300 tuber work -t thumbs  # bounded run: work for 5 minutes, then stop c
 | The command… | The job is… |
 | --- | --- |
 | exits 0 | deleted |
-| exits non-zero | buried (look with `peek-buried`, retry with `kick`; after tuber 0.30.0 `bury-reason` in `stats-job` is `exit-<code>` or `signal-<n>`) |
+| exits non-zero | buried, for the reason `exit-<code>`, or `signal-<n>` if a signal killed it (look with `list-jobs`, retry with `kick-buried`; before tuber 0.31.0, `peek-buried` and `kick`, and no reason) |
 | is still running | touched every ttr/2, so long commands keep their reservation |
 | is running when the worker gets SIGINT/SIGTERM | killed, and the job released to ready |
 
@@ -472,9 +484,9 @@ trap below doesn't apply to it.
 can follow `tuber-cli reserve` to finish the job: the reservation dies with the
 process, and the job goes **straight back to the queue** the moment `tuber-cli`
 exits (its `reserves` count still went up). Do that to one job five times in a
-row and it's buried: see **TTR matters** below. To look at a job, `peek`. The same
-holds for an `nc` session — when `nc` exits, everything it reserved is
-released. Commands that only make sense inside one live session:
+row and it's buried: see **TTR matters** below. To look at a job, `peek`. The
+same holds for an `nc` session — when `nc` exits, everything it reserved goes
+back too. Commands that only make sense inside one live session:
 
 | Command | Why it can't be a one-shot |
 | --- | --- |
@@ -483,7 +495,7 @@ released. Commands that only make sense inside one live session:
 | `watch` / `ignore` | Mutate this connection's watch list |
 | `reserve-mode` | Sets `fifo`/`weighted`/`weighted-fair` for this connection |
 | `reserve-meta` | Puts the job's stats on this connection's `RESERVED` lines |
-| `peek-reserved` | Peeks a job this connection reserved |
+| `peek-reserved`, `list-reserved` | Show jobs this connection reserved |
 | `list-tube-used`, `list-tubes-watched` | Report this connection's state |
 | `schedule-begin` / `-put` / `-commit` | A sync is staged on this connection; a one-shot can begin one but never commit it |
 
@@ -521,6 +533,12 @@ printf 'put 0 0 60 5 idp:unique-key\r\nhello\r\n' | nc -w 2 localhost 11300
 printf 'put 0 0 60 5 grp:batch-1\r\nhello\r\n' | nc -w 2 localhost 11300
 printf 'put 0 0 60 7 aft:batch-1\r\ncleanup\r\n' | nc -w 2 localhost 11300
 printf 'put 0 0 60 5 con:user-42:3\r\nhello\r\n' | nc -w 2 localhost 11300
+
+# Without tuber-cli, its stats-*, list-* and kick-buried are the same names here,
+# and options are name=value. Replies are YAML, with hyphenated names
+printf 'stats-idp emails welcome-user-42\r\n' | nc -w 1 localhost 11300
+printf 'list-jobs emails buried limit=20 reason=Net::ReadTimeout\r\n' | nc -w 1 localhost 11300
+printf 'kick-buried emails 100 reason=Net::ReadTimeout\r\n' | nc -w 1 localhost 11300
 ```
 
 ### Connection-scoped commands
@@ -529,8 +547,8 @@ These have no working `tuber-cli` equivalent by design (see the trap above):
 
 ```bash
 # Bury a job this connection reserved
-bury <id> <pri> [reason=<name>]\r\n   # BURIED | NOT_FOUND; reason (tuber after 0.30.0) is one
-                                      # word, e.g. Net::ReadTimeout. BAD_FORMAT: send it without
+bury <id> <pri> [reason=<name>]\r\n   # BURIED | NOT_FOUND. reason (tuber 0.31.0) is one word,
+                                      # e.g. Net::ReadTimeout; on BAD_FORMAT, send it without
 
 # Release a reserved job back to ready (or delayed)
 release <id> <pri> <delay>\r\n        # RELEASED | BURIED | NOT_FOUND
@@ -544,14 +562,14 @@ touch <id>\r\n                        # TOUCHED | NOT_FOUND
 # already deleted/released/buried aren't in your reserved set.
 touch-all\r\n                         # TOUCHED_ALL <n>
 
-# Which jobs this connection still holds, with time-left (tuber after 0.30.0).
+# Which jobs this connection still holds, with time-left (tuber 0.31.0).
 # Always all of them: one that isn't listed is no longer yours.
 list-reserved\r\n                     # OK <bytes>, then YAML, "- <id> key=value ..." lines
 
 # Watch set and reserve strategy
 watch <tube> [weight]\r\n             # WATCHING <count>
 ignore <tube>\r\n                     # WATCHING <count> | NOT_IGNORED
-reserve-mode fifo|weighted|weighted-fair\r\n  # RESERVE_MODE <mode> (USING <mode> up to 0.30.0) | BAD_FORMAT
+reserve-mode fifo|weighted|weighted-fair\r\n  # RESERVE_MODE <mode> (USING <mode> before tuber 0.31.0) | BAD_FORMAT
 
 # The job's stats on every RESERVED line after this, so no stats-job call is
 # needed to learn its tube or how often it was tried. <bytes> is still the
@@ -578,8 +596,9 @@ worker heartbeating `600 … 600 … 598` has just learned its TTR is too tight.
 
 ### Concurrency key settings
 
-Not connection-scoped, so a one-shot `nc` works; tuber-cli has no command for
-them yet. `-` clears a setting, and a setting not named stays as it is.
+Not connection-scoped, so a one-shot `nc` works. tuber-cli has no `con-set`;
+`tuber-cli stats-con` and `list-cons` show what's set. `-` clears a setting, and
+a setting not named stays as it is.
 
 ```bash
 printf 'con-set shopify limit=4\r\n' | nc -w 1 localhost 11300
@@ -589,16 +608,14 @@ printf 'con-set shopify limit=4\r\n' | nc -w 1 localhost 11300
 # app can send its defaults on every connect without undoing a hand-tuned value.
 con-set shopify limit=4 if-limit=-\r\n   # CON_SET ... | CON_CHANGED limit=<n> interval=<ms> (nothing changed)
 con-set shopify limit=0\r\n              # pause: running jobs finish, none start
-
-stats-con shopify\r\n   # OK <bytes> + YAML: limit, limit-set, interval, interval-left, running, ready
-list-cons\r\n           # OK <bytes> + YAML list of the keys with settings
 ```
 
 `reserve-meta` reports the key's `concurrency-limit` in force.
 
 ### Rate key settings
 
-`interval` runs from 1 ms to a day; `-` clears it, and `0` is refused.
+`interval` runs from 1 ms to a day; `-` clears it, and `0` is refused. tuber-cli
+has no `rate-set`; `tuber-cli stats-rate` and `list-rates` show what's set.
 
 ```bash
 printf 'rate-set shopify interval=500\r\n' | nc -w 1 localhost 11300
@@ -607,9 +624,6 @@ printf 'rate-set shopify interval=500\r\n' | nc -w 1 localhost 11300
 # Compare-and-set: back off on a 429 without ten workers each doubling it.
 rate-set shopify interval=1000 if-interval=500\r\n   # RATE_SET ... | RATE_CHANGED interval=<ms> (nothing changed)
 rate-set shopify interval=-\r\n                      # no limit
-
-stats-rate shopify\r\n   # OK <bytes> + YAML: interval, interval-left, ready
-list-rates\r\n           # OK <bytes> + YAML list of the keys with an interval
 ```
 
 A key waiting out its interval is skipped: `reserve` hands out other jobs,
