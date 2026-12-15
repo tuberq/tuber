@@ -21,6 +21,7 @@ side by side:
 ```
 wal-dir/
   lock              # flock — prevents concurrent access
+  mirror            # only in a standby's copy: what it holds (src/standby.rs)
   binlog.000001     # oldest WAL segment
   binlog.000002
   binlog.000003     # current writable WAL segment

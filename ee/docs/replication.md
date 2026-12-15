@@ -149,7 +149,8 @@ drops a standby when either:
 
 Dropping a standby lets go of its handles. The primary logs a warning and
 counts the drop in `/metrics`. The standby reconnects as after an outage
-(below), and can't be promoted until it has caught up. PostgreSQL added
+(below), and until it has caught up, promoting it gets what it last held
+whole. PostgreSQL added
 `max_slot_wal_keep_size` (version 13) for the same reason: a replication slot
 could keep WAL until the primary's disk filled.
 
@@ -162,9 +163,11 @@ The standby holds manifest *a* and gets manifest *b*. It:
    for a segment *b* no longer lists. It fsyncs each segment before creating
    the next, and the directory after creating one.
 2. **Appends the WAL** in the same way.
-3. **Removes what *b* doesn't list**: WAL segments first, oldest first, then
+3. **Writes down that it holds *b***: every segment *b* lists and its length,
+   in the `mirror` file (`src/standby.rs`), replaced whole and fsynced.
+4. **Removes what *b* doesn't list**: WAL segments first, oldest first, then
    TOAST segments. Each removal is followed by a directory fsync.
-4. **Acknowledges *b*.**
+5. **Acknowledges *b*.**
 
 At each step the directory is one a crash of the primary could have left:
 
@@ -173,20 +176,29 @@ At each step the directory is one a crash of the primary could have left:
 - **During step 2**, the WAL can end partway through a record, which a start
   cuts as a torn tail, or between two of the primary's syncs, as after any
   crash.
-- **During step 3**, the standby still holds whole segments the primary has
+- **During step 4**, the standby still holds whole segments the primary has
   removed, as the primary does after a crash between a compaction or GC and
   its unlink. The WAL ones go first, and oldest first, so what's left is never
   an older WAL segment without the newer ones that hold its jobs' deletes.
 
+**Wherever it stops, the directory can be made what the `mirror` file lists**
+(`standby::settle`), which is always a manifest's. A receiver that starts does
+that first, and so does `--promote`:
+
+- Stopped before step 3, the file still lists *a*. Segments newer than *a*'s
+  are removed, and those longer than it says are cut. Nothing of *a* has been
+  touched, since segments only grow and removals come after step 3.
+- Stopped after, it lists *b*, and the removals are finished.
+
+So one record per manifest is enough, and nothing needs to say that an apply is
+in progress. A listed segment that's missing or short is damage: it was fsynced
+before it was listed.
+
 **A failed write or fsync stops the receiver** (exit 74, as the server does,
-#42), since Linux may keep bytes in the cache that never reached the disk.
-Before each apply, the receiver records in its `mirror` file (below) how long
-each segment is, and fsyncs it. After step 2 it records that the appends are
-done. A receiver that starts and finds an apply whose appends weren't recorded
-as done cuts each segment back to its recorded length, removes any segment the
-apply created, and reads its files from the disk (`page_cache::drop_cached`,
-#43). The failed bytes go, and the primary sends them again. If the appends
-were recorded as done, it finishes the removals.
+#42), since Linux may keep bytes in the cache that never reached the disk. The
+next start takes the failed apply back, as above, and reads its files from the
+disk (`page_cache::drop_cached`, #43). The failed bytes go, and the primary
+sends them again.
 
 ## Joining, reconnecting and diverging
 
@@ -204,8 +216,11 @@ start of its own segment of that number, then sends from there.
 part of, or created and removed some it never saw. It can't send them, so
 from step 2 of that apply until its removals are done, the standby's directory
 isn't a crash image: an old WAL segment missing its end, or followed by a gap,
-could be missing deletes. The receiver marks the directory not promotable for
-that apply. Within one connection this can't happen (handles, above).
+could be missing deletes. Within one connection this can't happen (handles,
+above). It can still be promoted: settling it first takes that apply back, and
+what's left is what it held before the outage. So if the primary dies while the
+standby is catching up, there's an old copy to promote, not none. `--promote`
+logs when the copy last changed.
 
 **A standby that doesn't match** is refused, naming the segment and why. The
 operator restarts its receiver with `--resync`, which empties its directory and
@@ -246,13 +261,15 @@ same image and flags. It:
 - answers `/status` on the metrics port: 503, state `standby`, how far it has
   applied (a WAL segment and offset), how far behind it is, and the newest
   generation it holds;
-- keeps a `mirror` file in the directory: whom it follows, the last manifest
-  it applied, whether its copy is complete and promotable, and the apply in
-  progress (above).
+- keeps a `mirror` file in the directory: whom it follows, the segments it
+  holds and their lengths (above), and when they last changed, or that its
+  first copy isn't whole yet. It's text, with a CRC.
 
 A start without `--follow` on a directory with a `mirror` file refuses unless
 given `--promote` (Failover, below). A standby restarted with the wrong flags
-can't start handing out old jobs.
+can't start handing out old jobs. `tuber check` on such a directory says it
+takes `--promote`, as it does for `--migrate-wal`, and promotes its own copy to
+show the result.
 
 **A check start, now and then.** Every hour by default, between manifests,
 the receiver copies its directory into `mirror-check/` inside it and runs on
@@ -338,12 +355,20 @@ The steps:
    fence, no failover**: a primary you can't reach may still be serving
    clients that can (Split brain, below).
 2. **Promote the standby**: restart it with `--promote` instead of `--follow`.
-   The start refuses if the `mirror` file says the copy is incomplete or not
-   promotable. Otherwise it first finishes or undoes an apply in progress, as
-   a restarted receiver would. It bumps the generation (`Wal::promote`) before
-   the queue port opens, so nothing is answered under the old one, removes
-   the `mirror` file, and serves. On a directory without a `mirror` file,
-   `--promote` is an ordinary start, so it can stay in the configuration.
+   The start refuses if the `mirror` file says the first copy was never whole.
+   Otherwise it makes the directory what the file lists, as a restarted
+   receiver would, and starts on it as after a crash. It bumps the generation
+   (`Wal::promote`) before the queue port opens, so nothing is answered under
+   the old one, removes the `mirror` file, and serves. On a directory without
+   a `mirror` file, `--promote` is an ordinary start, so it can stay in the
+   configuration.
+
+   **If that start crashes**, start it with `--promote` again. A start changes
+   the directory, so before its first write it rewrites the `mirror` file to
+   say that a promotion is under way, and to which generation. The next one
+   doesn't go by the old list, and raises the generation only if the last
+   didn't get that far. A receiver must refuse such a directory: it's no
+   longer the primary's.
 3. **Move the clients** to it, by DNS or configuration. A client with both
    addresses finds it unaided, since a fenced primary's port is closed.
 4. **Make the old primary a standby** once it's fixed:
@@ -363,8 +388,12 @@ crash).
 
 As after any restart:
 
-- **Reservations end.** Their jobs are ready again, since the workers'
-  connections died with the primary.
+- **Reservations end, except in a session.** A job reserved outside one is
+  ready again, since the worker's connection died with the primary. One
+  reserved in a session (#53) is still that session's: a worker that reconnects
+  to the promoted standby with the same ID has its jobs back. The jobs of a
+  worker that died too, as one on the primary's host would, wait out their TTR,
+  which starts again.
 - **Connection state ends**: `use`, `watch`, `reserve-mode`. Clients send them
   again when they reconnect.
 - **Stats start again from zero**, and `con-set` intervals, which live only in
@@ -468,9 +497,11 @@ With primary → A → B:
 - The receiver's fsyncs go through the stores' own helpers
   (`body_store::fsync_file` and `fsync_dir`, made public), so the crash
   simulator records the standby's images too.
-- `--promote`, and refusing a `mirror` file without it, are the server's: the
-  start itself doesn't refuse, so `tuber check` still checks a standby's
-  directory.
+- `--promote`, and refusing a `mirror` file without it, are the start's
+  (`src/standby.rs`: `Promotion`), so `tuber check` runs them too. The receiver
+  uses the same module to write the file (`MirrorFile`, `Held`) and to settle
+  its directory, and takes the directory's lock with `wal::DirLock`. `--promote`
+  is hidden from `--help` until there's a standby to promote.
 - The generation in `/status`, `stats` and `/metrics`, which needs no
   standby, so it can go first.
 
@@ -487,6 +518,12 @@ generation in the segment header, and `Wal::promote`, stay.
   itself). At each manifest, take the directory it describes, from the files
   or the segments handed over, and start on it with the crash tests' checks.
   The start must change nothing on disk.
+- **Every image of a standby can be promoted** (built:
+  `src/server/promote_tests.rs`). Apply one of a run's manifests over another,
+  the next or a much later one, and at each fsync and removal take what a crash
+  could leave. `--promote` on it finds exactly what the manifest it lists had,
+  raises the generation once, and cuts nothing. So does one after a crash while
+  promoting. The apply there is the test's own; the receiver's takes its place.
 - **Every image of the standby starts.** Run the crash tests' workload with a
   mirror attached in-process. At each of the standby's fsyncs and removals,
   take every image the crash simulator would and start on it. Check that it
@@ -551,7 +588,7 @@ Settled 2026-12-13:
    above).
 4. **No directory id, for now.** Without one, a standby pointed at the wrong
    primary is refused only where their segment numbers overlap. Otherwise it
-   quietly becomes a copy of that primary, unpromotable until it's done. A
+   quietly becomes a copy of that primary. A
    random id written once beside `lock`, and checked in the handshake, would
    refuse it. It can wait: the operator names the primary, and nothing is lost
    on the primary's side.

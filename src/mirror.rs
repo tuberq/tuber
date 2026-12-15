@@ -13,6 +13,7 @@
 
 use std::fs::File;
 use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -23,6 +24,37 @@ use tokio::sync::watch;
 pub enum Store {
     Wal,
     Toast,
+}
+
+impl Store {
+    /// The folder its segments are in, in the WAL directory `dir`.
+    pub fn folder(self, dir: &Path) -> PathBuf {
+        match self {
+            Store::Wal => dir.to_path_buf(),
+            Store::Toast => dir.join("toast"),
+        }
+    }
+
+    /// Where its segment `seq` is, in the WAL directory `dir`.
+    pub fn path(self, dir: &Path, seq: u64) -> PathBuf {
+        match self {
+            Store::Wal => crate::wal::segment_path(dir, seq),
+            Store::Toast => crate::body_store::segment_path(&self.folder(dir), seq),
+        }
+    }
+
+    /// The segments it has in the WAL directory `dir`, oldest first.
+    pub fn segments(self, dir: &Path) -> io::Result<Vec<u64>> {
+        let seqs = match self {
+            Store::Wal => crate::wal::list_segment_seqs(dir),
+            Store::Toast => crate::body_store::list_segment_seqs(&self.folder(dir)),
+        };
+        match seqs {
+            // No folder, no segments.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            seqs => seqs,
+        }
+    }
 }
 
 /// A segment, and how many of its bytes are durable.

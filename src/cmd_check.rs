@@ -25,6 +25,7 @@ use clap::Args;
 use crate::body_store::{TOAST_VERSION, TOAST_VERSION_NO_HEADER_CRC};
 use crate::outln;
 use crate::server::{CheckConfig, StartupCheck};
+use crate::standby;
 use crate::wal::{
     Damaged, NewerFormat, WAL_VERSION, WAL_VERSION_MIN, Wal, WalConfig, format_bytes,
 };
@@ -86,6 +87,12 @@ pub struct CheckArgs {
     /// As for `tuber server`: start past damage, without what it held.
     #[arg(long, env = "TUBER_WAL_SKIP_CORRUPT")]
     pub wal_skip_corrupt: bool,
+
+    /// As for `tuber server`. Without it, a standby's copy is reported as a
+    /// refusal, and the copy of that is promoted anyway, to show the result.
+    // Hidden as the server's is.
+    #[arg(long, env = "TUBER_PROMOTE", hide = true)]
+    pub promote: bool,
 
     /// A running server whose `stats` to put beside the counts, e.g. the
     /// one whose snapshot this is.
@@ -253,6 +260,8 @@ fn check(args: &CheckArgs, report: &mut Report) -> Result<i32, String> {
         Err(e) => return stopped(report, &e, &in_source),
     };
     let needs_migrate = versions.filter(|v| v.newest < WAL_VERSION).map(|v| v.min);
+    // Likewise a standby's copy, which a start refuses without --promote.
+    let is_standbys = standby::is_standbys(&copy.0).map_err(|e| e.to_string())?;
 
     let started = Instant::now();
     let outcome = crate::server::check_startup(CheckConfig {
@@ -261,6 +270,7 @@ fn check(args: &CheckArgs, report: &mut Report) -> Result<i32, String> {
         max_job_bytes: (args.max_jobs_size != 0).then_some(args.max_jobs_size),
         migrate_wal: args.migrate_wal || needs_migrate.is_some(),
         wal_skip_corrupt: args.wal_skip_corrupt,
+        promote: args.promote || is_standbys,
     });
     let check = match outcome {
         Ok(check) => check,
@@ -269,23 +279,48 @@ fn check(args: &CheckArgs, report: &mut Report) -> Result<i32, String> {
     let took = started.elapsed().as_secs_f64();
 
     let loses_data = check.missing_bodies > 0 || check.changes.iter().any(|c| c.lost);
-    let (startup, status) = match needs_migrate {
-        _ if loses_data => (
+    // What this directory takes a flag for: the flag, why, what the start then
+    // does, and whether the check was given it.
+    let mut takes = Vec::new();
+    if let Some(v) = needs_migrate {
+        takes.push((
+            "--migrate-wal",
+            format!("the WAL holds v{v} segments"),
+            format!("migrating v{v} segments"),
+            args.migrate_wal,
+        ));
+    }
+    if is_standbys {
+        takes.push((
+            "--promote",
+            "it's a standby's copy".to_string(),
+            "promoting a standby's copy".to_string(),
+            args.promote,
+        ));
+    }
+    let needs: Vec<String> = (takes.iter().filter(|(.., given)| !given))
+        .map(|(flag, why, ..)| format!("{flag} ({why})"))
+        .collect();
+    let (startup, status) = if loses_data {
+        (
             "would lose data: it starts, but without what Changes and Bodies list".to_string(),
             LOSES_DATA,
-        ),
-        Some(v) if !args.migrate_wal => (
+        )
+    } else if !needs.is_empty() {
+        (
             format!(
-                "refuses: needs --migrate-wal (the WAL holds v{v} segments). With it, it \
-                 starts with what follows"
+                "refuses: needs {}. With {}, it starts with what follows",
+                needs.join(" and "),
+                if needs.len() == 1 { "it" } else { "them" }
             ),
             REFUSES,
-        ),
-        Some(v) => (
-            format!("opens cleanly, migrating v{v} segments (--migrate-wal)"),
-            OPENS,
-        ),
-        None => ("opens cleanly".to_string(), OPENS),
+        )
+    } else {
+        let mut opens = "opens cleanly".to_string();
+        for (flag, _, does, _) in &takes {
+            opens.push_str(&format!(", {does} ({flag})"));
+        }
+        (opens, OPENS)
     };
     report.line("Startup", startup);
     report.line("Took", format!("{took:.1} s to start"));
@@ -304,12 +339,13 @@ fn stopped(
     let inner = err.get_ref();
     let (verdict, status) = if inner.is_some_and(|e| e.is::<Damaged>()) {
         ("would lose data", LOSES_DATA)
-    } else if inner.is_some_and(|e| e.is::<NewerFormat>())
+    } else if inner.is_some_and(|e| e.is::<NewerFormat>() || e.is::<standby::Refused>())
         || err.kind() == io::ErrorKind::OutOfMemory
     {
-        // A newer tuber's segment, or a job set past --max-jobs-size. The
-        // --migrate-wal gate is the other refusal, which a start on the
-        // copy never reaches: `check` migrates it.
+        // A newer tuber's segment, a standby's copy that can't be promoted,
+        // or a job set past --max-jobs-size. The --migrate-wal gate is the
+        // other refusal, which a start on the copy never reaches: `check`
+        // migrates it.
         ("refuses", REFUSES)
     } else {
         // Not something a start refuses on a directory: it failed on the
@@ -478,7 +514,10 @@ fn copy_dir(from: &Path, to: &Path, top: bool) -> io::Result<u64> {
     for entry in entries {
         let name = entry.file_name();
         if entry.file_type()?.is_dir() {
-            folders.push(name);
+            // A start has no use for a standby's own check copy.
+            if !(top && name == standby::CHECK_FOLDER) {
+                folders.push(name);
+            }
         } else if !(top && name == "lock") {
             let copy = to.join(&name);
             bytes += fs::copy(entry.path(), &copy)?;

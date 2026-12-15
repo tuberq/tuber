@@ -52,10 +52,10 @@ const SIZES: SegmentSizes = SegmentSizes {
 };
 
 /// What a restart should bring back, item by item.
-type View = BTreeMap<Item, String>;
+pub(super) type View = BTreeMap<Item, String>;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Item {
+pub(super) enum Item {
     Job(u64),
     Cooldown(String, String),
     LastFire(String, String),
@@ -63,7 +63,7 @@ enum Item {
     Paused(String),
 }
 
-fn view(s: &ServerState) -> View {
+pub(super) fn view(s: &ServerState) -> View {
     let mut v = View::new();
     for (id, job) in &s.jobs {
         // A restart puts a reserved job back, unless it's in a session.
@@ -116,6 +116,11 @@ fn view(s: &ServerState) -> View {
 const CON_KEY: &str = "k";
 
 fn open(dir: &Path, strict: bool) -> io::Result<ServerState> {
+    start_on(dir, strict, false)
+}
+
+/// Start on `dir`, with `--promote` or without.
+pub(super) fn start_on(dir: &Path, strict: bool, promote: bool) -> io::Result<ServerState> {
     build_state(StateConfig {
         max_job_size: 65535,
         max_storage_bytes: Some(1 << 30),
@@ -125,6 +130,7 @@ fn open(dir: &Path, strict: bool) -> io::Result<ServerState> {
         } else {
             Duration::from_millis(100)
         },
+        promote,
         segment_sizes: SIZES,
         ..StateConfig::default()
     })
@@ -138,7 +144,7 @@ fn register(s: &mut ServerState, id: u64) -> u64 {
 
 /// Runs a workload's steps on a server, keeping the crash points and what
 /// each step left.
-struct Driver {
+pub(super) struct Driver {
     s: ServerState,
     conn: u64,
     rec: Recorder,
@@ -162,12 +168,12 @@ struct Driver {
     manifests: tokio::sync::watch::Receiver<Arc<Manifest>>,
     tap: Arc<Tap>,
     removed: HashMap<(Store, u64), Removed>,
-    mirrored: Vec<(Steps, Image)>,
+    pub(super) mirrored: Vec<(Steps, Image)>,
 }
 
 /// Which of TOAST's I/O a crash test makes fail now and then.
 #[derive(Clone, Copy, PartialEq)]
-enum Faults {
+pub(super) enum Faults {
     None,
     /// Writes, a segment's creation included. The WAL carries on.
     Writes,
@@ -177,7 +183,7 @@ enum Faults {
 }
 
 impl Driver {
-    fn start(dir: &Path, strict: bool, faults: Faults) -> Driver {
+    pub(super) fn start(dir: &Path, strict: bool, faults: Faults) -> Driver {
         let rec = Recorder::start(dir);
         let mut s = open(dir, strict).unwrap();
         let conn = register(&mut s, 1);
@@ -439,7 +445,7 @@ fn body(n: usize, len: usize) -> Vec<u8> {
 /// compaction. In strict mode commands are answered in group commits of one
 /// to three; in relaxed mode the timed fsync comes every few steps. The
 /// worker drops its connection, quits and reconnects, in sessions and out.
-fn workload(d: &mut Driver, rng: &mut Rng, steps: usize) {
+pub(super) fn workload(d: &mut Driver, rng: &mut Rng, steps: usize) {
     // Hold a job in a session from the start, so every run has one.
     d.cmd("session s0");
     d.cmd("watch other");
@@ -603,7 +609,7 @@ fn recover(image: &Image, strict: bool) -> Result<Recovered, Failure> {
     Ok(recovered)
 }
 
-fn diff(a: &View, b: &View) -> String {
+pub(super) fn diff(a: &View, b: &View) -> String {
     let keys: BTreeSet<&Item> = a.keys().chain(b.keys()).collect();
     let mut out = String::new();
     for k in keys {
@@ -690,7 +696,7 @@ fn judge(
     failures
 }
 
-fn env(name: &str, default: u64) -> u64 {
+pub(super) fn env(name: &str, default: u64) -> u64 {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
