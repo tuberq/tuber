@@ -1,6 +1,6 @@
 # Changes
 
-## Unreleased
+## v0.31.0
 
 **Upgrading from 0.30.0: check anything that reads the times in `stats-schedule`**, which are now quoted (below). The Ruby gem up to 0.18.0 returns them from `schedules.stats` as Strings rather than Times. The WAL (v10) and TOAST (v2) formats are unchanged. An older v10 tuber started on this one's WAL skips the bury reasons, and puts back the jobs a session (below) kept reserved, as it does any reserved job.
 
