@@ -686,7 +686,7 @@ async fn an_entry_puts_its_body_into_its_tube() {
 }
 
 #[tokio::test]
-async fn a_fire_deduped_against_a_buried_job_is_visible() {
+async fn a_fire_kicks_a_buried_job_and_says_so() {
     let srv = TestServer::start().await;
     let mut c = srv.connect().await;
     c.ck("schedule-begin app", "SYNCING app").await;
@@ -698,8 +698,9 @@ async fn a_fire_deduped_against_a_buried_job_is_visible() {
     let (id, _) = reserve(&mut c, 3).await;
     c.ck(&format!("bury {id} 0"), "BURIED").await;
 
-    // Let at least one more fire land on the buried job.
-    tokio::time::sleep(Duration::from_millis(2200)).await;
+    // The next fire finds it buried, and gives it back to be tried again.
+    c.ck("ignore default", "WATCHING 1").await;
+    assert_eq!(reserve(&mut c, 3).await.0, id);
     let s = c.stats_schedule("app", "rollup").await;
     assert!(
         stat(&s, "total-deduped-buried").parse::<u64>().unwrap() >= 1,
@@ -709,7 +710,7 @@ async fn a_fire_deduped_against_a_buried_job_is_visible() {
         stat(&s, "buried-streak").parse::<u64>().unwrap() >= 1,
         "{s}"
     );
-    assert_eq!(stat(&s, "last-result"), format!("\"INSERTED {id} BURIED\""));
+    assert_eq!(stat(&s, "last-result"), format!("\"INSERTED {id} KICKED\""));
 }
 
 // ---------------------------------------------------------------------------

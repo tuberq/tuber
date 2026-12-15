@@ -203,18 +203,23 @@ a priority, delay and TTR just like a put.
 | `catchup:<secs>` | Bound catch-up after downtime (below). `catchup:0` never catches up. |
 | `grp:`, `aft:` | As on `put` |
 
-**The `idp:` trap.** If a fire's job is *buried*, every later fire dedups
-against it and queues nothing. The puts "succeed", and nothing runs until
-someone kicks or deletes that job. A worker can bury it, and so does tuber
+**When an `idp:` job fails.** If a fire's job is *buried*, the next fire
+[kicks it](../README.md#a-put-kicks-a-buried-job), so it's tried again, once
+for each fire that finds it buried. A worker can bury it, and so does tuber
 once it's been lost five times in a row ([Lost
-Jobs](../README.md#lost-jobs)). Tuber makes this visible rather than silent:
+Jobs](../README.md#lost-jobs)). A job that fails every time shows up as:
 
-- `last-result: "INSERTED 47101 BURIED"` and a rising `buried-streak` in
+- `last-result: "INSERTED 47101 KICKED"` and a rising `buried-streak` in
   `stats-schedule`;
 - a warning in tuber's log on every such fire;
 - `tuber_schedule_fires_total{result="deduped_buried"}` in Prometheus.
 
-Alert on it (see [Monitoring](#monitoring)).
+Alert on it (see [Monitoring](#monitoring)). What runs is the buried job, with
+the body it was put with. If you change an entry's body to fix a job that's
+already buried, delete that job, and the next fire puts the new one.
+
+Up to 0.31.0 the job stayed buried, and every later fire queued nothing until
+someone kicked or deleted it.
 
 ## When tuber is down, restarts, or crashes
 
@@ -255,7 +260,7 @@ With `--metrics-port`, each entry has `owner` and `name` labels on these
 series:
 
 ```
-# An entry that's firing but queueing nothing (the idp: trap)
+# An entry whose job has failed: a fire found it buried, and kicked it
 increase(tuber_schedule_fires_total{result="deduped_buried"}[2h]) > 0
 
 # An entry that has stopped firing at all (here: one that fires at least hourly)

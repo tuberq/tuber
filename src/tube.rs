@@ -72,8 +72,7 @@ pub struct TubeStats {
 }
 
 /// `idp:` dedups, by the state of the job the put matched. Hits on a buried
-/// job are the ones to alert on: nothing was queued, and nothing runs until
-/// the job is kicked.
+/// job are the ones to alert on: the put kicked it, but it had failed.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct IdpDedups {
     pub ready: u64,

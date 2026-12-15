@@ -5913,6 +5913,38 @@ mod tests {
         check_reasons(&jobs);
     }
 
+    /// Up to 0.31.0 a duplicate `idp:` put raised a buried job's priority and
+    /// left it buried; now only one whose body can't be read stays so. The
+    /// record says buried, but it isn't another bury: the job keeps its place.
+    #[test]
+    fn raising_a_buried_jobs_priority_is_not_another_bury() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wal = Wal::open(dir.path(), WalConfig::default()).unwrap();
+        let mut jobs: Vec<Job> = (1..=2).map(|id| make_test_job(id, b"")).collect();
+        for job in &mut jobs {
+            wal.write_put(job).unwrap();
+        }
+        let buried = Some(JobState::Buried);
+        for (i, job) in jobs.iter_mut().enumerate() {
+            job.state = JobState::Buried;
+            job.bury = Some(Box::new(Bury {
+                at: 1_700_000_000_000_000_000 + i as u64,
+                reason: Some("Oops".into()),
+            }));
+            wal.write_state_change(job, buried, 10, Duration::ZERO, 0, StateChangeReason::Bury)
+                .unwrap();
+        }
+        wal.write_state_change(&mut jobs[0], buried, 5, Duration::ZERO, 0, StateChangeReason::None)
+            .unwrap();
+        drop(wal);
+
+        let mut wal = Wal::open(dir.path(), WalConfig::default()).unwrap();
+        let (jobs, ..) = wal.replay().unwrap();
+        assert_eq!(bury_order(&jobs), [1, 2]);
+        assert_eq!((jobs[&1].priority, jobs[&1].bury_ct), (5, 1));
+        assert_eq!(jobs[&1].bury_reason(), Some("Oops"));
+    }
+
     /// A job's bury is gone once a later record takes it out of that state.
     #[test]
     fn a_kicked_job_replays_without_its_bury() {

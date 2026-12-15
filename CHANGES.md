@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+**Upgrading from 0.31.0: a buried job with an `idp:` key is now tried again by the next put of that key** (below). Check for:
+
+- **Jobs that fail every time.** One that stayed buried is now tried once for each put or schedule fire that finds it so. Work you buried to stop it won't stay stopped while something still puts it: delete the job, or stop the puts.
+- **Clients that look for `BURIED` in a put's reply** to kick the job themselves. They'll see `KICKED` instead, and have nothing left to do.
+
+The WAL and TOAST formats are unchanged.
+
+**A put whose `idp:` key names a buried job kicks it, and is answered `INSERTED <id> KICKED`** ([#62](https://github.com/tuberq/tuber/issues/62)). The job used to stay buried, the reply was `INSERTED <id> BURIED`, and nothing was queued. Most producers never looked, and a schedule can't, so one failure quietly stopped that work for good: a mail poll that failed once brought in no mail for six weeks. Now asking for the work again tries it again. There is still only one job for a key, so failures don't pile up. The job runs with its own body, not the new put's, and after the put's delay if it has one. `put-batch` and schedules do the same. A job whose body tuber can't read stays buried, and is answered `BURIED` as before. [More](README.md#a-put-kicks-a-buried-job).
+
+`total-deduped-buried`, `buried-streak` and their metrics count what they did, the puts and fires that found the job buried, so an alert on them now says the job keeps failing rather than that it isn't running. `tuber put` still warns on stderr, and says it kicked the job.
+
 **Kick a lot of buried jobs a few at a time: `kick-buried <tube> <count> before=<time>`.** A job that fails again is buried again behind the rest, so kicking 100 at a time, over and over, came round to the same jobs and never ran out. With `before=`, set to when you started, only the jobs that were buried by then are kicked, and `KICKED 0` means they've all been tried. It takes the times `list-jobs` does, and goes with `reason=`. Tuber 0.31.0 answers it `BAD_FORMAT` and kicks nothing. [More](docs/protocol.md#kick-buried-tube-count-beforetime-reasonnamern).
 
 ## v0.31.0

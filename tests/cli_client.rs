@@ -348,14 +348,13 @@ fn put_deduplicated_against_a_buried_job_warns() {
     }
 
     let dup = run(&["put", "-a", &server.addr(), "-i", "k", "x"], &[], None);
-    assert_eq!(stdout(&dup), "INSERTED 1 BURIED\n");
-    // Still the key doing its job, so it exits 0 -- but nothing was queued,
-    // and nothing will run until job 1 is kicked. From cron, stderr is the
-    // only place that gets noticed.
+    assert_eq!(stdout(&dup), "INSERTED 1 KICKED\n");
+    // The job will run again, so this is a success. But it failed before, and
+    // from cron, stderr is the only place that gets noticed.
     assert!(dup.status.success(), "stderr: {}", stderr(&dup));
     assert!(
-        stderr(&dup).contains("buried job 1"),
-        "a dedup against a buried job should warn: {:?}",
+        stderr(&dup).contains("buried job 1, and kicked it"),
+        "a put that kicks a buried job should say so: {:?}",
         stderr(&dup)
     );
 }

@@ -2061,10 +2061,15 @@ async fn test_idempotency_buried_job() {
     c.mustsend("bury 1 0\r\n").await;
     c.ckresp("BURIED\r\n").await;
 
-    // Dedup still works for buried job
+    // Asking for the work again kicks it, with the body it had
     c.mustsend("put 0 0 60 5 idp:key1\r\n").await;
     c.mustsend("world\r\n").await;
-    c.ckresp("INSERTED 1 BURIED\r\n").await;
+    c.ckresp("INSERTED 1 KICKED\r\n").await;
+    c.mustsend("reserve-with-timeout 0\r\n").await;
+    c.ckresp("RESERVED 1 5\r\n").await;
+    c.ckresp("hello\r\n").await;
+    c.mustsend("reserve-with-timeout 0\r\n").await;
+    c.ckresp("TIMED_OUT\r\n").await;
 }
 
 #[tokio::test]
@@ -2121,10 +2126,9 @@ async fn test_idempotency_flush_clears_keys() {
     c.ckresp("INSERTED 2\r\n").await;
 }
 
-/// Dedups are counted per tube by the state of the job they hit. A dedup
-/// against a BURIED job queues nothing, and nothing runs until the job is
-/// kicked: a recurring put that keeps hitting one is silently dropped work,
-/// with `current-jobs-buried: 1` as the only other sign.
+/// Dedups are counted per tube by the state of the job they hit. One against
+/// a buried job kicks it, so a recurring put that keeps hitting one is work
+/// that fails every time.
 #[tokio::test]
 async fn test_idempotency_dedups_counted_by_state() {
     let srv = TestServer::start().await;
@@ -2137,15 +2141,15 @@ async fn test_idempotency_dedups_counted_by_state() {
     c.mustsend("world\r\n").await;
     c.ckresp("INSERTED 1 READY\r\n").await;
 
-    c.mustsend("reserve-with-timeout 0\r\n").await;
-    c.ckresp("RESERVED 1 5\r\n").await;
-    c.ckresp("hello\r\n").await;
-    c.mustsend("bury 1 0\r\n").await;
-    c.ckresp("BURIED\r\n").await;
     for _ in 0..2 {
+        c.mustsend("reserve-with-timeout 0\r\n").await;
+        c.ckresp("RESERVED 1 5\r\n").await;
+        c.ckresp("hello\r\n").await;
+        c.mustsend("bury 1 0\r\n").await;
+        c.ckresp("BURIED\r\n").await;
         c.mustsend("put 0 0 60 5 idp:key1\r\n").await;
         c.mustsend("world\r\n").await;
-        c.ckresp("INSERTED 1 BURIED\r\n").await;
+        c.ckresp("INSERTED 1 KICKED\r\n").await;
     }
 
     // A hit on a cooldown tombstone is a dedup too.

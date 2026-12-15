@@ -660,7 +660,7 @@ async fn gather_metrics(beanstalk_addr: &str) -> io::Result<String> {
         }
         out.push_str("# HELP tuber_tube_queue_time_ewma Queue time EWMA per tube\n");
         out.push_str("# TYPE tuber_tube_queue_time_ewma gauge\n");
-        out.push_str("# HELP tuber_tube_deduped_total idp: dedups per tube, by the state of the job matched. state=\"buried\": nothing was queued, and nothing runs until that job is kicked\n");
+        out.push_str("# HELP tuber_tube_deduped_total idp: dedups per tube, by the state of the job matched. state=\"buried\": the job had failed, and the put kicked it\n");
         out.push_str("# TYPE tuber_tube_deduped_total counter\n");
 
         for name in &tube_names {
@@ -887,7 +887,7 @@ async fn schedule_metrics(client: &mut TuberClient, out: &mut String) -> io::Res
     }
     out.push_str(
         "# HELP tuber_schedule_fires_total Schedule fires by result. result=\"deduped_buried\": \
-         the fire matched a buried job's idp: key, nothing was queued\n\
+         the job its idp: key names had failed, and the fire kicked it\n\
          # TYPE tuber_schedule_fires_total counter\n",
     );
     out.push_str(&fires);

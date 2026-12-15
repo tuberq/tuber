@@ -22,7 +22,7 @@ pub async fn run(addr: &str, owner: Option<String>) -> io::Result<()> {
                 };
                 let streak = get("buried-streak");
                 let warning = if streak != "0" && streak != "-" {
-                    format!(" (deduped against a buried job {streak} times running)")
+                    format!(" (found its job buried {streak} times running)")
                 } else {
                     String::new()
                 };
