@@ -85,11 +85,11 @@ The beanstalkd primitives, intact:
 - **Peek** — inspect jobs without reserving them.
 - **Pause** — temporarily stop a tube from serving jobs. With `-b`, a restart doesn't unpause it.
 
-Plus tuber's extensions — see [Unique Jobs](#unique-jobs-idempotency), [Job Dependencies](#job-dependencies-fan-out--fan-in), [Concurrency Keys](#concurrency-keys), [Rate Keys](#rate-keys), [Recurring Schedules](#recurring-schedules), [Weighted Reserve](#weighted-reserve), and [Batch Operations](#batch-operations).
+Plus tuber's extensions — see [Unique Jobs](#unique-jobs-idempotency), [Job Dependencies](#job-dependencies-fan-out--fan-in), [Concurrency Keys](#concurrency-keys), [Rate Keys](#rate-keys), [Recurring Schedules](#recurring-schedules), [Weighted Reserve](#weighted-reserve), [Sessions](#sessions), and [Batch Operations](#batch-operations).
 
 ### Lost Jobs
 
-A job is **lost** when its TTR runs out, or its worker's connection closes, before the worker deletes, releases or buries it. Tuber puts it back, as beanstalkd does. But a job that's lost every time is probably what hangs or crashes its workers, so it waits longer each time, and is then buried:
+A job is **lost** when its TTR runs out, or its worker's connection closes (unless it's in a [session](#sessions)), before the worker deletes, releases or buries it. Tuber puts it back, as beanstalkd does. But a job that's lost every time is probably what hangs or crashes its workers, so it waits longer each time, and is then buried:
 
 | Lost in a row | What happens to the job |
 | --- | --- |
@@ -110,6 +110,14 @@ Each delay varies by up to 20%, so jobs lost together come back apart. Kicking a
 - **Workers that vanish while waiting for a job** are still sent one, which counts as a loss. Within about 2 minutes `--tcp-keepalive` closes their connections, sooner than a job can be lost five times. With it off or much longer, or with `--loss-delay 0`, five of them can bury a job.
 
 To know when it happens, alert on the `tuber_job_loss_buries_total` metric. `stats-tube` has the count for each tube (`total-loss-buries`), and `stats-job` how many times in a row a job has been lost (`loss-streak`).
+
+### Sessions
+
+A worker's connection can close while the worker is still running: the network drops, a proxy in front restarts, or tuber itself does. Its jobs go back to the queue, and another worker can start one the first is still doing.
+
+A worker that sends `session <id>` first, with a random ID of its own, keeps them. They stay reserved, with their [`con:` keys](#concurrency-keys), until their TTR runs out, and the worker reconnects with the same ID and carries on. With `-b` that works over a restart of tuber too, so upgrading it doesn't run jobs twice: a worker that finished its job while tuber was down reconnects and deletes it.
+
+The cost is that tuber can't tell a killed worker from one that's reconnecting, so a killed one's jobs wait out their TTR rather than going back at once. A worker that stops by itself sends `quit`, and they go back then. A worker that sends no `session` gets what beanstalkd does, as `tuber work` and the Ruby gem do for now. [The details](docs/protocol.md#session-idrn).
 
 ### Operations
 
@@ -766,7 +774,8 @@ curl http://queue.example.com/client1/status
   queue and run twice. `stream_close_delay` keeps the connections open that long
   after a reload, and then closes them just the same, so make it longer than
   your workers stay connected: the time between deploys, say. Restarting Caddy
-  closes them whatever it's set to.
+  closes them whatever it's set to. A worker in a [session](#sessions) keeps
+  its jobs through either.
 - **Where.** It listens on `127.0.0.1`, whatever `-l` is, because it's for a
   proxy in front. Once tuber takes who a client is from that proxy's headers,
   anything that reached the port without going through the proxy could write
@@ -1063,6 +1072,7 @@ All commands are `\r\n`-terminated. `<id>` is a 64-bit job ID, `<pri>` is a 32-b
 | `reserve-job <id>\r\n` | Reserve a specific job by ID. Returns `RESERVED …` or `NOT_FOUND`. |
 | **+** `reserve-batch <count> [timeout]\r\n` | Reserve up to `<count>` jobs at once (1–1000). Without a timeout, returns whatever is available at once; with one, waits for the first job. See [Batch Operations](#batch-operations). |
 | **+** `reserve-mode <mode>\r\n` | Set reserve strategy: `fifo` (priority-first, the default), `weighted` (random by tube weight), or `weighted-fair` (adjusted for processing time). See [Weighted Reserve](#weighted-reserve). |
+| **+** `session <id>\r\n` | Keep the connection's reservations if it drops, or tuber restarts, for the next one to send the same ID. Returns `SESSION new` or `SESSION resumed`. See [Sessions](#sessions). |
 | `delete <id>\r\n` | Delete a job. Returns `DELETED` or `NOT_FOUND`. |
 | **+** `delete-batch <id> …\r\n` | Delete multiple jobs by ID (1–1000, space-separated). Returns `DELETED_BATCH <deleted> <not_found>`. See [Batch Operations](#batch-operations). |
 | `release <id> <pri> <delay>\r\n` | Release a reserved job back to ready (or delayed). Returns `RELEASED`. |

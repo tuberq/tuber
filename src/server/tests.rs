@@ -7346,3 +7346,294 @@ async fn the_http_front_refuses_the_protocol_until_the_server_serves() {
     let refused = http_front_answer(&front, upgrade).await;
     assert!(refused.starts_with("HTTP/1.1 503 "), "{refused}");
 }
+
+// --- Sessions (#53) ---
+
+use super::sessions::assert_reservations_agree;
+
+/// A connection in session `id`; whether tuber knew it.
+fn in_session(s: &mut ServerState, id: &str) -> (u64, bool) {
+    let c = register(s);
+    let cmd = protocol::parse_line(format!("session {id}").as_bytes()).unwrap();
+    match s.handle_command(c, cmd, None) {
+        Response::Session { resumed } => (c, resumed),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Make every reservation's TTR run out, and tick.
+fn run_out(s: &mut ServerState) {
+    for job in s.jobs.values_mut().filter(|j| j.state == JobState::Reserved) {
+        job.deadline_at = Some(Instant::now());
+    }
+    for conn in s.conns.values_mut() {
+        conn.min_deadline = None;
+    }
+    s.tick();
+}
+
+fn put_x(s: &mut ServerState, c: u64) {
+    s.handle_command(c, put_cmd(0, 0, 60, 1), Some(b"x".to_vec()));
+}
+
+#[test]
+fn a_dropped_connection_in_a_session_keeps_its_jobs_for_the_next() {
+    let mut s = make_state();
+    let other = register(&mut s);
+    put_x(&mut s, other);
+    s.handle_command(other, put_con_cmd(0, 60, 1, "k", 1), Some(b"x".to_vec()));
+    s.handle_command(other, put_con_cmd(0, 60, 1, "k", 1), Some(b"x".to_vec()));
+
+    let (a, resumed) = in_session(&mut s, "worker");
+    assert!(!resumed);
+    assert_eq!(reserve_now(&mut s, a), Some(1));
+    assert_eq!(reserve_now(&mut s, a), Some(2));
+    s.unregister_conn(a);
+    assert_reservations_agree(&s);
+    assert_eq!((s.sessions.len(), s.detached_jobs()), (1, 2));
+    // Nothing for another worker: 1 and 2 are held, and 2 holds 3's key.
+    assert_eq!(reserve_now(&mut s, other), None);
+    let cmd = Command::Delete { id: 1 };
+    assert_eq!(s.handle_command(other, cmd, None), Response::NotFound);
+
+    let (b, resumed) = in_session(&mut s, "worker");
+    assert!(resumed);
+    assert_reservations_agree(&s);
+    assert_eq!(s.detached_jobs(), 0);
+    assert_eq!(s.handle_command(b, Command::TouchAll, None), Response::TouchedAll(2));
+    for id in [1, 2] {
+        assert_eq!(s.handle_command(b, Command::Delete { id }, None), Response::Deleted);
+    }
+    assert_eq!(reserve_now(&mut s, other), Some(3));
+    assert_reservations_agree(&s);
+    assert_eq!(s.stats.disconnect_ct, 0);
+}
+
+#[test]
+fn a_session_with_no_jobs_ends_with_its_connection() {
+    let mut s = make_state();
+    let (a, _) = in_session(&mut s, "worker");
+    s.unregister_conn(a);
+    assert!(s.sessions.is_empty() && s.conns.is_empty());
+    assert!(!in_session(&mut s, "worker").1);
+}
+
+#[test]
+fn quit_ends_a_session_and_its_jobs_go_back_as_lost() {
+    let mut s = make_state();
+    let (a, _) = in_session(&mut s, "worker");
+    put_x(&mut s, a);
+    reserve_now(&mut s, a);
+    s.end_session(a);
+    s.unregister_conn(a);
+    assert_reservations_agree(&s);
+    let job = &s.jobs[&1];
+    assert_eq!((job.state, job.disconnect_ct, job.loss_streak), (JobState::Ready, 1, 1));
+    assert!(!in_session(&mut s, "worker").1);
+}
+
+/// When the time of a job nobody came back for runs out, it was lost with its
+/// connection: the worker didn't overrun.
+#[test]
+fn a_job_nobody_came_back_for_counts_as_a_disconnect() {
+    let mut s = make_state();
+    let (a, _) = in_session(&mut s, "worker");
+    put_x(&mut s, a);
+    reserve_now(&mut s, a);
+    run_out(&mut s);
+    assert_eq!((s.jobs[&1].timeout_ct, s.jobs[&1].disconnect_ct), (1, 0));
+    // Still connected, so the session goes on.
+    assert_eq!(s.sessions.len(), 1);
+
+    reserve_now(&mut s, a);
+    s.unregister_conn(a);
+    s.tick();
+    assert_eq!(s.jobs[&1].state, JobState::Reserved);
+    run_out(&mut s);
+    assert_eq!((s.jobs[&1].timeout_ct, s.jobs[&1].disconnect_ct), (1, 1));
+    assert_reservations_agree(&s);
+    assert!(s.sessions.is_empty() && s.conns.is_empty());
+}
+
+/// A job that kills its worker each time is still buried on the fifth loss,
+/// whether the next worker has a new ID and the job's time has to run out, or
+/// has the same one, finds the job and quits.
+#[test]
+fn a_job_that_kills_its_worker_in_a_session_is_still_buried() {
+    for same_id in [false, true] {
+        let mut s = make_state();
+        let producer = register(&mut s);
+        put_x(&mut s, producer);
+        for n in 1..=5 {
+            let id = if same_id { "worker".into() } else { format!("worker-{n}") };
+            let (a, _) = in_session(&mut s, &id);
+            assert_eq!(reserve_now(&mut s, a), Some(1), "time {n}");
+            s.unregister_conn(a);
+            if same_id {
+                let (b, resumed) = in_session(&mut s, &id);
+                assert!(resumed);
+                s.end_session(b);
+                s.unregister_conn(b);
+            } else {
+                run_out(&mut s);
+            }
+            assert_eq!(s.jobs[&1].loss_streak, n);
+            assert_reservations_agree(&s);
+            if n < 5 {
+                make_ready(&mut s, 1);
+            }
+        }
+        assert_eq!(s.jobs[&1].state, JobState::Buried, "same id: {same_id}");
+        assert_eq!(s.stats.loss_bury_ct, 1);
+    }
+}
+
+/// Let a job wait no longer, if it's waiting.
+fn make_ready(s: &mut ServerState, id: u64) {
+    if s.jobs[&id].state == JobState::Delayed {
+        make_due(s, id);
+        s.tick();
+    }
+}
+
+#[test]
+fn a_second_connection_takes_the_session_and_the_first_does_no_more() {
+    let mut s = make_state();
+    let (a, _) = in_session(&mut s, "worker");
+    put_x(&mut s, a);
+    reserve_now(&mut s, a);
+    let (tx, mut parked) = oneshot::channel();
+    s.add_waiter(a, tx, None, None);
+
+    let (b, resumed) = in_session(&mut s, "worker");
+    assert!(resumed);
+    assert_reservations_agree(&s);
+    assert_eq!(parked.try_recv().unwrap(), Response::SessionTaken);
+    assert_eq!(s.waiters.len(), 0);
+
+    let delete = || Command::Delete { id: 1 };
+    assert_eq!(s.handle_command(a, delete(), None), Response::SessionTaken);
+    let put = s.handle_command(a, put_cmd(0, 0, 60, 1), Some(b"y".to_vec()));
+    assert_eq!((put, s.jobs.len()), (Response::SessionTaken, 1));
+    // Its closing, or its own `quit`, takes nothing from the second.
+    s.end_session(a);
+    s.unregister_conn(a);
+    assert_reservations_agree(&s);
+    assert_eq!(s.handle_command(b, delete(), None), Response::Deleted);
+}
+
+/// Only before a connection's first reserve, and only once.
+#[test]
+fn a_session_is_refused_after_a_reserve_or_another() {
+    let mut s = make_state();
+    let session = || protocol::parse_line(b"session worker").unwrap();
+    for first in ["reserve-with-timeout 0", "reserve-batch 2", "reserve-job 9", "session other"] {
+        let c = register(&mut s);
+        let first = protocol::parse_line(first.as_bytes()).unwrap();
+        s.handle_command(c, first.clone(), None);
+        let reply = s.handle_command(c, session(), None);
+        assert_eq!(reply, Response::BadFormat, "after {first:?}");
+        s.unregister_conn(c);
+    }
+    // A put first is fine.
+    let c = register(&mut s);
+    put_x(&mut s, c);
+    let reply = s.handle_command(c, session(), None);
+    assert_eq!(reply, Response::Session { resumed: false });
+}
+
+#[test]
+fn flushing_a_tube_forgets_a_session_it_leaves_with_nothing() {
+    let mut s = make_state();
+    let (a, _) = in_session(&mut s, "worker");
+    put_x(&mut s, a);
+    reserve_now(&mut s, a);
+    s.unregister_conn(a);
+    let c = register(&mut s);
+    s.handle_command(c, Command::FlushTube { tube: "default".into() }, None);
+    assert_reservations_agree(&s);
+    assert!(s.sessions.is_empty());
+}
+
+/// A restart with workers in the middle of jobs: what's in a session waits
+/// for its worker, with its `con:` key, and the rest goes back as before.
+#[test]
+fn a_restart_keeps_a_sessions_jobs_reserved() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = reopen(dir.path());
+    let plain = register(&mut s);
+    put_x(&mut s, plain);
+    s.handle_command(plain, put_con_cmd(0, 60, 1, "k", 1), Some(b"x".to_vec()));
+    s.handle_command(plain, put_con_cmd(0, 60, 1, "k", 1), Some(b"x".to_vec()));
+    s.handle_command(plain, put_cmd(0, 0, 5, 1), Some(b"x".to_vec()));
+    assert_eq!(reserve_now(&mut s, plain), Some(1));
+    let (a, _) = in_session(&mut s, "worker");
+    let (b, _) = in_session(&mut s, "other");
+    assert_eq!(reserve_now(&mut s, a), Some(2));
+    assert_eq!(reserve_now(&mut s, b), Some(4));
+    drop(s);
+
+    // Twice, since nothing is written about it in between.
+    for _ in 0..2 {
+        drop(reopen(dir.path()));
+    }
+    let mut s = reopen(dir.path());
+    assert_reservations_agree(&s);
+    assert_eq!((s.sessions.len(), s.detached_jobs()), (2, 2));
+    // Its whole TTR, or half a minute if that's longer.
+    for (id, secs) in [(2, 60), (4, 30)] {
+        let left = s.jobs[&id].deadline_at.unwrap() - Instant::now();
+        assert!((secs - 2..=secs).contains(&(left.as_secs() + 1)), "{id}: {left:?}");
+        assert_eq!((s.jobs[&id].reserve_ct, s.jobs[&id].loss_streak), (1, 0));
+    }
+
+    // 1 went back. 2 is held, and holds 3's key; 4 is held.
+    let c = register(&mut s);
+    assert_eq!(reserve_now(&mut s, c), Some(1));
+    assert_eq!(reserve_now(&mut s, c), None);
+
+    // One worker finished its job while tuber was down.
+    let (a, resumed) = in_session(&mut s, "worker");
+    assert!(resumed);
+    assert_eq!(s.handle_command(a, Command::Delete { id: 2 }, None), Response::Deleted);
+    assert_eq!(reserve_now(&mut s, c), Some(3));
+    // The other never came back.
+    run_out(&mut s);
+    assert_eq!((s.jobs[&4].state, s.jobs[&4].disconnect_ct), (JobState::Ready, 1));
+    assert_reservations_agree(&s);
+    s.unregister_conn(a);
+    s.unregister_conn(c);
+    drop(s);
+
+    let s = reopen(dir.path());
+    assert_reservations_agree(&s);
+    assert!(s.sessions.is_empty());
+    assert!(!s.jobs.contains_key(&2));
+}
+
+/// Whatever rewrites a held job's record keeps its session.
+#[test]
+fn a_held_jobs_session_outlasts_compaction_and_a_priority_upgrade() {
+    for way in ["compaction", "priority"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = reopen(dir.path());
+        let (a, _) = in_session(&mut s, "worker");
+        s.handle_command(
+            a,
+            protocol::parse_line(b"put 9 0 60 1 idp:key").unwrap(),
+            Some(b"x".to_vec()),
+        );
+        assert_eq!(reserve_now(&mut s, a), Some(1));
+        if way == "compaction" {
+            s.wal_write_put(1);
+        } else {
+            let put = protocol::parse_line(b"put 2 0 60 1 idp:key").unwrap();
+            s.handle_command(a, put, Some(b"x".to_vec()));
+        }
+        drop(s);
+        let mut s = reopen(dir.path());
+        assert_reservations_agree(&s);
+        assert_eq!(s.jobs[&1].state, JobState::Reserved, "{way}");
+        assert!(in_session(&mut s, "worker").1, "{way}");
+    }
+}

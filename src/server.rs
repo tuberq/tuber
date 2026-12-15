@@ -307,15 +307,16 @@ const OP_PUT_BATCH: usize = 29;
 const OP_RESERVE_BATCH: usize = 30;
 const OP_DELETE_BATCH: usize = 31;
 const OP_RESERVE_META: usize = 32;
+const OP_SESSION: usize = 33;
 
 /// Commands received, indexed by the `OP_*` constants: `stats`' `cmd-*`.
 /// A wrapper only because an array longer than 32 has no `Default`.
 #[derive(Debug)]
-struct OpCounts([u64; OP_RESERVE_META + 1]);
+struct OpCounts([u64; OP_SESSION + 1]);
 
 impl Default for OpCounts {
     fn default() -> Self {
-        OpCounts([0; OP_RESERVE_META + 1])
+        OpCounts([0; OP_SESSION + 1])
     }
 }
 
@@ -360,7 +361,9 @@ enum EnginePayload {
     /// awaiting its reply. See [`await_parked_reply`] and
     /// [`ServerState::end_wait`].
     Hangup,
-    Disconnect,
+    /// The connection has closed. `quit`: because its client said so, which
+    /// ends its session.
+    Disconnect { quit: bool },
     Shutdown,
 }
 
@@ -547,7 +550,11 @@ struct ServerState {
     // made both material. Cost: one deref per lookup, one alloc per put.
     jobs: HashMap<u64, Box<Job>>,
     tubes: HashMap<String, Tube>,
+    /// The connections that have sent a command, and what's left of those that
+    /// closed with their session's jobs in hand (`ConnState::detached`).
     conns: HashMap<u64, ConnState>,
+    /// Every session, and the entry in `conns` that has it.
+    sessions: HashMap<Arc<crate::session::SessionId>, u64>,
     next_job_id: u64,
     max_job_size: u32,
     /// Optional cap on total in-memory job bytes (bodies + overhead + tombstones).
@@ -743,6 +750,7 @@ impl ServerState {
             jobs: HashMap::new(),
             tubes,
             conns: HashMap::new(),
+            sessions: HashMap::new(),
             next_job_id: 1,
 
             max_job_size,
@@ -859,6 +867,7 @@ impl ServerState {
         self.rates.shrink_if_sparse();
         self.state_times.shrink_if_sparse();
         shrink_if_sparse(&mut self.waited_tubes);
+        shrink_if_sparse(&mut self.sessions);
         for tube in self.tubes.values_mut() {
             tube.shrink_if_sparse();
         }
@@ -1242,7 +1251,6 @@ impl ServerState {
         // A sync in progress is abandoned with the connection.
         self.take_staging(conn_id);
         if let Some(conn) = self.conns.remove(&conn_id) {
-
             // Decrement tube counters
             if let Some(t) = self.tubes.get_mut(&conn.use_tube) {
                 t.using_ct = t.using_ct.saturating_sub(1);
@@ -1253,6 +1261,9 @@ impl ServerState {
                 }
             }
 
+            let Some(conn) = self.detach_session(conn) else {
+                return;
+            };
             for job_id in conn.reserved_jobs {
                 self.lose_job(job_id, StateChangeReason::Disconnect);
             }
@@ -1476,6 +1487,7 @@ impl ServerState {
             && let Some(pos) = conn.reserved_jobs.iter().position(|&jid| jid == job_id)
         {
             conn.reserved_jobs.swap_remove(pos);
+            self.forget_if_spent(conn_id);
         }
     }
 
@@ -1491,14 +1503,22 @@ impl ServerState {
     }
 
     fn handle_command(&mut self, conn_id: u64, cmd: Command, body: Option<Vec<u8>>) -> Response {
-        // Auto-register connection if not known
-        if let std::collections::hash_map::Entry::Vacant(e) = self.conns.entry(conn_id) {
-            e.insert(ConnState::new(conn_id));
-            self.stats.total_connections += 1;
-            self.ensure_tube("default");
-            if let Some(t) = self.tubes.get_mut("default") {
-                t.watching_ct += 1;
-                t.using_ct += 1;
+        use std::collections::hash_map::Entry;
+        match self.conns.entry(conn_id) {
+            Entry::Occupied(conn) => {
+                if conn.get().session_taken {
+                    return Response::SessionTaken;
+                }
+            }
+            // Auto-register connection if not known
+            Entry::Vacant(e) => {
+                e.insert(ConnState::new(conn_id));
+                self.stats.total_connections += 1;
+                self.ensure_tube("default");
+                if let Some(t) = self.tubes.get_mut("default") {
+                    t.watching_ct += 1;
+                    t.using_ct += 1;
+                }
             }
         }
 
@@ -1543,6 +1563,10 @@ impl ServerState {
                     conn.reserve_meta = on;
                 }
                 Response::ReserveMeta(on)
+            }
+            Command::Session { id } => {
+                self.stats.op_ct[OP_SESSION] += 1;
+                self.cmd_session(conn_id, id)
             }
             // Its jobs count as reserves, each as it's handed over, in
             // collect_batch: now, or when a parked batch is served.
@@ -2357,6 +2381,7 @@ impl ServerState {
                     .then(|| now.saturating_duration_since(job.state_since));
                 Self::set_job_state(&mut self.cons, &mut self.rates, &mut self.state_times, job, JobState::Reserved);
                 job.reserver_id = Some(conn_id);
+                job.session = self.conns.get(&conn_id).and_then(|c| c.session.clone());
                 job.deadline_at = Some(now + job.ttr);
                 if let Some((key, _)) = job.concurrency_key() {
                     self.cons.acquire(key, now);
@@ -2968,6 +2993,7 @@ impl ServerState {
         }
         Self::set_job_state(&mut self.cons, &mut self.rates, &mut self.state_times, job, state);
         job.reserver_id = None;
+        job.session = None;
         job.deadline_at = None;
         let pri = job.priority;
         if delay.is_zero() {
@@ -2998,6 +3024,7 @@ impl ServerState {
         Self::set_job_state(&mut self.cons, &mut self.rates, &mut self.state_times, job, JobState::Buried);
         job.buried_at = buried_at;
         job.reserver_id = None;
+        job.session = None;
         job.deadline_at = None;
         let pri = job.priority;
 
@@ -3788,6 +3815,7 @@ impl ServerState {
              current-jobs-delayed: {}\n\
              current-jobs-held: {}\n\
              current-jobs-buried: {}\n\
+             current-jobs-detached: {}\n\
              cmd-put: {}\n\
              cmd-put-batch: {}\n\
              cmd-peek: {}\n\
@@ -3817,6 +3845,7 @@ impl ServerState {
              cmd-pause-tube: {}\n\
              cmd-reserve-mode: {}\n\
              cmd-reserve-meta: {}\n\
+             cmd-session: {}\n\
              job-timeouts: {}\n\
              job-disconnects: {}\n\
              job-loss-buries: {}\n\
@@ -3835,6 +3864,7 @@ impl ServerState {
              current-workers: {}\n\
              current-waiting: {}\n\
              total-connections: {}\n\
+             current-sessions: {}\n\
              pid: {}\n\
              version: {}\n\
              rusage-utime: {}\n\
@@ -3890,6 +3920,7 @@ impl ServerState {
             delayed_ct,
             held_ct,
             self.stats.buried_ct,
+            self.detached_jobs(),
             self.stats.op_ct[OP_PUT],
             self.stats.op_ct[OP_PUT_BATCH],
             self.stats.op_ct[OP_PEEKJOB],
@@ -3919,6 +3950,7 @@ impl ServerState {
             self.stats.op_ct[OP_PAUSE_TUBE],
             self.stats.op_ct[OP_RESERVE_MODE],
             self.stats.op_ct[OP_RESERVE_META],
+            self.stats.op_ct[OP_SESSION],
             self.stats.timeout_ct,
             self.stats.disconnect_ct,
             self.stats.loss_bury_ct,
@@ -3934,11 +3966,12 @@ impl ServerState {
             MAX_DELETE_BATCH,
             self.stats.accounting_drift_events,
             self.tubes.len(),
-            self.conns.len(),
+            self.conns.values().filter(|c| !c.detached).count(),
             self.conns.values().filter(|c| c.is_producer()).count(),
             self.conns.values().filter(|c| c.is_worker()).count(),
             self.stats.waiting_ct,
             self.stats.total_connections,
+            self.sessions.len(),
             std::process::id(),
             Quoted(concat!("tuber ", env!("CARGO_PKG_VERSION"))),
             rusage_utime,
@@ -4530,11 +4563,16 @@ impl ServerState {
     }
 
     fn remove_waiter(&mut self, conn_id: u64) {
+        self.answer_waiter(conn_id, || Response::TimedOut);
+    }
+
+    /// End `conn_id`'s parked reserve, if it has one, with `resp`.
+    fn answer_waiter(&mut self, conn_id: u64, resp: impl Fn() -> Response) {
         let mut i = 0;
         while i < self.waiters.len() {
             if self.waiters[i].conn_id == conn_id {
                 let waiter = self.remove_waiter_at(i);
-                let _ = waiter.reply_tx.send(Response::TimedOut);
+                let _ = waiter.reply_tx.send(resp());
             } else {
                 i += 1;
             }
@@ -6014,7 +6052,10 @@ fn process_message(
             state.end_wait(msg.conn_id);
             ProcessResult::Continue
         }
-        EnginePayload::Disconnect => {
+        EnginePayload::Disconnect { quit } => {
+            if quit {
+                state.end_session(msg.conn_id);
+            }
             state.unregister_conn(msg.conn_id);
             ProcessResult::Continue
         }
@@ -6089,6 +6130,7 @@ async fn serve(
     // Grabbed before `state` moves into the engine task.
     let fd_budget_for_accept = Arc::clone(&state.fd_budget);
     let status = Arc::clone(&state.status);
+    state.restart_session_clocks();
     let (engine_tx, mut engine_rx) = mpsc::channel::<EngineMsg>(1024);
     status.serving(&engine_tx);
 
@@ -6892,6 +6934,7 @@ async fn handle_connection<R, W>(
     W: AsyncWrite + Unpin,
 {
     let conn_id = NEXT_CONN_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut quit = false;
 
     // Read raw bytes, not a String: beanstalkd's protocol is byte-oriented, so
     // a non-UTF-8 command line must be answered with UNKNOWN_COMMAND rather than
@@ -6983,6 +7026,7 @@ async fn handle_connection<R, W>(
 
         // Handle quit
         if matches!(cmd, Command::Quit) {
+            quit = true;
             break;
         }
 
@@ -7125,7 +7169,9 @@ async fn handle_connection<R, W>(
         };
         match reply {
             Ok(resp) => {
-                if send_response(&mut writer, &mut resp_buf, &resp).await.is_err() {
+                if send_response(&mut writer, &mut resp_buf, &resp).await.is_err()
+                    || matches!(resp, Response::SessionTaken)
+                {
                     break;
                 }
             }
@@ -7137,7 +7183,7 @@ async fn handle_connection<R, W>(
     let _ = engine_tx
         .send(EngineMsg {
             conn_id,
-            payload: EnginePayload::Disconnect,
+            payload: EnginePayload::Disconnect { quit },
         })
         .await;
 }
@@ -7146,6 +7192,7 @@ mod cons;
 mod losses;
 mod rates;
 mod schedules;
+mod sessions;
 mod status;
 mod tick;
 

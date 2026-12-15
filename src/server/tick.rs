@@ -80,7 +80,7 @@ impl ServerState {
         // every tick, which `reserve-batch` made the dominant cost.
         let conn_ids: Vec<u64> = self.conns.keys().cloned().collect();
         for conn_id in conn_ids {
-            let (expired_jobs, scanned_min): (Vec<u64>, Option<Instant>) = {
+            let (expired_jobs, scanned_min, detached): (Vec<u64>, Option<Instant>, bool) = {
                 let conn = match self.conns.get(&conn_id) {
                     Some(c) => c,
                     None => continue,
@@ -102,7 +102,13 @@ impl ServerState {
                         min = Some(min.map_or(deadline, |m: Instant| m.min(deadline)));
                     }
                 }
-                (expired, min)
+                (expired, min, conn.detached)
+            };
+            // With no connection to a job's session, its worker is gone.
+            let reason = if detached {
+                StateChangeReason::Disconnect
+            } else {
+                StateChangeReason::Timeout
             };
 
             // We walked the set, so re-establish the exact bound over whatever
@@ -113,7 +119,7 @@ impl ServerState {
 
             for job_id in expired_jobs {
                 self.unreserve(conn_id, job_id);
-                self.lose_job(job_id, StateChangeReason::Timeout);
+                self.lose_job(job_id, reason);
             }
         }
 
@@ -461,9 +467,16 @@ impl ServerState {
                         tube.stat.total_jobs_ct += 1;
                     }
                 }
-                JobState::Reserved => unreachable!(
-                    "WAL deserialization translates Reserved -> Ready before restore_jobs"
-                ),
+                // Only one in a session is: the replay put back the others.
+                JobState::Reserved => {
+                    self.restore_reservation(id);
+                    self.stats.reserved_ct += 1;
+                    self.stats.total_jobs_ct += 1;
+                    if let Some(tube) = self.tubes.get_mut(&*tube_name) {
+                        tube.stat.reserved_ct += 1;
+                        tube.stat.total_jobs_ct += 1;
+                    }
+                }
             }
 
             // Register idempotency key in tube index
@@ -488,6 +501,8 @@ impl ServerState {
                 self.add_group_wait(grp, after, id);
             }
         }
+
+        self.restart_session_clocks();
 
         // Rebuild each tube's buried FIFO oldest-bury-first.
         buried_pending.sort_unstable_by_key(|entry| (entry.0, entry.1));

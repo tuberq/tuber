@@ -1,4 +1,6 @@
+use crate::session::SessionId;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 use std::time::Instant;
 
 /// Connection type bitmask flags.
@@ -60,6 +62,16 @@ pub struct ConnState {
     /// A schedule sync this connection has begun and not yet committed or
     /// aborted. Dropped with the connection, which aborts it.
     pub schedule_sync: Option<crate::schedule::Staging>,
+    /// The session it started or resumed (`server::sessions`). Every job in
+    /// `reserved_jobs` then has it too ([`crate::job::Job::session`]).
+    pub session: Option<Arc<SessionId>>,
+    /// The connection has closed, and this holds its session's reservations
+    /// until another resumes it or they're all gone. It watches nothing, and
+    /// isn't counted as a connection.
+    pub detached: bool,
+    /// Another connection has taken this one's session: its next command is
+    /// answered `SESSION_TAKEN`, and it closes.
+    pub session_taken: bool,
 }
 
 impl ConnState {
@@ -76,9 +88,30 @@ impl ConnState {
             reserved_jobs: Vec::new(),
             min_deadline: None,
             schedule_sync: None,
+            session: None,
+            detached: false,
+            session_taken: false,
         };
         conn.watch("default", 1);
         conn
+    }
+
+    /// What's left of a connection in `session` once it has closed.
+    pub fn detached(
+        id: u64,
+        session: Arc<SessionId>,
+        reserved_jobs: Vec<u64>,
+        min_deadline: Option<Instant>,
+    ) -> Self {
+        let mut conn = ConnState::new(id);
+        conn.ignore("default");
+        ConnState {
+            reserved_jobs,
+            min_deadline,
+            session: Some(session),
+            detached: true,
+            ..conn
+        }
     }
 
     pub fn is_producer(&self) -> bool {
