@@ -25,8 +25,11 @@ command -v tuber-cli tuber
 the same way: the `-a`/`--addr` flag, else the first non-empty of `TUBER_URL`,
 `TUBER_ADDR`, `BEANSTALKD_URL`, else `localhost:11300`. The Ruby gem reads
 `TUBER_URL` too, so setting it once points every client on the box at the same
-server. Despite the name it takes a bare address, not a URL: `host:port`,
-`host` (port defaults to 11300), or `:port` (host defaults to localhost).
+server. An address is `host:port`, `host` (port defaults to 11300), `:port` (host
+defaults to localhost) or `unix:<path>`. tuber-cli and tuber-tui also take
+`http://host[:port][/path]` for a tuber with `--http-port`, and `https://` for
+one behind a TLS proxy; the path is `/tuber` unless given. The Ruby gem takes
+neither URL, and `tuber`'s own subcommands take only `http://`.
 
 ## tuber-cli basics
 
@@ -52,6 +55,8 @@ code says what kind of failure it was:
 | 4 | `TIMED_OUT`, `DEADLINE_SOON` | A reserve that got no job |
 | 5 | `DRAINING`, `OUT_OF_MEMORY`, `INTERNAL_ERROR`, `BAD_SCHEDULE`, … | Tuber refused it; `put-batch` with a job refused (on stdout, with where) |
 | 6 | `UNREACHABLE`, `NO_REPLY`, `PROTOCOL_ERROR` | No server, or no answer within 30s |
+| 6 | `NOT_UPGRADED` | An `http(s)://` address answered with an HTTP error; `message` has it. A 503 is worth retrying, a 401 or 403 isn't |
+| 6 | `WRONG_PORT` | tuber's queue port given as `http://`, or its HTTP port without; `message` says how to give it |
 
 ---
 

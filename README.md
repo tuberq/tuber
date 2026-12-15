@@ -682,8 +682,9 @@ TUBER_URL=unix:tmp/tuber.sock      # tuber put, work, stats, tubes, schedules
   can connect, where a port on loopback is open to every user on the machine.
 - **TCP only.** `-p` and `--tcp-keepalive` do nothing on a socket. `--metrics-port`
   is still a TCP port, on `127.0.0.1` unless `--metrics-listen` says otherwise.
-- **Clients.** The `tuber` commands connect to one, as can any beanstalkd client
-  that supports Unix sockets. tuber-cli, tuber-tui and the Ruby gem can't yet.
+- **Clients.** The `tuber` commands connect to one, as do tuber-cli and
+  tuber-tui from 0.28.1, the Ruby gem from 0.17.0, and any beanstalkd client
+  that supports Unix sockets.
 
 #### HTTP
 
@@ -727,10 +728,14 @@ off, as Caddy's `handle_path` does (`handle` doesn't):
 ```
 http://queue.example.com {
 	handle_path /client1/* {
-		reverse_proxy 127.0.0.1:8081   # tuber server --http-port 8081 ...
+		reverse_proxy 127.0.0.1:8081 {   # tuber server --http-port 8081 ...
+			stream_close_delay 30d   # see "Caddy reloads", below
+		}
 	}
 	handle_path /client2/* {
-		reverse_proxy 127.0.0.1:8082
+		reverse_proxy 127.0.0.1:8082 {
+			stream_close_delay 30d
+		}
 	}
 	respond 404
 }
@@ -750,8 +755,18 @@ curl http://queue.example.com/client1/status
   Unauthorized`; `tuber work` tries again after a `503`, as after any failed
   connection, but not after a `401` or `403`, or when it's given one port
   for the other: an `http://` address at the queue's port, or a plain one at
-  the HTTP port. tuber-cli, tuber-tui and the Ruby gem can't yet, and
-  beanstalkd clients never will: they keep the queue's port.
+  the HTTP port. tuber-cli and tuber-tui take the same addresses from 0.28.1,
+  and `https://` ones too. The Ruby gem can't yet, and beanstalkd clients never
+  will: they keep the queue's port.
+- **Give those clients the queue's port, not this one.** One that doesn't check
+  its replies can lose jobs here: the Ruby gem, up to 0.18.0, takes the `400`
+  for success, so a `put` returns as if it worked and the job is gone.
+- **Caddy reloads.** Reloading Caddy's config, even for another site, closes
+  every upgraded connection at once, so the jobs being worked on go back to the
+  queue and run twice. `stream_close_delay` keeps the connections open that long
+  after a reload, and then closes them just the same, so make it longer than
+  your workers stay connected: the time between deploys, say. Restarting Caddy
+  closes them whatever it's set to.
 - **Where.** It listens on `127.0.0.1`, whatever `-l` is, because it's for a
   proxy in front. Once tuber takes who a client is from that proxy's headers,
   anything that reached the port without going through the proxy could write
