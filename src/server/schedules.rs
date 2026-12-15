@@ -214,8 +214,8 @@ impl ServerState {
             return Response::NotFound;
         };
         let tz = e.line.spec.time_zone();
-        let time =
-            |t: Option<Timestamp>| t.map_or_else(|| "\"\"".to_string(), |t| format_time(t, &tz));
+        // Quoted, as Ruby's `YAML.load` refuses a reply with a bare time.
+        let time = |t: Option<Timestamp>| t.map_or_else(String::new, |t| format_time(t, &tz));
         let next2 = e.next_fire.and_then(|t| e.line.spec.next_after(t));
         let next3 = next2.and_then(|t| e.line.spec.next_after(t));
         let s = &e.stats;
@@ -254,11 +254,11 @@ impl ServerState {
             e.line.ttr,
             Quoted(&e.line.tags.to_string()),
             Quoted(&e.line.catchup.describe()),
-            time(Some(e.synced_at)),
-            time(e.next_fire),
-            time(next2),
-            time(next3),
-            time(e.last_fire),
+            Quoted(&time(Some(e.synced_at))),
+            Quoted(&time(e.next_fire)),
+            Quoted(&time(next2)),
+            Quoted(&time(next3)),
+            Quoted(&time(e.last_fire)),
             Quoted(s.last_result.as_deref().unwrap_or("")),
             s.fires(),
             s.inserted,

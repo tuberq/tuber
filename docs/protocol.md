@@ -819,8 +819,17 @@ Response: `PAUSED\r\n` or `NOT_FOUND\r\n`
 
 ### flush-tube \<tube\>\r\n
 
-Delete all jobs from a tube. An absent tube is treated as already-empty: the
-response is `FLUSHED 0`, not `NOT_FOUND`.
+Delete all of a tube's jobs, in any state. That includes:
+
+- **Reserved jobs.** The worker holding one isn't told, and gets `NOT_FOUND` for
+  its `delete`.
+- **`aft:` jobs** still waiting for their group.
+
+It also ends the tube's `idp:` cooldowns, so a put with any key inserts a new
+job. `<count>` is the jobs deleted, without the cooldowns.
+
+An absent tube is treated as already-empty: the response is `FLUSHED 0`, not
+`NOT_FOUND`.
 
 Response: `FLUSHED <count>\r\n`
 
