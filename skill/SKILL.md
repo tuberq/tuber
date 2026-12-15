@@ -542,7 +542,7 @@ list-reserved\r\n                     # OK <bytes>, then YAML, "- <id> key=value
 # Watch set and reserve strategy
 watch <tube> [weight]\r\n             # WATCHING <count>
 ignore <tube>\r\n                     # WATCHING <count> | NOT_IGNORED
-reserve-mode fifo|weighted|weighted-fair\r\n  # RESERVE_MODE <mode> (USING <mode> up to 0.31.0) | BAD_FORMAT
+reserve-mode fifo|weighted|weighted-fair\r\n  # RESERVE_MODE <mode> (USING <mode> up to 0.30.0) | BAD_FORMAT
 
 # The job's stats on every RESERVED line after this, so no stats-job call is
 # needed to learn its tube or how often it was tried. <bytes> is still the

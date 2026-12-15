@@ -1,27 +1,13 @@
 # Changes
 
-## Unreleased
-
-**Upgrading from 0.31.0: check anything that reads the names below**, which have changed in `stats-tube`, `stats-con` and `/metrics`: dashboards, alerts and scripts. Upgrade tuber-cli and tuber-tui first, to a version after 0.28.1; an older one shows 0 for them. The WAL (v10) and TOAST (v2) formats are unchanged.
-
-**One name for each thing.** Two counts went by different names in different places:
-
-| | Was | Is |
-|---|---|---|
-| `stats-tube` | `total-idp-dedups-<state>` | `total-deduped-<state>`, as in `stats-schedule` |
-| `/metrics` | `tuber_tube_idp_dedups_total` | `tuber_tube_deduped_total` |
-| `stats-con` | `running` | `reserved`, as in `stats-group` |
-| `/metrics` | `tuber_con_running_jobs` | `tuber_con_reserved_jobs` |
-
-**`reserve-mode` is answered `RESERVE_MODE <mode>`.** It was `USING <mode>`, which is what `use` is answered, so `USING weighted` read as a tube called `weighted`. A client that checks for `USING` needs to take either.
-
-**A tuber command sent without its argument is `BAD_FORMAT`.** A bare `flush-tube`, say, was answered `UNKNOWN_COMMAND`, which is how a client tells that a server is too old to have the command. So were `flush-buried`, `session`, `reserve-mode`, `reserve-meta`, `reserve-batch`, `delete-batch`, `stats-group`, `stats-idp`, `stats-con`, `stats-rate`, `schedule-begin` and `stats-schedule`. Beanstalkd's own commands answer as they did.
-
-**Every command has a counter in `stats`**, and in `/metrics` as `tuber_cmd_total`. 19 had none of their own, among them `flush-tube`, `flush-buried`, `con-set`, `rate-set`, `drain` and the schedule commands. `stats-group` was counted in `cmd-stats`; it's now in `cmd-stats-group`, so a server asked for groups' stats often will show a lower `cmd-stats`. [More](docs/statistics.md#command-counters).
-
 ## v0.31.0
 
-**Upgrading from 0.30.0: check anything that reads the times in `stats-schedule`**, which are now quoted (below). The Ruby gem up to 0.18.0 returns them from `schedules.stats` as Strings rather than Times. The WAL (v10) and TOAST (v2) formats are unchanged. An older v10 tuber started on this one's WAL skips the bury reasons, and puts back the jobs a session (below) kept reserved, as it does any reserved job.
+**Upgrading from 0.30.0: check two things.**
+
+- **Anything that reads the times in `stats-schedule`**, which are now quoted (below). The Ruby gem up to 0.18.0 returns them from `schedules.stats` as Strings rather than Times, so update it to 0.19.0 first.
+- **Anything that reads the names that changed** in `stats-tube`, `stats-con` and `/metrics` (below): dashboards, alerts and scripts. tuber-cli and tuber-tui up to 0.28.1 show 0 for them. In the Ruby gem, a key's `cons.stats(key).running` is now `.reserved`.
+
+The WAL (v10) and TOAST (v2) formats are unchanged. An older v10 tuber started on this one's WAL skips the bury reasons, and puts back the jobs a session (below) kept reserved, as it does any reserved job.
 
 **List a tube's buried jobs: `list-jobs <tube> buried`.** `peek-buried` shows one job, so finding which others had failed meant kicking or deleting it to see the next. This lists up to 1000 at a time, oldest first, each with when it was buried and the stats `reserve-meta` gives. `after=` takes a time: the last line's `buried-at` for the next page, or any other, for what was buried since a deploy. [More](docs/protocol.md#list-jobs-tube-buried-limitn-aftertime-reasonnamern).
 
@@ -35,11 +21,26 @@
 
 **`stats-job` has `buried-at` and `bury-reason`**, and `stats` has `max-list-jobs`.
 
-**A worker can keep its jobs when its connection drops, or tuber restarts** ([#53](https://github.com/tuberq/tuber/issues/53)). A reservation belongs to a connection, so when a proxy in front restarted, the network dropped or tuber was upgraded, every job being worked on went back to the queue and could run twice. A worker can now send `session <id>`, with a random ID of its own, before its first reserve. If its connection then drops, its jobs stay reserved, with their `con:` keys, until their TTR runs out, and the next connection to send the ID gets them; `list-reserved` says which they are. With `-b` that works over a restart too: the jobs come back reserved, and a worker that finished one while tuber was down can reconnect and delete it. `quit` gives them back at once, as before. A worker that sends no `session`, as beanstalkd clients, `tuber work` and the Ruby gem don't, sees no change. [More](README.md#sessions).
+**A worker can keep its jobs when its connection drops, or tuber restarts** ([#53](https://github.com/tuberq/tuber/issues/53)). A reservation belongs to a connection, so when a proxy in front restarted, the network dropped or tuber was upgraded, every job being worked on went back to the queue and could run twice. A worker can now send `session <id>`, with a random ID of its own, before its first reserve. If its connection then drops, its jobs stay reserved, with their `con:` keys, until their TTR runs out, and the next connection to send the ID gets them; `list-reserved` says which they are. With `-b` that works over a restart too: the jobs come back reserved, and a worker that finished one while tuber was down can reconnect and delete it. `quit` gives them back at once, as before. A worker that sends no `session`, as beanstalkd clients, `tuber work` and the Ruby gem up to 0.18.0 don't, sees no change. [More](README.md#sessions).
 
 `stats` has `current-sessions`, `cmd-session` and `current-jobs-detached`, the reserved jobs waiting for a worker to reconnect; `/metrics` has them as `tuber_sessions_current`, `tuber_cmd_total{cmd="session"}` and `tuber_jobs_detached`.
 
 **`stats-schedule` quotes its times** (`synced-at`, `next-fire`, `next-fire-2`, `next-fire-3` and `last-fire`), as `stats-job` does `buried-at`. Ruby's `YAML.load` refused the whole reply over a bare one.
+
+**One name for each thing.** Two counts went by different names in different places:
+
+| | Was | Is |
+|---|---|---|
+| `stats-tube` | `total-idp-dedups-<state>` | `total-deduped-<state>`, as in `stats-schedule` |
+| `/metrics` | `tuber_tube_idp_dedups_total` | `tuber_tube_deduped_total` |
+| `stats-con` | `running` | `reserved`, as in `stats-group` |
+| `/metrics` | `tuber_con_running_jobs` | `tuber_con_reserved_jobs` |
+
+**`reserve-mode` is answered `RESERVE_MODE <mode>`.** It was `USING <mode>`, which is what `use` is answered, so `USING weighted` read as a tube called `weighted`. A client that checks for `USING` needs to take either.
+
+**A tuber command sent without its argument is `BAD_FORMAT`.** A bare `flush-tube`, say, was answered `UNKNOWN_COMMAND`, which is how a client tells that a server is too old to have the command. So were `flush-buried`, `reserve-mode`, `reserve-meta`, `reserve-batch`, `delete-batch`, `stats-group`, `stats-idp`, `stats-con`, `stats-rate`, `schedule-begin` and `stats-schedule`. Beanstalkd's own commands answer as they did.
+
+**Every command has a counter in `stats`**, and in `/metrics` as `tuber_cmd_total`. 19 had none of their own, among them `flush-tube`, `flush-buried`, `con-set`, `rate-set`, `drain` and the schedule commands. `stats-group` was counted in `cmd-stats`; it's now in `cmd-stats-group`, so a server asked for groups' stats often will show a lower `cmd-stats`. [More](docs/statistics.md#command-counters).
 
 **The docs say what `flush-tube` deletes**: every job in the tube, reserved ones and `aft:` jobs waiting for their group included, and its `idp:` cooldowns. It always has. [More](docs/protocol.md#flush-tube-tubern).
 

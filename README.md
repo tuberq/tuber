@@ -117,7 +117,7 @@ A worker's connection can close while the worker is still running: the network d
 
 A worker that sends `session <id>` first, with a random ID of its own, keeps them. They stay reserved, with their [`con:` keys](#concurrency-keys), until their TTR runs out, and the worker reconnects with the same ID and carries on. With `-b` that works over a restart of tuber too, so upgrading it doesn't run jobs twice: a worker that finished its job while tuber was down reconnects and deletes it.
 
-The cost is that tuber can't tell a killed worker from one that's reconnecting, so a killed one's jobs wait out their TTR rather than going back at once. A worker that stops by itself sends `quit`, and they go back then. A worker that sends no `session` gets what beanstalkd does, as `tuber work` and the Ruby gem do for now. [The details](docs/protocol.md#session-idrn).
+The cost is that tuber can't tell a killed worker from one that's reconnecting, so a killed one's jobs wait out their TTR rather than going back at once. A worker that stops by itself sends `quit`, and they go back then. A worker that sends no `session` gets what beanstalkd does, as `tuber work` and the Ruby gem up to 0.18.0 do. [The details](docs/protocol.md#session-idrn).
 
 ### Operations
 
@@ -764,8 +764,8 @@ curl http://queue.example.com/client1/status
   connection, but not after a `401` or `403`, or when it's given one port
   for the other: an `http://` address at the queue's port, or a plain one at
   the HTTP port. tuber-cli and tuber-tui take the same addresses from 0.28.1,
-  and `https://` ones too. The Ruby gem can't yet, and beanstalkd clients never
-  will: they keep the queue's port.
+  and the Ruby gem from 0.19.0, and `https://` ones too. Beanstalkd clients
+  never will: they keep the queue's port.
 - **Give those clients the queue's port, not this one.** One that doesn't check
   its replies can lose jobs here: the Ruby gem, up to 0.18.0, takes the `400`
   for success, so a `put` returns as if it worked and the job is gone.
