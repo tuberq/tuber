@@ -2613,7 +2613,7 @@ impl ServerState {
         if let Some(conn) = self.conns.get_mut(&conn_id) {
             conn.reserve_mode = reserve_mode;
         }
-        Response::Using(mode.to_string())
+        Response::ReserveMode(mode.to_string())
     }
 
     fn cmd_reserve_batch(&mut self, conn_id: u64, count: u32, timeout: Option<u32>) -> Response {
@@ -3738,11 +3738,11 @@ impl ServerState {
              queue-time-min: {:.6}\n\
              queue-time-max: {:.6}\n\
              queue-time-samples: {}\n\
-             total-idp-dedups-ready: {}\n\
-             total-idp-dedups-reserved: {}\n\
-             total-idp-dedups-delayed: {}\n\
-             total-idp-dedups-buried: {}\n\
-             total-idp-dedups-deleted: {}\n",
+             total-deduped-ready: {}\n\
+             total-deduped-reserved: {}\n\
+             total-deduped-delayed: {}\n\
+             total-deduped-buried: {}\n\
+             total-deduped-deleted: {}\n",
             Quoted(&tube.name),
             tube.stat.urgent_ct,
             tube.ready.len(),

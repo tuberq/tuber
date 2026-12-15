@@ -596,7 +596,7 @@ Running the same cron on multiple hosts? Idempotency keys prevent duplicate work
 tuber put -i "nightly-report:86400" "./generate-report.sh"
 ```
 
-If the original job is buried, every later put dedups against it and nothing runs until it is kicked. `tuber put` warns on stderr when that happens (so cron mails it), and `tuber_tube_idp_dedups_total{state="buried"}` counts it.
+If the original job is buried, every later put dedups against it and nothing runs until it is kicked. `tuber put` warns on stderr when that happens (so cron mails it), and `tuber_tube_deduped_total{state="buried"}` counts it.
 
 If the crontab only exists to put jobs, tuber can run the schedule itself — see [Recurring Schedules](#recurring-schedules).
 

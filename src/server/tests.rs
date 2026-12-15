@@ -271,7 +271,7 @@ fn test_reserve_mode_weighted() {
         },
         None,
     );
-    assert!(matches!(resp, Response::Using(m) if m == "weighted"));
+    assert!(matches!(resp, Response::ReserveMode(m) if m == "weighted"));
 
     let resp = s.handle_command(
         c,
@@ -280,7 +280,7 @@ fn test_reserve_mode_weighted() {
         },
         None,
     );
-    assert!(matches!(resp, Response::Using(m) if m == "fifo"));
+    assert!(matches!(resp, Response::ReserveMode(m) if m == "fifo"));
 
     let resp = s.handle_command(
         c,
@@ -304,7 +304,7 @@ fn test_reserve_mode_weighted_fair() {
         },
         None,
     );
-    assert!(matches!(resp, Response::Using(m) if m == "weighted-fair"));
+    assert!(matches!(resp, Response::ReserveMode(m) if m == "weighted-fair"));
 
     // Switch back to fifo
     let resp = s.handle_command(
@@ -314,7 +314,7 @@ fn test_reserve_mode_weighted_fair() {
         },
         None,
     );
-    assert!(matches!(resp, Response::Using(m) if m == "fifo"));
+    assert!(matches!(resp, Response::ReserveMode(m) if m == "fifo"));
 }
 
 /// Workers hold `n` of `tube`'s jobs for `secs` each.

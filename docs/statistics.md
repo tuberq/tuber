@@ -189,11 +189,11 @@ A `put` whose `idp:` key matches a job already in the tube creates nothing and r
 
 | Field | Description |
 |---|---|
-| `total-idp-dedups-ready` | Dedups against a ready job |
-| `total-idp-dedups-reserved` | Dedups against a reserved job |
-| `total-idp-dedups-delayed` | Dedups against a delayed job |
-| `total-idp-dedups-buried` | Dedups against a buried job |
-| `total-idp-dedups-deleted` | Dedups against a cooldown tombstone (`idp:<key>:<ttl>`, job already deleted) |
+| `total-deduped-ready` | Dedups against a ready job |
+| `total-deduped-reserved` | Dedups against a reserved job |
+| `total-deduped-delayed` | Dedups against a delayed job |
+| `total-deduped-buried` | Dedups against a buried job |
+| `total-deduped-deleted` | Dedups against a cooldown tombstone (`idp:<key>:<ttl>`, job already deleted) |
 
 ### Times
 
@@ -437,7 +437,7 @@ or reserved jobs. Times are in milliseconds, as `con-set` takes them.
 | `limit-set` | `true` if the limit comes from `con-set`, `false` if from the jobs |
 | `interval` | The `con-set` interval (0 if none) |
 | `interval-left` | Until the interval lets another job start (0 if it can now) |
-| `running` | The key's reserved jobs |
+| `reserved` | The key's reserved jobs |
 | `ready` | The key's ready jobs, in any tube |
 
 ## Rate Key Stats (`stats-rate <key>`)
@@ -547,7 +547,7 @@ Each has a `tube` label:
 | `tuber_tube_time_ready_seconds{tube="..."}` | Histogram: how long jobs were ready before a worker reserved them |
 | `tuber_tube_time_reserved_seconds{tube="..."}` | Histogram: how long workers held jobs, however it ended |
 | `tuber_tube_queue_time_ewma{tube="..."}` | Queue time EWMA |
-| `tuber_tube_idp_dedups_total{tube="...",state="..."}` | `idp:` dedups by state of the job matched (`ready`, `reserved`, `delayed`, `buried`, `deleted`). Alert on `state="buried"` rising |
+| `tuber_tube_deduped_total{tube="...",state="..."}` | `idp:` dedups by state of the job matched (`ready`, `reserved`, `delayed`, `buried`, `deleted`). Alert on `state="buried"` rising |
 
 ### Per-key metrics
 
@@ -558,7 +558,7 @@ named only by jobs are left out, since there may be one per user:
 |---|---|
 | `tuber_con_limit{key="..."}` | The limit in force |
 | `tuber_con_interval_seconds{key="..."}` | The interval between starts (0 for none) |
-| `tuber_con_running_jobs{key="..."}` | Reserved jobs |
+| `tuber_con_reserved_jobs{key="..."}` | Reserved jobs |
 | `tuber_con_ready_jobs{key="..."}` | Ready jobs |
 
 For each `rate:` key with an interval (`list-rates`), likewise:

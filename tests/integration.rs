@@ -567,7 +567,7 @@ async fn test_reserve_mode_fifo() {
     let srv = TestServer::start().await;
     let mut c = srv.connect().await;
     c.mustsend("reserve-mode fifo\r\n").await;
-    c.ckresp("USING fifo\r\n").await;
+    c.ckresp("RESERVE_MODE fifo\r\n").await;
 }
 
 #[tokio::test]
@@ -575,7 +575,7 @@ async fn test_reserve_mode_weighted() {
     let srv = TestServer::start().await;
     let mut c = srv.connect().await;
     c.mustsend("reserve-mode weighted\r\n").await;
-    c.ckresp("USING weighted\r\n").await;
+    c.ckresp("RESERVE_MODE weighted\r\n").await;
 }
 
 #[tokio::test]
@@ -1328,7 +1328,7 @@ async fn test_weighted_reserve_empty() {
     let srv = TestServer::start().await;
     let mut c = srv.connect().await;
     c.mustsend("reserve-mode weighted\r\n").await;
-    c.ckresp("USING weighted\r\n").await;
+    c.ckresp("RESERVE_MODE weighted\r\n").await;
 
     c.mustsend("watch empty 1\r\n").await;
     c.ckresp("WATCHING 2\r\n").await;
@@ -1349,7 +1349,7 @@ async fn test_weighted_reserve_distribution() {
     let srv = TestServer::start().await;
     let mut c = srv.connect().await;
     c.mustsend("reserve-mode weighted\r\n").await;
-    c.ckresp("USING weighted\r\n").await;
+    c.ckresp("RESERVE_MODE weighted\r\n").await;
 
     c.mustsend("use high\r\n").await;
     c.ckresp("USING high\r\n").await;
@@ -2161,11 +2161,11 @@ async fn test_idempotency_dedups_counted_by_state() {
     c.mustsend("stats-tube default\r\n").await;
     let body = c.read_ok_body().await;
     for line in [
-        "total-idp-dedups-ready: 1\n",
-        "total-idp-dedups-reserved: 0\n",
-        "total-idp-dedups-delayed: 0\n",
-        "total-idp-dedups-buried: 2\n",
-        "total-idp-dedups-deleted: 1\n",
+        "total-deduped-ready: 1\n",
+        "total-deduped-reserved: 0\n",
+        "total-deduped-delayed: 0\n",
+        "total-deduped-buried: 2\n",
+        "total-deduped-deleted: 1\n",
     ] {
         assert!(body.contains(line), "missing {line:?} in: {body}");
     }
@@ -3616,10 +3616,10 @@ async fn test_reserve_mode_switch() {
 
     // Start in FIFO (default), switch to weighted, switch back
     c.mustsend("reserve-mode weighted\r\n").await;
-    c.ckresp("USING weighted\r\n").await;
+    c.ckresp("RESERVE_MODE weighted\r\n").await;
 
     c.mustsend("reserve-mode fifo\r\n").await;
-    c.ckresp("USING fifo\r\n").await;
+    c.ckresp("RESERVE_MODE fifo\r\n").await;
 
     // Put a job and verify FIFO reserve still works
     c.put_and_reserve(0, 0, 60, "a").await;
@@ -7307,8 +7307,8 @@ async fn test_metrics_exposition_format() {
         "tuber_tube_time_ready_seconds_bucket{tube=\"mtube\",le=\"+Inf\"} 0\n",
         "tuber_tube_time_reserved_seconds_sum{tube=\"mtube\"} 0.000000\n",
         "tuber_tube_time_reserved_seconds_count{tube=\"mtube\"} 0\n",
-        "tuber_tube_idp_dedups_total{tube=\"mtube\",state=\"ready\"} 1",
-        "tuber_tube_idp_dedups_total{tube=\"mtube\",state=\"buried\"} 0",
+        "tuber_tube_deduped_total{tube=\"mtube\",state=\"ready\"} 1",
+        "tuber_tube_deduped_total{tube=\"mtube\",state=\"buried\"} 0",
     ] {
         assert!(body.contains(series), "missing {series}: {body}");
     }

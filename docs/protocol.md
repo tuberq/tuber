@@ -318,7 +318,8 @@ Response: `WATCHING <count>\r\n` or `NOT_IGNORED\r\n`
 
 Set reserve mode to `fifo` (the default), `weighted` or `weighted-fair`.
 
-Response: `USING <mode>\r\n` or `BAD_FORMAT\r\n`
+Response: `RESERVE_MODE <mode>\r\n` (`USING <mode>\r\n` up to 0.31.0) or
+`BAD_FORMAT\r\n`
 
 ### session \<id\>\r\n
 

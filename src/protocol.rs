@@ -243,6 +243,8 @@ pub enum Response {
     Watching(usize),
     NotIgnored,
     ReservedBatch(Vec<ReservedJob>),
+    /// Reply to `reserve-mode`: `RESERVE_MODE <mode>`.
+    ReserveMode(String),
     /// Reply to `reserve-meta`: `RESERVE_META on` or `RESERVE_META off`.
     ReserveMeta(bool),
     /// Reply to `session`: `SESSION resumed` if tuber knew it, or
@@ -342,6 +344,9 @@ impl Response {
                     buf.extend_from_slice(&job.body);
                     buf.extend_from_slice(b"\r\n");
                 }
+            }
+            Response::ReserveMode(mode) => {
+                let _ = write!(buf, "RESERVE_MODE {mode}\r\n");
             }
             Response::ReserveMeta(on) => {
                 let _ = write!(buf, "RESERVE_META {}\r\n", if *on { "on" } else { "off" });
@@ -2219,6 +2224,10 @@ mod tests {
         assert_eq!(
             resp.serialize(),
             b"RESERVED_BATCH 2\r\nRESERVED 1 5 tube=a\r\nhello\r\nRESERVED 2 5 tube=b\r\nworld\r\n"
+        );
+        assert_eq!(
+            Response::ReserveMode("weighted".to_string()).serialize(),
+            b"RESERVE_MODE weighted\r\n"
         );
         assert_eq!(
             Response::ReserveMeta(true).serialize(),
