@@ -414,7 +414,7 @@ impl ServerState {
             let pri = job.priority;
             let deadline_at = job.deadline_at;
             let delay = job.delay;
-            let buried_at = job.buried_at;
+            let buried_at = job.bury.as_ref().map_or(0, |b| b.at);
             let idempotency_key = job.idempotency_key().cloned();
             let group = job.group().cloned();
             let waits_on = job

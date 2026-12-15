@@ -1,5 +1,7 @@
 use std::time::Duration;
 
+use jiff::Timestamp;
+
 use crate::con::{self, ConSet, Expect, Setting};
 use crate::job::{JobExt, MAX_TUBE_NAME_LEN};
 use crate::rate::RateSet;
@@ -51,6 +53,7 @@ pub enum Command {
     Bury {
         id: u64,
         pri: u32,
+        reason: Option<Box<str>>,
     },
     Touch {
         id: u64,
@@ -97,6 +100,13 @@ pub enum Command {
     FlushTube {
         tube: String,
     },
+    /// Kick a tube's oldest buried jobs, and never its delayed ones.
+    KickBuried {
+        tube: String,
+        bound: u32,
+        /// Kick only those buried for this.
+        reason: Option<Box<str>>,
+    },
     FlushBuried {
         tube: String,
     },
@@ -140,6 +150,8 @@ pub enum Command {
         key: String,
     },
     ListRates,
+    ListJobs(ListJobs),
+    ListReserved,
     Drain,
     Undrain,
     /// Start staging a replacement set of schedule entries for `owner`.
@@ -164,6 +176,20 @@ pub enum Command {
         name: String,
     },
     Quit,
+}
+
+/// `list-jobs <tube> buried [limit=..] [after=..] [reason=..]`: a page of a
+/// tube's buried jobs, oldest bury first.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ListJobs {
+    pub tube: String,
+    /// The most to list, up to [`MAX_LIST_JOBS`].
+    pub limit: usize,
+    /// List those buried after this, in nanoseconds since the epoch, as
+    /// `Bury::at` is. 0 for all.
+    pub after: u64,
+    /// List only those buried for this.
+    pub reason: Option<Box<str>>,
 }
 
 /// One job of a `put-batch` frame: what a `put` line and its body give.
@@ -521,6 +547,12 @@ pub fn parse_command(line: &str) -> Result<Command, Response> {
         parse_rate_set(rest)
     } else if line == "list-rates" {
         Ok(Command::ListRates)
+    } else if let Some(rest) = line.strip_prefix("list-jobs")
+        && matches!(rest.as_bytes().first(), None | Some(b' '))
+    {
+        parse_list_jobs(rest)
+    } else if line == "list-reserved" {
+        Ok(Command::ListReserved)
     } else if line == "stats" {
         Ok(Command::Stats)
     } else if let Some(rest) = line.strip_prefix("use ") {
@@ -543,6 +575,10 @@ pub fn parse_command(line: &str) -> Result<Command, Response> {
         parse_pause_tube(rest)
     } else if let Some(rest) = line.strip_prefix("flush-tube ") {
         parse_flush_tube(rest)
+    } else if line == "kick-buried" {
+        Err(Response::BadFormat)
+    } else if let Some(rest) = line.strip_prefix("kick-buried ") {
+        parse_kick_buried(rest)
     } else if let Some(rest) = line.strip_prefix("flush-buried ") {
         parse_flush_buried(rest)
     } else if let Some(rest) = line.strip_prefix("schedule-begin ") {
@@ -1059,12 +1095,35 @@ fn parse_release(rest: &str) -> Result<Command, Response> {
 
 fn parse_bury(rest: &str) -> Result<Command, Response> {
     let parts: Vec<&str> = rest.split_whitespace().collect();
-    if parts.len() != 2 {
-        return Err(Response::BadFormat);
+    let (id, pri, reason) = match parts[..] {
+        [id, pri] => (id, pri, None),
+        [id, pri, reason] => (id, pri, Some(parse_reason_option(reason)?)),
+        _ => return Err(Response::BadFormat),
+    };
+    let id = id.parse::<u64>().map_err(|_| Response::BadFormat)?;
+    let pri = pri.parse::<u32>().map_err(|_| Response::BadFormat)?;
+    Ok(Command::Bury { id, pri, reason })
+}
+
+/// `reason=<name>`, where it's the only option a command has.
+fn parse_reason_option(part: &str) -> Result<Box<str>, Response> {
+    parse_reason(part.strip_prefix("reason=").ok_or(Response::BadFormat)?)
+}
+
+/// Why a job was buried: a name, as a key is, that can also hold colons, so
+/// an exception's class fits (`Net::ReadTimeout`). It can't end in one: a
+/// YAML reader would take a `list-jobs` line with `bury-reason=Foo: ` in it
+/// for a map.
+fn parse_reason(v: &str) -> Result<Box<str>, Response> {
+    let ok = (1..=MAX_TUBE_NAME_LEN).contains(&v.len())
+        && v.bytes().all(|b| is_valid_name_byte(b) || b == b':')
+        && !v.starts_with('-')
+        && !v.ends_with(':');
+    if ok {
+        Ok(v.into())
+    } else {
+        Err(Response::BadFormat)
     }
-    let id = parts[0].parse::<u64>().map_err(|_| Response::BadFormat)?;
-    let pri = parts[1].parse::<u32>().map_err(|_| Response::BadFormat)?;
-    Ok(Command::Bury { id, pri })
 }
 
 fn parse_use(rest: &str) -> Result<Command, Response> {
@@ -1236,6 +1295,49 @@ fn parse_rate_set(rest: &str) -> Result<Command, Response> {
     }))
 }
 
+/// Most jobs one `list-jobs` can list. The engine writes the reply in one
+/// step, so this bounds how long the other connections wait: see
+/// docs/batch-limits.md.
+pub const MAX_LIST_JOBS: usize = 1000;
+
+/// `list-jobs`' arguments: a tube, the state to list, then `name=value`
+/// fields, each at most once. The state has to be given, though `buried` is
+/// the only one yet, so that another can be added.
+fn parse_list_jobs(rest: &str) -> Result<Command, Response> {
+    let mut parts = rest.split_whitespace();
+    let tube = parts.next().ok_or(Response::BadFormat)?;
+    if !is_valid_tube_name(tube) || parts.next() != Some("buried") {
+        return Err(Response::BadFormat);
+    }
+    let (mut limit, mut after, mut reason) = (None, None, None);
+    for part in parts {
+        let (name, value) = part.split_once('=').ok_or(Response::BadFormat)?;
+        match name {
+            "limit" => once(&mut limit, parse_uint(value)?)?,
+            "after" => once(&mut after, parse_time(value)?)?,
+            "reason" => once(&mut reason, parse_reason(value)?)?,
+            _ => return Err(Response::BadFormat),
+        }
+    }
+    let limit = limit.unwrap_or(MAX_LIST_JOBS);
+    if limit == 0 || limit > MAX_LIST_JOBS {
+        return Err(Response::BadFormat);
+    }
+    Ok(Command::ListJobs(ListJobs {
+        tube: tube.to_string(),
+        limit,
+        after: after.unwrap_or(0),
+        reason,
+    }))
+}
+
+/// An RFC 3339 time, in any zone, as nanoseconds since the epoch. One that a
+/// `u64` can't hold, before 1970 or after 2554, is the nearest it can.
+fn parse_time(v: &str) -> Result<u64, Response> {
+    let time: Timestamp = v.parse().map_err(|_| Response::BadFormat)?;
+    Ok(u64::try_from(time.as_nanosecond().max(0)).unwrap_or(u64::MAX))
+}
+
 fn parse_flush_tube(rest: &str) -> Result<Command, Response> {
     let name = rest;
     if !is_valid_tube_name(name) {
@@ -1243,6 +1345,23 @@ fn parse_flush_tube(rest: &str) -> Result<Command, Response> {
     }
     Ok(Command::FlushTube {
         tube: name.to_string(),
+    })
+}
+
+fn parse_kick_buried(rest: &str) -> Result<Command, Response> {
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    let (tube, bound, reason) = match parts[..] {
+        [tube, bound] => (tube, bound, None),
+        [tube, bound, reason] => (tube, bound, Some(parse_reason_option(reason)?)),
+        _ => return Err(Response::BadFormat),
+    };
+    if !is_valid_tube_name(tube) {
+        return Err(Response::BadFormat);
+    }
+    Ok(Command::KickBuried {
+        tube: tube.to_string(),
+        bound: parse_uint(bound)?,
+        reason,
     })
 }
 
@@ -1422,8 +1541,45 @@ mod tests {
     fn test_parse_bury() {
         assert_eq!(
             parse_command("bury 123 0").unwrap(),
-            Command::Bury { id: 123, pri: 0 }
+            Command::Bury {
+                id: 123,
+                pri: 0,
+                reason: None
+            }
         );
+        assert_eq!(
+            parse_command("bury 123 0 reason=Net::ReadTimeout").unwrap(),
+            Command::Bury {
+                id: 123,
+                pri: 0,
+                reason: Some("Net::ReadTimeout".into())
+            }
+        );
+    }
+
+    #[test]
+    fn test_parse_list_jobs() {
+        let list = |limit, after, reason: Option<&str>| {
+            Ok(Command::ListJobs(ListJobs {
+                tube: "q".into(),
+                limit,
+                after,
+                reason: reason.map(Into::into),
+            }))
+        };
+        assert_eq!(parse_command("list-jobs q buried"), list(1000, 0, None));
+        // In any order, and the time in any zone, to the nanosecond.
+        let line =
+            "list-jobs q buried reason=KeyError after=1970-01-01T01:00:01.000000002+01:00 limit=5";
+        assert_eq!(
+            parse_command(line),
+            list(5, 1_000_000_002, Some("KeyError"))
+        );
+        // A time too early or late to have been a bury is still a time.
+        let line = "list-jobs q buried after=1969-07-20T20:17:40Z";
+        assert_eq!(parse_command(line), list(1000, 0, None));
+        let line = "list-jobs q buried after=9999-01-01T00:00:00Z";
+        assert_eq!(parse_command(line), list(1000, u64::MAX, None));
     }
 
     #[test]
@@ -1501,6 +1657,27 @@ mod tests {
         assert_eq!(
             parse_command("kick 10").unwrap(),
             Command::Kick { bound: 10 }
+        );
+    }
+
+    #[test]
+    fn test_parse_kick_buried() {
+        let kick = |bound, reason: Option<&str>| {
+            Ok(Command::KickBuried {
+                tube: "q".into(),
+                bound,
+                reason: reason.map(Into::into),
+            })
+        };
+        assert_eq!(parse_command("kick-buried q 10"), kick(10, None));
+        assert_eq!(
+            parse_command("kick-buried q 10 reason=Net::ReadTimeout"),
+            kick(10, Some("Net::ReadTimeout"))
+        );
+        // `kick` takes no reason: beanstalkd ignores one, and kicks any job.
+        assert_eq!(
+            parse_command("kick 10 reason=KeyError"),
+            Err(Response::BadFormat)
         );
     }
 

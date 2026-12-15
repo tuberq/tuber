@@ -125,7 +125,7 @@ fn test_bury_and_kick() {
         _ => panic!("expected Reserved"),
     };
 
-    let resp = s.handle_command(c, Command::Bury { id, pri: 0 }, None);
+    let resp = s.handle_command(c, Command::Bury { id, pri: 0, reason: None }, None);
     assert!(matches!(resp, Response::Buried));
 
     let resp = s.handle_command(c, Command::Kick { bound: 1 }, None);
@@ -504,7 +504,7 @@ fn test_kick_job_buried() {
 
     s.handle_command(c, put_cmd(0, 0, 10, 1), Some(b"x".to_vec()));
     s.handle_command(c, Command::Reserve, None);
-    s.handle_command(c, Command::Bury { id: 1, pri: 0 }, None);
+    s.handle_command(c, Command::Bury { id: 1, pri: 0, reason: None }, None);
 
     let resp = s.handle_command(c, Command::KickJob { id: 1 }, None);
     assert!(matches!(resp, Response::KickedOne));
@@ -803,7 +803,7 @@ fn a_buried_job_does_not_hold_its_con_key_to_its_limit() {
         Response::Reserved { id: 1, .. }
     ));
     assert_eq!(
-        s.handle_command(c1, Command::Bury { id: 1, pri: 0 }, None),
+        s.handle_command(c1, Command::Bury { id: 1, pri: 0, reason: None }, None),
         Response::Buried
     );
 
@@ -1252,6 +1252,7 @@ fn test_find_best_unblocked_matches_brute_force_under_random_ops() {
                             Command::Bury {
                                 id,
                                 pri: next(4) as u32,
+                                reason: None,
                             },
                             None,
                         );
@@ -1659,7 +1660,7 @@ fn stats_idp_finds_a_live_job_in_its_tube() {
     assert_eq!(stats_idp(&mut s, c, "default", "k"), want("ready"));
     s.handle_command(c, Command::ReserveJob { id: 1 }, None);
     assert_eq!(stats_idp(&mut s, c, "default", "k"), want("reserved"));
-    s.handle_command(c, Command::Bury { id: 1, pri: 0 }, None);
+    s.handle_command(c, Command::Bury { id: 1, pri: 0, reason: None }, None);
     assert_eq!(stats_idp(&mut s, c, "default", "k"), want("buried"));
 
     // A key is its tube's alone, and asking isn't a dedup.
@@ -1792,7 +1793,7 @@ fn bury_idp(s: &mut ServerState, c: u64, key: &str) -> u64 {
         panic!("put {key}")
     };
     s.handle_command(c, Command::ReserveJob { id }, None);
-    let resp = s.handle_command(c, Command::Bury { id, pri: 0 }, None);
+    let resp = s.handle_command(c, Command::Bury { id, pri: 0, reason: None }, None);
     assert_eq!(resp, Response::Buried);
     id
 }
@@ -1979,7 +1980,7 @@ fn test_idempotency_dedup_returns_buried_state() {
 
     // Reserve and bury
     s.handle_command(c, Command::Reserve, None);
-    s.handle_command(c, Command::Bury { id: 1, pri: 0 }, None);
+    s.handle_command(c, Command::Bury { id: 1, pri: 0, reason: None }, None);
 
     // Duplicate put returns InsertedDup with BURIED state
     let resp = s.handle_command(c, cmd, Some(b"world".to_vec()));
@@ -2194,7 +2195,7 @@ fn test_idempotency_priority_upgrade_buried() {
     s.handle_command(c, cmd1, Some(b"hello".to_vec()));
     let reserve = Command::ReserveWithTimeout { timeout: 0 };
     s.handle_command(c, reserve, None);
-    let bury = Command::Bury { id: 1, pri: 100 };
+    let bury = Command::Bury { id: 1, pri: 100, reason: None };
     s.handle_command(c, bury, None);
 
     // Duplicate put at pri 20 — should upgrade buried job
@@ -2421,7 +2422,7 @@ fn list_groups_lists_the_unfinished_ones() {
 
     // A buried job keeps its group unfinished.
     s.handle_command(c, Command::ReserveJob { id: b }, None);
-    let resp = s.handle_command(c, Command::Bury { id: b, pri: 0 }, None);
+    let resp = s.handle_command(c, Command::Bury { id: b, pri: 0, reason: None }, None);
     assert_eq!(resp, Response::Buried);
     assert_eq!(list_groups(&mut s, c), ["a", "b"]);
 
@@ -2585,7 +2586,7 @@ fn test_stats_group_buried() {
 
     // Reserve and bury
     s.handle_command(c, Command::Reserve, None);
-    s.handle_command(c, Command::Bury { id: 1, pri: 0 }, None);
+    s.handle_command(c, Command::Bury { id: 1, pri: 0, reason: None }, None);
 
     let resp = s.cmd_stats_group("g1");
     match resp {
@@ -2802,7 +2803,7 @@ fn test_memory_accounting_bury_kick_is_neutral() {
         Response::Reserved { id, .. } => id,
         _ => panic!("expected Reserved"),
     };
-    s.handle_command(c, Command::Bury { id, pri: 0 }, None);
+    s.handle_command(c, Command::Bury { id, pri: 0, reason: None }, None);
     assert_eq!(s.total_job_bytes, baseline);
 
     s.handle_command(c, Command::Kick { bound: 1 }, None);
@@ -3207,7 +3208,7 @@ fn test_memory_accounting_churn_returns_to_zero() {
     // Reserve+bury+kick a batch — net zero.
     for _ in 0..50 {
         if let Response::Reserved { id, .. } = s.handle_command(c, Command::Reserve, None) {
-            s.handle_command(c, Command::Bury { id, pri: 0 }, None);
+            s.handle_command(c, Command::Bury { id, pri: 0, reason: None }, None);
         }
     }
     s.handle_command(c, Command::Kick { bound: 100 }, None);
@@ -4063,7 +4064,7 @@ fn no_parked_worker_could_take_a_job_after_any_command_under_random_ops() {
                 }
                 70..=74 if free => {
                     if let Some(id) = pick(&mut next) {
-                        s.handle_command(w, Command::Bury { id, pri: 0 }, None);
+                        s.handle_command(w, Command::Bury { id, pri: 0, reason: None }, None);
                     }
                 }
                 75..=79 => {
@@ -4317,7 +4318,7 @@ fn a_release_bury_or_kick_starts_a_job_s_losses_again() {
                 delay: 0,
             },
         ],
-        vec![reserve(), Command::Bury { id, pri: 0 }],
+        vec![reserve(), Command::Bury { id, pri: 0, reason: None }],
         vec![Command::KickJob { id }],
         vec![Command::Kick { bound: 1 }],
     ] {
@@ -4763,7 +4764,7 @@ fn schedule_fire_records_dedups_and_buried_streak() {
     // The job buries; every fire after that queues nothing.
     s.handle_command(c, Command::Watch { tube: "jobs".into(), weight: 1 }, None);
     assert!(matches!(s.handle_command(c, Command::Reserve, None), Response::Reserved { id: 1, .. }));
-    assert_eq!(s.handle_command(c, Command::Bury { id: 1, pri: 0 }, None), Response::Buried);
+    assert_eq!(s.handle_command(c, Command::Bury { id: 1, pri: 0, reason: None }, None), Response::Buried);
     s.fire_due_schedules(t + mins(2));
     s.fire_due_schedules(t + mins(3));
     let st = &s.schedules.get("app", "rollup").unwrap().stats;
@@ -4795,7 +4796,7 @@ fn a_full_memory_budget_does_not_hide_a_schedule_s_buried_job() {
         Response::Reserved { id: 1, .. }
     ));
     assert_eq!(
-        s.handle_command(c, Command::Bury { id: 1, pri: 0 }, None),
+        s.handle_command(c, Command::Bury { id: 1, pri: 0, reason: None }, None),
         Response::Buried
     );
 
@@ -5487,7 +5488,7 @@ fn a_burst_of_jobs_does_not_leave_its_bookkeeping_behind() {
         let Response::Reserved { id, .. } = s.handle_command(c, Command::Reserve, None) else {
             panic!("expected a reserve");
         };
-        s.handle_command(c, Command::Bury { id, pri: 0 }, None);
+        s.handle_command(c, Command::Bury { id, pri: 0, reason: None }, None);
     }
     // Kick them back rather than delete them in the job table's order: a
     // delete searches the buried list for its job, from the front.
@@ -5603,7 +5604,7 @@ fn clear_buried_from_the_front(what: &str, remove: impl Fn(&mut ServerState, u64
         let Response::Reserved { id, .. } = s.handle_command(c, Command::Reserve, None) else {
             panic!("expected a reserve");
         };
-        s.handle_command(c, Command::Bury { id, pri: 0 }, None);
+        s.handle_command(c, Command::Bury { id, pri: 0, reason: None }, None);
     }
     let start = Instant::now();
     while let Response::Found { id, .. } = s.handle_command(c, Command::PeekBuried, None) {
@@ -6813,7 +6814,7 @@ fn time_ready_starts_again_each_time_a_job_becomes_ready() {
         }),
         ("kick of a buried job", |s, c| {
             s.handle_command(c, Command::Reserve, None);
-            s.handle_command(c, Command::Bury { id: 1, pri: 0 }, None);
+            s.handle_command(c, Command::Bury { id: 1, pri: 0, reason: None }, None);
             backdate(s, 1, 30);
             s.handle_command(c, Command::KickJob { id: 1 }, None);
         }),
@@ -6906,7 +6907,7 @@ fn time_reserved_counts_every_way_a_hold_can_end() {
             s.handle_command(c, Command::Release { id: 1, pri: 0, delay: 9 }, None);
         }),
         ("bury", |s, c| {
-            s.handle_command(c, Command::Bury { id: 1, pri: 0 }, None);
+            s.handle_command(c, Command::Bury { id: 1, pri: 0, reason: None }, None);
         }),
         ("timeout", |s, c| {
             s.jobs.get_mut(&1).unwrap().deadline_at = Some(Instant::now());
@@ -6987,7 +6988,7 @@ fn weighted_fair_counts_the_time_lost_to_failures() {
             s.handle_command(c, Command::ReserveJob { id }, None);
             backdate(&mut s, id, if tube == "hangs" { 60 } else { 1 });
             let done = match tube.as_str() {
-                "hangs" => Command::Bury { id, pri: 0 },
+                "hangs" => Command::Bury { id, pri: 0, reason: None },
                 _ => Command::Delete { id },
             };
             s.handle_command(c, done, None);
@@ -7061,7 +7062,7 @@ fn reserving_a_job_that_is_not_ready_records_no_time_ready() {
         backdate(&mut s, 1, 50);
         let meta = meta_of(s.handle_command(c, Command::ReserveJob { id: 1 }, None)).unwrap();
         assert!(meta.contains(" time-ready=0 "), "{meta}");
-        s.handle_command(c, Command::Bury { id: 1, pri: 0 }, None);
+        s.handle_command(c, Command::Bury { id: 1, pri: 0, reason: None }, None);
     }
     assert_eq!(stat(&mut s, 0, "time-ready-samples"), 0.0);
 }
@@ -7232,7 +7233,7 @@ fn state_times_keep_in_step_with_the_jobs() {
                 s.handle_command(c, Command::Release { id, pri, delay }, None);
             }
             9 => {
-                s.handle_command(c, Command::Bury { id, pri }, None);
+                s.handle_command(c, Command::Bury { id, pri, reason: None }, None);
             }
             10 => {
                 s.handle_command(c, Command::Kick { bound: 2 }, None);

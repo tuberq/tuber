@@ -942,8 +942,10 @@ tuber work -t emails -j 4
 
 A command that exits 0 deletes its job; any other exit buries it. A job whose
 body no shell can be given is buried too: one with a NUL byte, or longer than
-the system allows an argument (128 KiB on Linux). Jobs inherit
-the worker's stdout, so don't pipe it into something that exits early (`| head`):
+the system allows an argument (128 KiB on Linux). The job's `bury-reason` says
+which: `exit-1` and the like, `signal-9` if a signal killed the shell (a shell
+whose own child was killed exits 137, so that's `exit-137`), or `cannot-run`.
+Jobs inherit the worker's stdout, so don't pipe it into something that exits early (`| head`):
 once the reader is gone, a job that prints fails on the closed pipe and is
 buried. The worker's own log lines go to stderr and are safe to pipe.
 
@@ -1076,9 +1078,10 @@ All commands are `\r\n`-terminated. `<id>` is a 64-bit job ID, `<pri>` is a 32-b
 | `delete <id>\r\n` | Delete a job. Returns `DELETED` or `NOT_FOUND`. |
 | **+** `delete-batch <id> …\r\n` | Delete multiple jobs by ID (1–1000, space-separated). Returns `DELETED_BATCH <deleted> <not_found>`. See [Batch Operations](#batch-operations). |
 | `release <id> <pri> <delay>\r\n` | Release a reserved job back to ready (or delayed). Returns `RELEASED`. |
-| `bury <id> <pri>\r\n` | Bury a reserved job. Returns `BURIED`. |
+| `bury <id> <pri> [reason=<name>]\r\n` | Bury a reserved job. **+** `reason` says why, in one word such as `Net::ReadTimeout`. Returns `BURIED`. |
 | `touch <id>\r\n` | Reset the TTR timer on a reserved job. Returns `TOUCHED`. |
 | **+** `touch-all\r\n` | Reset the TTR timer on every job the connection has reserved. Returns `TOUCHED_ALL <n>`, the number still held. |
+| **+** `list-reserved\r\n` | List the jobs the connection has reserved, with their stats, in YAML. |
 | `watch <tube> [weight]\r\n` | Add a tube to the watch list. Optional **+** weight for weighted mode. Returns `WATCHING <count>`. |
 | `ignore <tube>\r\n` | Remove a tube from the watch list. Returns `WATCHING <count>` or `NOT_IGNORED`. |
 
@@ -1104,12 +1107,14 @@ See [Recurring Schedules](#recurring-schedules) and [docs/protocol.md](docs/prot
 | `peek-delayed\r\n` | Peek at the next delayed job in the used tube. |
 | `peek-buried\r\n` | Peek at the next buried job in the used tube. |
 | **+** `peek-reserved\r\n` | Peek at the oldest reserved job in the used tube. |
+| **+** `list-jobs <tube> buried [limit=<n>] [after=<time>] [reason=<name>]\r\n` | List a tube's buried jobs, oldest first, with when and why each was buried and its stats, in YAML. See [docs/protocol.md](docs/protocol.md#list-jobs-tube-buried-limitn-aftertime-reasonnamern). |
 
 ### Admin commands
 
 | Command | Description |
 |---|---|
 | `kick <bound>\r\n` | Kick up to `<bound>` buried/delayed jobs in the used tube. Returns `KICKED <count>`. |
+| **+** `kick-buried <tube> <count> [reason=<name>]\r\n` | Kick a tube's oldest buried jobs, with `reason` only those buried for it, and never delayed ones. Returns `KICKED <count>`. |
 | `kick-job <id>\r\n` | Kick a specific buried or delayed job. Returns `KICKED` or `NOT_FOUND`. |
 | `pause-tube <tube> <delay>\r\n` | Pause a tube for `<delay>` seconds. Returns `PAUSED`. |
 | **+** `flush-tube <tube>\r\n` | Delete all jobs from a tube. Returns `FLUSHED <count>`. |

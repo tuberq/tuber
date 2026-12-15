@@ -22,8 +22,9 @@ eye on a tube, these will do:
 Every reply is flat YAML: a `---` line, then one `key: value` line per field.
 Numbers, booleans, a job's `state` and the times in `stats-schedule` (RFC 3339,
 e.g. `2026-12-09T09:00:00+11:00`) are bare. Text fields, such as names, keys,
-`id` in `stats` and the host fields, are double-quoted strings, so a YAML reader
-keeps a key of `12345` or `yes` as text. An empty one is `""`. They hold no
+`id` in `stats`, a job's `buried-at` and the host fields, are double-quoted
+strings, so a YAML reader keeps a key of `12345` or `yes` as text. An empty one
+is `""`. They hold no
 escapes, so stripping the quotes gives the value: a character that would need
 one, or that a YAML reader refuses (a control character, `"`, `\`, U+2028,
 U+2029, U+FEFF, U+FFFE, U+FFFF), is sent as `?`. Names and keys can't hold
@@ -72,7 +73,8 @@ Each is the cumulative count since server start:
 `cmd-stats`, `cmd-stats-job`, `cmd-stats-tube`,
 `cmd-peek`, `cmd-peek-ready`, `cmd-peek-delayed`, `cmd-peek-buried`,
 `cmd-peek-reserved`, `cmd-list-tubes`, `cmd-list-tube-used`,
-`cmd-list-tubes-watched`, `cmd-pause-tube`.
+`cmd-list-tubes-watched`, `cmd-list-jobs`, `cmd-list-reserved`,
+`cmd-kick-buried`, `cmd-pause-tube`.
 
 Each counts commands received, not jobs affected: one `touch-all` heartbeat
 adds 1 to `cmd-touch-all` whether it extended 1000 jobs or none, and never
@@ -107,6 +109,7 @@ give the size of a batch: `cmd-put` counts single puts as well as batched ones.
 | `max-put-batch-bytes` | Largest `put-batch` frame in bytes: 16 MiB, or one job of `max-job-size` and its line if that's larger |
 | `max-reserve-batch` | Most jobs one `reserve-batch` can ask for |
 | `max-delete-batch` | Most ids one `delete-batch` can name |
+| `max-list-jobs` | Most jobs one `list-jobs` can list |
 | `puts-refused-memory` | Cumulative jobs refused with `OUT_OF_MEMORY` for being over `--max-jobs-size`, schedules' included. A `put-batch` stops at its first. Alert on this and the next: clients that didn't try again have lost them |
 | `puts-refused-storage` | The same, with `OUT_OF_STORAGE`, for `--max-storage-bytes` |
 | `job-timeouts` | Cumulative TTR expirations |
@@ -363,6 +366,8 @@ Returns per-job statistics in YAML format.
 | `time-left` | Seconds until deadline (reserved: TTR expiry, delayed: becomes ready) |
 | `time-ready` | Seconds this job has been ready (0 if not ready). Starts again each time it becomes ready: after a delay, a release, a timeout, a kick. Time in a paused tube, or behind a full `con:` key or a `rate:` interval, counts. Across a restart with `-b`, it counts from before only if the WAL says when that was: not for a job a worker held, one whose delay has ended, or one compaction has rewritten since it was first delayed or reserved |
 | `time-reserved` | Seconds this job has been reserved (0 if not reserved) |
+| `buried-at` | When this job was buried, in RFC 3339 and UTC (empty if not buried). For one buried before tuber 0.24.0 it can be 1970, as the WAL may not say |
+| `bury-reason` | Why: the name its worker gave `bury`, or `timeout`, `disconnect` or `unreadable-body` if tuber buried it (empty if none, or not buried) |
 | `reserves` | Times this job has been reserved |
 | `timeouts` | Times this job has timed out (TTR expired) |
 | `disconnects` | Times this job was put back because the connection holding it closed (including `quit`), as `job-disconnects` counts |

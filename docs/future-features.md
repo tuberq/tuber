@@ -109,6 +109,10 @@ Post-completion idempotency via tombstone with TTL (`idp:key:N`) — prevents re
 
 The unfinished groups, and one `idp:` key's job or cooldown. There's no `list-aft`, since `aft:` names a group and `stats-group` has its `waiting-jobs`, and no `list-idp`: with a key per job the list could run to millions.
 
+### `list-jobs <tube> buried`, and a reason on `bury`
+
+([#45](https://github.com/beanstalkd/beanstalkd/issues/45)) — A tube's buried jobs with their stats, a page at a time, and why each was buried (`bury <id> <pri> reason=Net::ReadTimeout`), to pick them by. `kick-buried <tube> <count> reason=Net::ReadTimeout` tries those again.
+
 ## Partially Done
 
 ### Command Counters
@@ -121,13 +125,9 @@ Done: `--wal-sync-interval` (env `TUBER_WAL_SYNC_INTERVAL`) exposes the fsync ca
 
 ## Future
 
-### `list-jobs <tube> [state]`
+### `list-jobs` for other states
 
-([#45](https://github.com/beanstalkd/beanstalkd/issues/45)) — Enumerate jobs in a tube, optionally filtered by state (ready, delayed, buried, reserved). Replaces the limited `peek-buried` / `peek-ready` / `peek-delayed` which only return one job each.
-
-```
-list-jobs <tube> [ready|delayed|buried|reserved]\r\n
-```
+`ready`, `reserved`, `delayed`, and `held` for `aft:` jobs their group holds, which nothing lists today. Buried jobs page by `buried-at`; no other state has a time that's unique and kept over a restart, so these would page by id (`after=<id>`), which is the order they were put in. That needs a pass over the tube's jobs for each page, as no queue is in id order.
 
 ### Bulk Retrieval
 

@@ -3774,6 +3774,80 @@ async fn test_a_v9_wal_survives_the_upgrade() {
     c.ckresp("INSERTED 15\r\n").await;
 }
 
+/// A buried job's time is the one it had before a restart, so a page asked for
+/// after it starts where it would have. So is the reason it was buried for.
+#[tokio::test]
+async fn test_list_jobs_is_the_same_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let before = std::cell::RefCell::new(Vec::new());
+    with_wal_server(dir.path(), |mut c| {
+        let before = &before;
+        async move {
+            for id in 1..=4 {
+                c.mustsend("put 0 0 60 1\r\na\r\n").await;
+                c.ckresp(&format!("INSERTED {id}\r\n")).await;
+            }
+            for id in [3, 1, 4, 2] {
+                c.mustsend(&format!("reserve-job {id}\r\n")).await;
+                c.ckresp(&format!("RESERVED {id} 1\r\n")).await;
+                c.ckresp("a\r\n").await;
+                let reason = if id == 4 {
+                    " reason=Net::ReadTimeout"
+                } else {
+                    ""
+                };
+                c.mustsend(&format!("bury {id} 0{reason}\r\n")).await;
+                c.ckresp("BURIED\r\n").await;
+            }
+            before.replace(buried_times(&mut c, "").await);
+        }
+    })
+    .await;
+    let before = before.into_inner();
+    assert_eq!(
+        before.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        [3, 1, 4, 2]
+    );
+
+    with_wal_server(dir.path(), |mut c| {
+        let before = &before;
+        async move {
+            assert_eq!(buried_times(&mut c, "").await, *before);
+            let after = format!(" after={}", before[1].1);
+            assert_eq!(buried_times(&mut c, &after).await, before[2..]);
+            // And why each was buried, if its worker said.
+            let timeouts = buried_times(&mut c, " reason=Net::ReadTimeout").await;
+            assert_eq!(timeouts, before[2..3]);
+            ck_stats(
+                &mut c,
+                "stats-job 4",
+                &["bury-reason: \"Net::ReadTimeout\""],
+            )
+            .await;
+            ck_stats(&mut c, "stats-job 3", &["bury-reason: \"\""]).await;
+        }
+    })
+    .await;
+}
+
+/// The default tube's buried jobs, each with its `buried-at`.
+async fn buried_times(c: &mut TestConn, options: &str) -> Vec<(u64, String)> {
+    c.mustsend(&format!("list-jobs default buried{options}\r\n"))
+        .await;
+    let body = c.read_ok_body().await;
+    body.lines()
+        .filter_map(|l| l.strip_prefix("- "))
+        .map(|l| {
+            let (id, fields) = l.split_once(' ').unwrap();
+            let at = fields
+                .split(' ')
+                .find_map(|f| f.strip_prefix("buried-at="))
+                .unwrap();
+            (id.parse().unwrap(), at.to_string())
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // Settings in the WAL (v10): con: limits, rate: intervals and tube pauses
 // ---------------------------------------------------------------------------

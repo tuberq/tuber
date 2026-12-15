@@ -407,7 +407,7 @@ The two record types number their fields separately. A FullJob's:
 | `2` | buried at   | when the job was buried, if it still is: u64 LE, nanoseconds since the epoch |
 | `3` | disconnects | `disconnect_ct`, if not 0: u32 LE                      |
 | `4` | loss streak | timeouts and disconnects in a row, if not 0: u32 LE    |
-| `5` | (kept)      | for why the job was buried                             |
+| `5` | bury reason | why the job was buried, if it still is and has one: UTF-8 |
 | `6` | session     | while the job is reserved in one, its ID: 1 to 36 bytes of ASCII |
 
 A StateChange's:
@@ -415,7 +415,7 @@ A StateChange's:
 | Id  | Field     | Value                                                    |
 |-----|-----------|----------------------------------------------------------|
 | `1` | buried at | on a change to Buried: as a FullJob's                    |
-| `2` | (kept)    | for why the job was buried                               |
+| `2` | bury reason | on a change to Buried: as a FullJob's                  |
 | `3` | session   | on a change to Reserved, in a session: as a FullJob's    |
 
 A record with no fields is what v9 wrote.

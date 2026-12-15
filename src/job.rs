@@ -3,6 +3,8 @@ use std::time::Duration;
 use std::time::Instant;
 use std::time::SystemTime;
 
+use jiff::Timestamp;
+
 use crate::session::SessionId;
 use crate::wal::StateChangeReason;
 
@@ -232,6 +234,16 @@ impl JobExt {
     }
 }
 
+/// When and why a buried job was buried.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bury {
+    /// In nanoseconds since the epoch: the order a tube's buried jobs are
+    /// kicked in. No two jobs share one (`ServerState::next_buried_at`).
+    pub at: u64,
+    /// The name its worker gave (`bury ... reason=`), or tuber's own.
+    pub reason: Option<Box<str>>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Job {
     pub id: u64,
@@ -292,10 +304,9 @@ pub struct Job {
     pub wal_file_seq: Option<std::num::NonZeroU32>,
     pub wal_used: u32,
     pub created_at_epoch: u64,
-    /// When the job was last buried, in nanoseconds since the epoch: the order
-    /// a tube's buried jobs are kicked in. No two jobs share one
-    /// (`ServerState::next_buried_at`). 0 if never buried.
-    pub buried_at: u64,
+    /// `None` unless the job is buried, so boxed: every other job pays only
+    /// the pointer.
+    pub bury: Option<Box<Bury>>,
 }
 
 impl Job {
@@ -370,7 +381,7 @@ impl Job {
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs(),
-            buried_at: 0,
+            bury: None,
         }
     }
 
@@ -400,18 +411,34 @@ impl Job {
         con: (u32, Duration),
         rate: Duration,
     ) -> String {
+        self.fields(
+            now,
+            format_args!("time-ready={}", waited.as_secs()),
+            con,
+            rate,
+        )
+    }
+
+    /// `reserve_meta`'s fields, with `times` for those that depend on the
+    /// job's state. `list-jobs` and `list-reserved` give them too.
+    pub fn fields(
+        &self,
+        now: Instant,
+        times: std::fmt::Arguments<'_>,
+        con: (u32, Duration),
+        rate: Duration,
+    ) -> String {
         use std::fmt::Write;
         let mut meta = String::with_capacity(128);
         let _ = write!(
             meta,
-            "tube={} pri={} delay={} ttr={} age={} time-ready={} reserves={} timeouts={} disconnects={} \
+            "tube={} pri={} delay={} ttr={} age={} {times} reserves={} timeouts={} disconnects={} \
              loss-streak={} releases={} buries={} kicks={}",
             self.tube_name,
             self.priority,
             self.delay.as_secs(),
             self.ttr.as_secs(),
             now.duration_since(self.created_at).as_secs(),
-            waited.as_secs(),
             self.reserve_ct,
             self.timeout_ct,
             self.disconnect_ct,
@@ -441,6 +468,29 @@ impl Job {
             let _ = write!(meta, " rate-key={key} rate-interval={}", rate.as_millis());
         }
         meta
+    }
+
+    /// How long until a reserved job's TTR runs out, or a delayed one is
+    /// ready. Zero in any other state.
+    pub fn time_left(&self, now: Instant) -> Duration {
+        match self.state {
+            JobState::Reserved | JobState::Delayed => self
+                .deadline_at
+                .map_or(Duration::ZERO, |d| d.saturating_duration_since(now)),
+            JobState::Ready | JobState::Buried => Duration::ZERO,
+        }
+    }
+
+    /// When a buried job was buried, as clients see it. It prints as RFC 3339
+    /// in UTC, to the nanosecond: `list-jobs after=` takes it back, and a
+    /// rounded one would skip jobs or repeat them.
+    pub fn buried_time(&self) -> Option<Timestamp> {
+        let bury = self.bury.as_ref()?;
+        Some(Timestamp::from_nanosecond(bury.at.into()).unwrap_or(Timestamp::MAX))
+    }
+
+    pub fn bury_reason(&self) -> Option<&str> {
+        self.bury.as_ref()?.reason.as_deref()
     }
 
     // --- extension-key accessors (see the `ext` field comment) ---

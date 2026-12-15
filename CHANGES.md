@@ -2,9 +2,23 @@
 
 ## Unreleased
 
-**A worker can keep its jobs when its connection drops, or tuber restarts** ([#53](https://github.com/tuberq/tuber/issues/53)). A reservation belongs to a connection, so when a proxy in front restarted, the network dropped or tuber was upgraded, every job being worked on went back to the queue and could run twice. A worker can now send `session <id>`, with a random ID of its own, before its first reserve. If its connection then drops, its jobs stay reserved, with their `con:` keys, until their TTR runs out, and the next connection to send the ID gets them. With `-b` that works over a restart too: the jobs come back reserved, and a worker that finished one while tuber was down can reconnect and delete it. `quit` gives them back at once, as before. A worker that sends no `session`, as beanstalkd clients, `tuber work` and the Ruby gem don't, sees no change. [More](README.md#sessions).
+**Upgrading from 0.30.0: nothing to do.** The WAL (v10) and TOAST (v2) formats are unchanged. An older v10 tuber started on this one's WAL skips the bury reasons, and puts back the jobs a session (below) kept reserved, as it does any reserved job.
 
-`stats` has `current-sessions`, `cmd-session` and `current-jobs-detached`, the reserved jobs waiting for a worker to reconnect; `/metrics` has them as `tuber_sessions_current`, `tuber_cmd_total{cmd="session"}` and `tuber_jobs_detached`. The WAL is still v10. An older tuber started on it puts a session's jobs back, as it does any reserved job.
+**List a tube's buried jobs: `list-jobs <tube> buried`.** `peek-buried` shows one job, so finding which others had failed meant kicking or deleting it to see the next. This lists up to 1000 at a time, oldest first, each with when it was buried and the stats `reserve-meta` gives. `after=` takes a time: the last line's `buried-at` for the next page, or any other, for what was buried since a deploy. [More](docs/protocol.md#list-jobs-tube-buried-limitn-aftertime-reasonnamern).
+
+**`bury` takes a reason**: `bury <id> <pri> reason=Net::ReadTimeout`. `list-jobs` and `stats-job` show it, and `list-jobs ... reason=Net::ReadTimeout` lists only those jobs. It's a name, not a message. Tuber says why it buried a job too: `timeout` or `disconnect` for one lost too often, and `unreadable-body`. Beanstalkd and older tubers answer `BAD_FORMAT` and leave the job reserved, so a client can send the `bury` again without it.
+
+**Retry only the jobs a fix covers: `kick-buried <tube> <count> [reason=<name>]`.** It kicks a tube's buried jobs, oldest first, and with a reason only those buried for it. Unlike `kick`, it never kicks delayed jobs. [More](docs/protocol.md#kick-buried-tube-count-reasonnamern).
+
+**`tuber work` says why it buried a job**: `exit-1`, say, for a command that failed, `signal-9` for one that was killed, or `cannot-run` for a body no shell can be given.
+
+**`list-reserved` lists the jobs a connection has reserved.** `touch-all` says how many are left, but not which were lost.
+
+**`stats-job` has `buried-at` and `bury-reason`**, and `stats` has `max-list-jobs`.
+
+**A worker can keep its jobs when its connection drops, or tuber restarts** ([#53](https://github.com/tuberq/tuber/issues/53)). A reservation belongs to a connection, so when a proxy in front restarted, the network dropped or tuber was upgraded, every job being worked on went back to the queue and could run twice. A worker can now send `session <id>`, with a random ID of its own, before its first reserve. If its connection then drops, its jobs stay reserved, with their `con:` keys, until their TTR runs out, and the next connection to send the ID gets them; `list-reserved` says which they are. With `-b` that works over a restart too: the jobs come back reserved, and a worker that finished one while tuber was down can reconnect and delete it. `quit` gives them back at once, as before. A worker that sends no `session`, as beanstalkd clients, `tuber work` and the Ruby gem don't, sees no change. [More](README.md#sessions).
+
+`stats` has `current-sessions`, `cmd-session` and `current-jobs-detached`, the reserved jobs waiting for a worker to reconnect; `/metrics` has them as `tuber_sessions_current`, `tuber_cmd_total{cmd="session"}` and `tuber_jobs_detached`.
 
 ## v0.30.0
 

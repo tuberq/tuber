@@ -86,6 +86,18 @@ most of the benefit well below either: in strict mode on a Mac, one
 producer went from ~175 puts/s with single puts to ~1,600 with batches of 10,
 ~15,000 with 100 and ~105,000 with 1000.
 
+## `list-jobs` — bounded by engine-loop time
+
+A page is written in one step, with no body read: a table lookup and a line of
+text a job. Finding where it starts is a binary search. A page of 1000 took
+0.5 ms on an Apple laptop. With `reason=`, though, it looks at every buried job
+from there until the page is full, so a reason that few jobs have costs a pass
+over all of them: 8 ms with 200,000 buried. `kick-buried` with a reason makes
+the same pass.
+
+`list-reserved` has no limit, since a client takes a job it doesn't list as
+gone. It's as long as what the connection has reserved.
+
 ## Recommended split: keep `reserve-batch` at 1 000, raise `delete-batch`
 
 A worker that reserves in 1 K chunks and acks the whole accumulated window

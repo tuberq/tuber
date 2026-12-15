@@ -78,7 +78,8 @@ fn view(s: &ServerState) -> View {
         v.insert(
             Item::Job(*id),
             format!(
-                "{} {state} pri={} body={body:?} reserves={} losses={} releases={} buries={} kicks={}",
+                "{} {state} pri={} body={body:?} reserves={} losses={} releases={} buries={} kicks={} \
+                 reason={:?}",
                 job.tube_name,
                 job.priority,
                 job.reserve_ct,
@@ -86,6 +87,7 @@ fn view(s: &ServerState) -> View {
                 job.release_ct,
                 job.bury_ct,
                 job.kick_ct,
+                job.bury_reason(),
             ),
         );
     }
@@ -508,7 +510,7 @@ fn workload(d: &mut Driver, rng: &mut Rng, steps: usize) {
                             d.cmd(&format!("release {id} 1 {delay}"));
                         }
                         4 => {
-                            d.cmd(&format!("bury {id} 2"));
+                            d.cmd(&format!("bury {id} 2 reason=Err::N{id}"));
                         }
                         _ => {}
                     }

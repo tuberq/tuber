@@ -115,6 +115,35 @@ async fn a_second_connection_takes_over_and_the_first_is_closed() {
     assert_eq!(field(&stats, "job-disconnects"), "0");
 }
 
+/// A connection can drop as tuber hands it a job. The worker that resumes the
+/// session never saw that one, and can find it and put it back.
+#[tokio::test]
+async fn a_job_the_worker_never_saw_is_listed() {
+    let srv = TestServer::start().await;
+    let mut other = srv.connect().await;
+    let seen = other.put(0, "").await;
+    let mut worker = in_session(&srv, ID, "new").await;
+    assert_eq!(worker.reserve_now().await, Some(seen));
+    worker.send("reserve\r\n").await;
+    wait_for(&mut other, "current-waiting", "1").await;
+    let unseen = other.put(0, "").await;
+    drop(worker);
+    wait_for(&mut other, "current-jobs-detached", "2").await;
+
+    let mut worker = in_session(&srv, ID, "resumed").await;
+    let list = worker.stats("list-reserved").await;
+    let ids: Vec<&str> = list
+        .lines()
+        .filter_map(|l| l.strip_prefix("- ")?.split(' ').next())
+        .collect();
+    assert_eq!(ids, [seen.to_string(), unseen.to_string()]);
+    worker
+        .ck(&format!("release {unseen} 0 0"), "RELEASED")
+        .await;
+    assert_eq!(other.reserve_now().await, Some(unseen));
+    worker.ck("touch-all", "TOUCHED_ALL 1").await;
+}
+
 #[tokio::test]
 async fn bad_input_is_refused_and_starts_nothing() {
     let srv = TestServer::start().await;
@@ -143,7 +172,8 @@ async fn nothing_says_a_sessions_id() {
     let (_, line) = c.read_reserved().await;
     let metrics = scrape(srv.port).await;
     let mut said = vec![line, metrics];
-    for cmd in ["stats", "stats-tube default", &format!("stats-job {job}")] {
+    let job = format!("stats-job {job}");
+    for cmd in ["stats", "stats-tube default", &job, "list-reserved"] {
         said.push(c.stats(cmd).await);
     }
     for text in &said {
