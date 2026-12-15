@@ -41,7 +41,7 @@ impl ServerState {
              limit-set: {}\n\
              interval: {}\n\
              interval-left: {}\n\
-             running: {}\n\
+             reserved: {}\n\
              ready: {}\n",
             Quoted(key),
             k.limit(),

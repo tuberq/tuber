@@ -336,7 +336,7 @@ async fn stats_con_and_list_cons() {
     assert_eq!(field(&body, "limit"), "4");
     assert_eq!(field(&body, "limit-set"), "true");
     assert_eq!(field(&body, "interval"), "60000");
-    assert_eq!(field(&body, "running"), "1");
+    assert_eq!(field(&body, "reserved"), "1");
     assert_eq!(field(&body, "ready"), "2");
     let left: u64 = field(&body, "interval-left").parse().unwrap();
     assert!(left > 50_000 && left <= 60_000, "{body}");
@@ -347,7 +347,7 @@ async fn stats_con_and_list_cons() {
     assert_eq!(field(&body, "limit-set"), "false");
     assert_eq!(field(&body, "interval"), "0");
     assert_eq!(field(&body, "interval-left"), "0");
-    assert_eq!(field(&body, "running"), "0");
+    assert_eq!(field(&body, "reserved"), "0");
     assert_eq!(field(&body, "ready"), "1");
 
     // Only keys with settings are listed.
@@ -381,7 +381,7 @@ async fn metrics_show_keys_with_settings() {
         "# TYPE tuber_con_limit gauge",
         "tuber_con_limit{key=\"api\"} 3",
         "tuber_con_interval_seconds{key=\"api\"} 1.5",
-        "tuber_con_running_jobs{key=\"api\"} 1",
+        "tuber_con_reserved_jobs{key=\"api\"} 1",
         "tuber_con_ready_jobs{key=\"api\"} 2",
     ] {
         assert!(body.lines().any(|l| l == line), "no {line:?} in\n{body}");

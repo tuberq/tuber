@@ -660,8 +660,8 @@ async fn gather_metrics(beanstalk_addr: &str) -> io::Result<String> {
         }
         out.push_str("# HELP tuber_tube_queue_time_ewma Queue time EWMA per tube\n");
         out.push_str("# TYPE tuber_tube_queue_time_ewma gauge\n");
-        out.push_str("# HELP tuber_tube_idp_dedups_total idp: dedups per tube, by the state of the job matched. state=\"buried\": nothing was queued, and nothing runs until that job is kicked\n");
-        out.push_str("# TYPE tuber_tube_idp_dedups_total counter\n");
+        out.push_str("# HELP tuber_tube_deduped_total idp: dedups per tube, by the state of the job matched. state=\"buried\": nothing was queued, and nothing runs until that job is kicked\n");
+        out.push_str("# TYPE tuber_tube_deduped_total counter\n");
 
         for name in &tube_names {
             if let Ok(tube_yaml) = client.stats_tube(name).await {
@@ -746,11 +746,11 @@ async fn gather_metrics(beanstalk_addr: &str) -> io::Result<String> {
                 }
                 tube_metric(&mut out, "tuber_tube_queue_time_ewma", name, &ts, "queue-time-ewma");
                 for state in ["ready", "reserved", "delayed", "buried", "deleted"] {
-                    let key = format!("total-idp-dedups-{state}");
+                    let key = format!("total-deduped-{state}");
                     if let Some(val) = ts.get(key.as_str()) {
                         let tube = escape_label(name);
                         out.push_str(&format!(
-                            "tuber_tube_idp_dedups_total{{tube=\"{tube}\",state=\"{state}\"}} {val}\n"
+                            "tuber_tube_deduped_total{{tube=\"{tube}\",state=\"{state}\"}} {val}\n"
                         ));
                     }
                 }
@@ -784,7 +784,7 @@ async fn con_metrics(client: &mut TuberClient, out: &mut String) -> io::Result<(
             "interval",
             "The con: key's interval between starts, 0 for none",
         ),
-        ("tuber_con_running_jobs", "running", "The con: key's reserved jobs"),
+        ("tuber_con_reserved_jobs", "reserved", "The con: key's reserved jobs"),
         ("tuber_con_ready_jobs", "ready", "The con: key's ready jobs"),
     ];
     key_metrics(&families, &stats, out);

@@ -250,7 +250,7 @@ branch on the `duplicate` key. A dedup against a `BURIED` job also warns on
 stderr (both `tuber-cli put` and `tuber put`), still exiting 0: nothing was
 queued, and nothing runs until that job is kicked, so a put from cron that
 keeps hitting it drops its work every time. `stats-tube` counts these as
-`total_idp_dedups_buried`. A duplicate with a more urgent (lower)
+`total_deduped_buried`. A duplicate with a more urgent (lower)
 priority ratchets the existing job's priority down — never up; `stats-job`
 shows the result, and `tuber-cli put` reports the new priority as
 `"raised_pri"`.
@@ -542,7 +542,7 @@ list-reserved\r\n                     # OK <bytes>, then YAML, "- <id> key=value
 # Watch set and reserve strategy
 watch <tube> [weight]\r\n             # WATCHING <count>
 ignore <tube>\r\n                     # WATCHING <count> | NOT_IGNORED
-reserve-mode fifo|weighted|weighted-fair\r\n  # USING <mode> | BAD_FORMAT
+reserve-mode fifo|weighted|weighted-fair\r\n  # RESERVE_MODE <mode> (USING <mode> up to 0.31.0) | BAD_FORMAT
 
 # The job's stats on every RESERVED line after this, so no stats-job call is
 # needed to learn its tube or how often it was tried. <bytes> is still the

@@ -2,7 +2,18 @@
 
 ## Unreleased
 
-**Upgrading from 0.31.0: nothing to do.** The WAL (v10) and TOAST (v2) formats are unchanged.
+**Upgrading from 0.31.0: check anything that reads the names below**, which have changed in `stats-tube`, `stats-con` and `/metrics`: dashboards, alerts and scripts. Upgrade tuber-cli and tuber-tui first, to a version after 0.28.1; an older one shows 0 for them. The WAL (v10) and TOAST (v2) formats are unchanged.
+
+**One name for each thing.** Two counts went by different names in different places:
+
+| | Was | Is |
+|---|---|---|
+| `stats-tube` | `total-idp-dedups-<state>` | `total-deduped-<state>`, as in `stats-schedule` |
+| `/metrics` | `tuber_tube_idp_dedups_total` | `tuber_tube_deduped_total` |
+| `stats-con` | `running` | `reserved`, as in `stats-group` |
+| `/metrics` | `tuber_con_running_jobs` | `tuber_con_reserved_jobs` |
+
+**`reserve-mode` is answered `RESERVE_MODE <mode>`.** It was `USING <mode>`, which is what `use` is answered, so `USING weighted` read as a tube called `weighted`. A client that checks for `USING` needs to take either.
 
 **A tuber command sent without its argument is `BAD_FORMAT`.** A bare `flush-tube`, say, was answered `UNKNOWN_COMMAND`, which is how a client tells that a server is too old to have the command. So were `flush-buried`, `session`, `reserve-mode`, `reserve-meta`, `reserve-batch`, `delete-batch`, `stats-group`, `stats-idp`, `stats-con`, `stats-rate`, `schedule-begin` and `stats-schedule`. Beanstalkd's own commands answer as they did.
 

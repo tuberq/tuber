@@ -9,8 +9,8 @@
 > [statistics.md](statistics.md#schedule-stats-stats-schedule-owner-name);
 > this document is the reasoning behind them. The piece useful with or
 > without a scheduler landed first: `idp:` dedups are counted per tube by
-> the state of the job matched (`total-idp-dedups-*` in `stats-tube`,
-> `tuber_tube_idp_dedups_total{tube,state}`), and `tuber put` warns on
+> the state of the job matched (`total-deduped-*` in `stats-tube`,
+> `tuber_tube_deduped_total{tube,state}`), and `tuber put` warns on
 > stderr when a dedup hits a buried job.
 
 ## Context
