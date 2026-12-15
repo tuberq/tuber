@@ -448,6 +448,21 @@ pub fn parse_line(raw: &[u8]) -> Result<Command, Response> {
         .and_then(parse_command)
 }
 
+/// What follows `verb` and its space on `line`, or `None` if the line is some
+/// other command. A verb sent alone has no arguments, `""`, which its parser
+/// refuses: BAD_FORMAT, where UNKNOWN_COMMAND would tell the client that the
+/// server is too old to have the command.
+///
+/// For tuber's commands and `pause-tube`. Beanstalkd's others are matched with
+/// their space, so one sent alone is UNKNOWN_COMMAND.
+fn args_of<'a>(line: &'a str, verb: &str) -> Option<&'a str> {
+    let rest = line.strip_prefix(verb)?;
+    if rest.is_empty() {
+        return Some(rest);
+    }
+    rest.strip_prefix(' ')
+}
+
 /// Parse a command line known to be UTF-8 — anything but `schedule-put`,
 /// which only [`parse_line`] reads.
 pub fn parse_command(line: &str) -> Result<Command, Response> {
@@ -461,7 +476,7 @@ pub fn parse_command(line: &str) -> Result<Command, Response> {
 
     if let Some(rest) = line.strip_prefix("put ") {
         parse_put(rest)
-    } else if let Some(rest) = strip_put_batch_verb(line) {
+    } else if let Some(rest) = args_of(line, "put-batch") {
         parse_put_batch(rest)
     } else if let Some(rest) = line.strip_prefix("peek ") {
         parse_peek(rest)
@@ -473,19 +488,19 @@ pub fn parse_command(line: &str) -> Result<Command, Response> {
         Ok(Command::PeekBuried)
     } else if line == "peek-reserved" {
         Ok(Command::PeekReserved)
-    } else if let Some(rest) = line.strip_prefix("reserve-batch ") {
+    } else if let Some(rest) = args_of(line, "reserve-batch") {
         parse_reserve_batch(rest)
-    } else if let Some(rest) = line.strip_prefix("reserve-mode ") {
+    } else if let Some(rest) = args_of(line, "reserve-mode") {
         Ok(Command::ReserveMode {
             mode: rest.to_string(),
         })
-    } else if let Some(rest) = line.strip_prefix("reserve-meta ") {
+    } else if let Some(rest) = args_of(line, "reserve-meta") {
         match rest {
             "on" => Ok(Command::ReserveMeta { on: true }),
             "off" => Ok(Command::ReserveMeta { on: false }),
             _ => Err(Response::BadFormat),
         }
-    } else if let Some(rest) = line.strip_prefix("session ") {
+    } else if let Some(rest) = args_of(line, "session") {
         SessionId::new(rest.as_bytes())
             .map(|id| Command::Session { id })
             .ok_or(Response::BadFormat)
@@ -495,7 +510,7 @@ pub fn parse_command(line: &str) -> Result<Command, Response> {
         parse_reserve_job(rest)
     } else if line == "reserve" {
         Ok(Command::Reserve)
-    } else if let Some(rest) = line.strip_prefix("delete-batch ") {
+    } else if let Some(rest) = args_of(line, "delete-batch") {
         parse_delete_batch(rest)
     } else if let Some(rest) = line.strip_prefix("delete ") {
         parse_uint(rest).map(|id| Command::Delete { id })
@@ -515,41 +530,35 @@ pub fn parse_command(line: &str) -> Result<Command, Response> {
         parse_uint(rest).map(|id| Command::StatsJob { id })
     } else if let Some(rest) = line.strip_prefix("stats-tube ") {
         parse_stats_tube(rest)
-    } else if let Some(rest) = line.strip_prefix("stats-group ") {
+    } else if let Some(rest) = args_of(line, "stats-group") {
         parse_stats_group(rest)
     } else if line == "list-groups" {
         Ok(Command::ListGroups)
-    } else if let Some(rest) = line.strip_prefix("stats-idp ") {
+    } else if let Some(rest) = args_of(line, "stats-idp") {
         parse_stats_idp(rest)
-    } else if let Some(rest) = line.strip_prefix("stats-con ") {
+    } else if let Some(rest) = args_of(line, "stats-con") {
         if !is_valid_key(rest) {
             return Err(Response::BadFormat);
         }
         Ok(Command::StatsCon {
             key: rest.to_string(),
         })
-    } else if let Some(rest) = line.strip_prefix("con-set")
-        && matches!(rest.as_bytes().first(), None | Some(b' '))
-    {
+    } else if let Some(rest) = args_of(line, "con-set") {
         parse_con_set(rest)
     } else if line == "list-cons" {
         Ok(Command::ListCons)
-    } else if let Some(rest) = line.strip_prefix("stats-rate ") {
+    } else if let Some(rest) = args_of(line, "stats-rate") {
         if !is_valid_key(rest) {
             return Err(Response::BadFormat);
         }
         Ok(Command::StatsRate {
             key: rest.to_string(),
         })
-    } else if let Some(rest) = line.strip_prefix("rate-set")
-        && matches!(rest.as_bytes().first(), None | Some(b' '))
-    {
+    } else if let Some(rest) = args_of(line, "rate-set") {
         parse_rate_set(rest)
     } else if line == "list-rates" {
         Ok(Command::ListRates)
-    } else if let Some(rest) = line.strip_prefix("list-jobs")
-        && matches!(rest.as_bytes().first(), None | Some(b' '))
-    {
+    } else if let Some(rest) = args_of(line, "list-jobs") {
         parse_list_jobs(rest)
     } else if line == "list-reserved" {
         Ok(Command::ListReserved)
@@ -569,19 +578,15 @@ pub fn parse_command(line: &str) -> Result<Command, Response> {
         Ok(Command::ListTubes)
     } else if line == "quit" {
         Ok(Command::Quit)
-    } else if let Some(rest) = line.strip_prefix("pause-tube")
-        && matches!(rest.as_bytes().first(), None | Some(b' '))
-    {
+    } else if let Some(rest) = args_of(line, "pause-tube") {
         parse_pause_tube(rest)
-    } else if let Some(rest) = line.strip_prefix("flush-tube ") {
+    } else if let Some(rest) = args_of(line, "flush-tube") {
         parse_flush_tube(rest)
-    } else if line == "kick-buried" {
-        Err(Response::BadFormat)
-    } else if let Some(rest) = line.strip_prefix("kick-buried ") {
+    } else if let Some(rest) = args_of(line, "kick-buried") {
         parse_kick_buried(rest)
-    } else if let Some(rest) = line.strip_prefix("flush-buried ") {
+    } else if let Some(rest) = args_of(line, "flush-buried") {
         parse_flush_buried(rest)
-    } else if let Some(rest) = line.strip_prefix("schedule-begin ") {
+    } else if let Some(rest) = args_of(line, "schedule-begin") {
         parse_schedule_begin(rest)
     } else if line == "schedule-commit" {
         Ok(Command::ScheduleCommit)
@@ -591,7 +596,7 @@ pub fn parse_command(line: &str) -> Result<Command, Response> {
         Ok(Command::ListSchedules { owner: None })
     } else if let Some(rest) = line.strip_prefix("list-schedules ") {
         parse_list_schedules(rest)
-    } else if let Some(rest) = line.strip_prefix("stats-schedule ") {
+    } else if let Some(rest) = args_of(line, "stats-schedule") {
         parse_stats_schedule(rest)
     } else if line == "drain" {
         Ok(Command::Drain)
@@ -790,12 +795,6 @@ const PUT_BATCH_LINE_ROOM: u32 = 1280;
 /// `stats` reports it as `max-put-batch-bytes`.
 pub fn put_batch_bytes_limit(max_job_size: u32) -> u32 {
     MAX_PUT_BATCH_BYTES.max(max_job_size.saturating_add(PUT_BATCH_LINE_ROOM))
-}
-
-/// The arguments of a line whose verb is `put-batch`, with or without any.
-fn strip_put_batch_verb(line: &str) -> Option<&str> {
-    line.strip_prefix("put-batch")
-        .filter(|rest| matches!(rest.as_bytes().first(), None | Some(b' ')))
 }
 
 fn parse_put_batch(rest: &str) -> Result<Command, Response> {
@@ -1853,10 +1852,10 @@ mod tests {
             "reserve-meta ON",
             "reserve-meta on off",
             "reserve-meta ",
+            "reserve-meta",
         ] {
             assert_eq!(parse_command(line), Err(Response::BadFormat), "{line:?}");
         }
-        assert_eq!(parse_command("reserve-meta"), Err(Response::UnknownCommand));
     }
 
     #[test]

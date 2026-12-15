@@ -10,6 +10,12 @@ commands and replies, from the byte after the response's blank line. Anything
 the client sends hard behind its request, such as a first command, is read as
 the protocol. See the README's [HTTP](../README.md#http).
 
+`UNKNOWN_COMMAND\r\n` answers a command the server doesn't have, so a client can
+tell from it that a server is beanstalkd, or too old a tuber. One of tuber's own
+commands sent without its argument is `BAD_FORMAT\r\n`, as with a bad one; up to
+0.31.0, most answered `UNKNOWN_COMMAND` to that too. Beanstalkd's commands still
+do, `pause-tube` aside.
+
 ## Producer Commands
 
 ### put \<pri\> \<delay\> \<ttr\> \<bytes\> [tags...]\r\n\<body\>\r\n
