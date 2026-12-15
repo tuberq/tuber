@@ -18,9 +18,88 @@ pub fn unix_path(addr: &str) -> Option<&Path> {
 /// Dial the Unix socket at `path`. The error names it: "No such file or
 /// directory" alone doesn't say which file.
 pub async fn connect_unix(path: &Path) -> io::Result<UnixStream> {
-    UnixStream::connect(path)
+    UnixStream::connect(path).await.map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("couldn't connect to unix:{}: {e}", path.display()),
+        )
+    })
+}
+
+/// Dial `addr`, a `host:port`. The error names it, with `note` after it.
+async fn dial(addr: &str, note: &str) -> io::Result<TcpStream> {
+    let stream = TcpStream::connect(addr)
         .await
-        .map_err(|e| io::Error::new(e.kind(), format!("unix:{}: {e}", path.display())))
+        .map_err(|e| io::Error::new(e.kind(), format!("couldn't connect to {addr}{note}: {e}")))?;
+    stream.set_nodelay(true)?;
+    Ok(stream)
+}
+
+/// Dial a server's queue, at `host:port`. The error names it.
+pub async fn connect_tcp(addr: &str) -> io::Result<TcpStream> {
+    dial(addr, "").await
+}
+
+/// An `http://` address a client dials: a server's `--http-port`, or a proxy
+/// in front of one.
+#[derive(Debug, PartialEq, Eq)]
+pub struct HttpAddr {
+    /// The `host:port` to connect to: port 80 if the address has none.
+    pub connect: String,
+    /// The host, and port if any, as given, for the `Host` header.
+    pub host: String,
+    /// Where to ask for the upgrade: [`crate::http::TUBER_PATH`], unless the
+    /// address has a path.
+    pub path: String,
+}
+
+impl HttpAddr {
+    /// Dial it. The error names the port, and says so if it's the default:
+    /// `http://host` for a tuber on 8080 is an easy slip.
+    pub async fn connect(&self) -> io::Result<TcpStream> {
+        let note = match self.connect == self.host {
+            true => "",
+            false => " (the default port for http://)",
+        };
+        dial(&self.connect, note).await
+    }
+}
+
+/// The `http://` address in `addr`, or `None` if it isn't one. `https://` is
+/// refused for now: the client has no TLS.
+pub fn http_addr(addr: &str) -> Option<io::Result<HttpAddr>> {
+    if addr.starts_with("https://") {
+        return Some(Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{addr}: tuber's client can't speak TLS yet, so use http://"),
+        )));
+    }
+    let rest = addr.strip_prefix("http://")?;
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    if authority.is_empty() || authority.contains('@') {
+        return Some(Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{addr}: expected http://host[:port][/path]"),
+        )));
+    }
+    // A port follows the last colon, unless that's inside an IPv6 address's
+    // brackets.
+    let has_port = authority
+        .rfind(':')
+        .is_some_and(|i| !authority[i..].contains(']'));
+    let connect = match has_port {
+        true => authority.to_string(),
+        false => format!("{authority}:80"),
+    };
+    let path = match path {
+        "" | "/" => crate::http::TUBER_PATH,
+        path => path,
+    };
+    Some(Ok(HttpAddr {
+        connect,
+        host: authority.to_string(),
+        path: path.to_string(),
+    }))
 }
 
 /// What the server accepts connections on.
@@ -183,6 +262,69 @@ fn file_id(path: &Path) -> Option<FileId> {
 mod tests {
     use super::*;
     use std::sync::Barrier;
+
+    fn http(addr: &str) -> HttpAddr {
+        http_addr(addr).unwrap().unwrap()
+    }
+
+    #[test]
+    fn an_http_address_names_where_to_connect_and_what_to_ask_for() {
+        let addr = http("http://q.example.com:8080");
+        assert_eq!(addr.connect, "q.example.com:8080");
+        assert_eq!(addr.host, "q.example.com:8080");
+        assert_eq!(addr.path, "/tuber");
+
+        let addr = http("http://q.example.com/");
+        assert_eq!(addr.connect, "q.example.com:80");
+        assert_eq!(addr.host, "q.example.com");
+        assert_eq!(addr.path, "/tuber");
+
+        assert_eq!(
+            http("http://q.example.com/queue/tuber").path,
+            "/queue/tuber"
+        );
+        assert_eq!(http("http://[::1]").connect, "[::1]:80");
+        assert_eq!(http("http://[::1]:11301").connect, "[::1]:11301");
+    }
+
+    #[test]
+    fn other_addresses_are_not_http_ones() {
+        for addr in ["localhost:11300", "unix:/run/tuber.sock", "q.example.com"] {
+            assert!(http_addr(addr).is_none(), "{addr}");
+        }
+        for addr in [
+            "https://q.example.com",
+            "http://",
+            "http:///tuber",
+            "http://u@q",
+        ] {
+            let refused = http_addr(addr).unwrap().unwrap_err();
+            assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "{addr}");
+        }
+    }
+
+    /// A failed connection names where it tried, and says when the port is
+    /// one the address didn't give.
+    #[tokio::test]
+    async fn a_failed_connection_names_the_address() {
+        // Port 1 is tcpmux's, which nothing runs, and no test is given it.
+        let addr = "127.0.0.1:1";
+        let plain = connect_tcp(addr).await.unwrap_err();
+        assert_eq!(plain.kind(), io::ErrorKind::ConnectionRefused);
+        let tried = format!("couldn't connect to {addr}: ");
+        assert!(plain.to_string().starts_with(&tried), "{plain}");
+
+        let mut http = http_addr(&format!("http://{addr}")).unwrap().unwrap();
+        let given = http.connect().await.unwrap_err();
+        assert!(given.to_string().starts_with(&tried), "{given}");
+
+        // As if it were the default, since something may listen on port 80.
+        http.host = "127.0.0.1".to_string();
+        let default = http.connect().await.unwrap_err();
+        assert_eq!(default.kind(), io::ErrorKind::ConnectionRefused);
+        let tried = format!("couldn't connect to {addr} (the default port for http://): ");
+        assert!(default.to_string().starts_with(&tried), "{default}");
+    }
 
     /// Of several servers started at once on the socket file a killed one
     /// left, one gets it. Two could: one removed the file the other had just

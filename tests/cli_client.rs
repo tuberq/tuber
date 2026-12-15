@@ -99,6 +99,24 @@ impl Server {
         self.tube_stat(tube, "current-jobs-ready")
     }
 
+    /// Put `body` into `tube` over the protocol directly, as the `tuber` CLI
+    /// can't send every body: one with a NUL byte, say.
+    fn put_raw(&self, tube: &str, body: &[u8]) {
+        let mut conn = TcpStream::connect(self.addr()).unwrap();
+        let mut request = format!("use {tube}\r\nput 0 0 60 {}\r\n", body.len()).into_bytes();
+        request.extend_from_slice(body);
+        request.extend_from_slice(b"\r\n");
+        conn.write_all(&request).unwrap();
+        let mut reader = BufReader::new(conn);
+        let (mut using, mut inserted) = (String::new(), String::new());
+        reader.read_line(&mut using).unwrap();
+        reader.read_line(&mut inserted).unwrap();
+        assert!(
+            inserted.starts_with("INSERTED"),
+            "put answered {inserted:?}"
+        );
+    }
+
     /// One field of `stats-tube <tube>` (0 if there is no such tube), read
     /// over the protocol directly so the check doesn't depend on the client
     /// code under test.
@@ -556,6 +574,47 @@ fn rejected_put_with_both_pipes_closed_still_exits_1() {
     );
     assert_eq!(out.status.code(), Some(1), "101 means it panicked");
     assert_eq!(server.ready_count("default"), 1);
+}
+
+#[test]
+fn work_buries_a_job_no_shell_can_run_and_carries_on() {
+    // `sh -c` can't be given either body: no argument can hold a NUL byte,
+    // and none can be 2 MB (Linux allows 128 KiB, macOS 1 MiB for them all).
+    // Each is buried, and the workers go on to the next job rather than
+    // stopping, or ending their sessions so the server puts it back.
+    let server = Server::start(&["-z", "4m"]);
+    server.put_raw("w", b"true\0x");
+    let mut long = b": ".to_vec();
+    long.resize(2_000_000, b'x');
+    server.put_raw("w", &long);
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let mut worker = spawn(
+        &["work", "-a", &server.addr(), "-t", "w", "-j", "2"],
+        &[],
+        None,
+        Stdio::null(),
+        log.reopen().unwrap().into(),
+    );
+
+    let until = |field: &str, n: u64| {
+        (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(50));
+            server.tube_stat("w", field) == n
+        })
+    };
+    assert!(until("current-jobs-buried", 2), "both weren't buried");
+    run(&["put", "-a", &server.addr(), "-t", "w", "true"], &[], None);
+    assert!(until("cmd-delete", 1), "the workers didn't go on");
+    assert!(worker.try_wait().unwrap().is_none(), "the workers stopped");
+
+    Command::new("kill")
+        .args(["-TERM", &worker.id().to_string()])
+        .status()
+        .unwrap();
+    assert_eq!(worker.wait().unwrap().code(), Some(0));
+    let log = std::fs::read_to_string(log.path()).unwrap();
+    assert_eq!(log.matches("can't be run").count(), 2, "{log}");
+    assert!(!log.contains("session ended"), "{log}");
 }
 
 #[test]

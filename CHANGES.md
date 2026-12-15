@@ -1,5 +1,13 @@
 # Changes
 
+## Unreleased
+
+**Clients can connect over HTTP**, the first step to running tuber behind a proxy that adds TLS and, later, authentication. With `--http-port`, a client sends `GET /tuber` with `Upgrade: tuber`, and after tuber's `101 Switching Protocols` the connection carries the ordinary protocol. The `tuber` commands take `-a http://host:port`, and `tuber work` stops at once on a `401` or `403`, or when given one port for the other, rather than retrying for minutes. It answers `/status` and `/metrics` too, so a proxy in front can decide who reaches each, and it opens before the WAL is read, so `/status` there says `starting` while `/tuber` is a `503`. The queue's port is unchanged, so clients can move one at a time. It listens on `127.0.0.1` whatever `-l` is, since it's for a proxy in front; `--http-listen` sets the address, and can be a Unix socket. Nothing changes without the flag, and beanstalkd clients keep the queue's port. [More](README.md#http).
+
+**`tuber work` buries a job no shell can be given**: one whose body has a NUL byte, or is longer than the system allows an argument (128 KiB on Linux). It had ended the worker's session, so the server put the job back, and the next worker failed on it the same way until the server buried it as lost.
+
+**A command that can't connect says where it tried**, as in `couldn't connect to localhost:11300: Connection refused`. It gave only the reason. For an `http://` address without a port, it adds that 80 is the default.
+
 ## v0.29.0
 
 **Upgrading from 0.28.0: run tuber under something that restarts it,** since a server whose disk fails now exits (below). And if a check or script reads `binlog-failed` (`tuber_binlog_failed` in `/metrics`), it's gone; tuber-cli, tuber-tui and the Ruby gem read a missing one as false. The WAL (v10) and TOAST (v2) formats are unchanged.

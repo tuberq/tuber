@@ -20,6 +20,7 @@ pub mod conn;
 pub mod ee;
 pub mod heap;
 pub mod histogram;
+pub mod http;
 pub mod job;
 pub mod metrics;
 pub mod mirror;

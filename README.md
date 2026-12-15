@@ -640,6 +640,8 @@ tuber server [OPTIONS]
 | `--loss-delay` | `TUBER_LOSS_DELAY` | `30` | Seconds a job waits after being lost twice in a row, doubling with each loss after that up to 5 minutes. `0` is no wait. Max 300. |
 | `--metrics-port` | `TUBER_METRICS_PORT` | — | Port to serve [`/metrics`](#prometheus-metrics) and [`/status`](#readiness--health-checks) on, over HTTP |
 | `--metrics-listen` | `TUBER_METRICS_LISTEN` | the `-l` address, or `127.0.0.1` if that's a Unix socket | Address `--metrics-port` listens on. Set it to keep metrics private while the queue port is public, e.g. `-l 0.0.0.0 --metrics-listen 127.0.0.1`. |
+| `--http-port` | `TUBER_HTTP_PORT` | — | Port where clients can also connect [over HTTP](#http), upgrading to the protocol |
+| `--http-listen` | `TUBER_HTTP_LISTEN` | `127.0.0.1`, whatever `-l` is | Address `--http-port` listens on, or `unix:<path>`, which needs no `--http-port`. [Where](#http) has why. |
 | `--name` | `TUBER_NAME` | — | Instance name (shown in stats and metrics) |
 
 ```bash
@@ -654,6 +656,9 @@ tuber server --max-jobs-size 2g -b /var/lib/tuber -s 100g --metrics-port 9100
 
 # Listen on a Unix socket instead of a port
 tuber server -l unix:/run/tuber/tuber.sock
+
+# Let clients connect over HTTP too
+tuber server --http-port 8080
 ```
 
 #### Unix sockets
@@ -679,6 +684,61 @@ TUBER_URL=unix:tmp/tuber.sock      # tuber put, work, stats, tubes, schedules
   is still a TCP port, on `127.0.0.1` unless `--metrics-listen` says otherwise.
 - **Clients.** The `tuber` commands connect to one, as can any beanstalkd client
   that supports Unix sockets. tuber-cli, tuber-tui and the Ruby gem can't yet.
+
+#### HTTP
+
+`--http-port <port>` lets clients connect over HTTP as well. A client asks
+for the protocol on a new connection:
+
+```
+GET /tuber HTTP/1.1
+Host: queue.example.com
+Connection: Upgrade
+Upgrade: tuber
+```
+
+Once tuber answers `101 Switching Protocols`, the connection carries the
+ordinary protocol, as on the queue's port, and it's the same server: a job put
+over one is reserved over the other. A request for `/tuber` that doesn't ask to
+upgrade to `tuber`, a websocket say, gets `426`, naming `tuber`.
+
+It also answers [`/status`](#readiness--health-checks) and
+[`/metrics`](#prometheus-metrics), as `--metrics-port` does, and `404` for any
+other path. A proxy in front decides who reaches each: say `/tuber` and
+`/metrics` behind authentication, and `/status` open for a load balancer.
+
+It opens before the WAL is read, as `--metrics-port` does, so during a start
+`/status` says `starting` and how far it's got, while `/tuber` gets `503
+Service Unavailable` until tuber can serve, as it does again while tuber
+stops. The queue's port still opens only once tuber can serve. Both serve the
+same queue, so clients can move to HTTP one at a time.
+
+It's there so a proxy can stand in front, for TLS and, later, authentication.
+tuber's client doesn't speak TLS yet, so for now it's plain HTTP: through a
+proxy on a private network, or straight to tuber with `--http-listen` set to an
+address clients can reach (below). The proxy has to pass the
+upgrade through. Caddy's `reverse_proxy` does; check any other, as some pass
+only websockets.
+
+- **Clients.** The `tuber` commands take `-a http://host[:port][/path]`: port
+  80 and path `/tuber` unless given, the path for a proxy that puts tuber
+  elsewhere. A refused upgrade is an error naming the status, as `answered 401
+  Unauthorized`; `tuber work` tries again after a `503`, as after any failed
+  connection, but not after a `401` or `403`, or when it's given one port
+  for the other: an `http://` address at the queue's port, or a plain one at
+  the HTTP port. tuber-cli, tuber-tui and the Ruby gem can't yet, and
+  beanstalkd clients never will: they keep the queue's port.
+- **Where.** It listens on `127.0.0.1`, whatever `-l` is, because it's for a
+  proxy in front. Once tuber takes who a client is from that proxy's headers,
+  anything that reached the port without going through the proxy could write
+  its own. `--http-listen` sets the address, which can be a `unix:<path>` of
+  its own; that needs no `--http-port`. With the proxy in another container,
+  share a socket, or use `--http-listen 0.0.0.0` on a network only the two of
+  them are on. Wherever it listens, it answers `/metrics` whatever
+  `--metrics-listen` says.
+- **Limits.** Its connections count toward `--max-connections` with the queue
+  port's. A request has 10 seconds to arrive, in lines of up to 8 KiB and at
+  most 100 headers.
 
 #### Sizing `--max-job-size`
 
@@ -778,7 +838,7 @@ tuber put [OPTIONS] [BODY]
 | `-g`, `--grp` | — | Group name (for job grouping) |
 | `--aft` | — | After-group dependency (wait for this group to complete) |
 | `-c`, `--con` | — | Concurrency key — `key` or `key:N` (N = max concurrent reservations, default 1) |
-| `-a`, `--addr` | `$TUBER_URL`, `$TUBER_ADDR`, `$BEANSTALKD_URL`, or `localhost:11300` | Server address: `host:port`, `host`, `:port`, or `unix:<path>` |
+| `-a`, `--addr` | `$TUBER_URL`, `$TUBER_ADDR`, `$BEANSTALKD_URL`, or `localhost:11300` | Server address: `host:port`, `host`, `:port`, `unix:<path>`, or `http://host[:port][/path]` ([HTTP](#http)) |
 
 ```bash
 # Put a job on a specific tube with priority
@@ -810,8 +870,8 @@ All client commands (`put`, `work`, `stats`, `tubes`) take the server address
 from `-a`, else the first of `TUBER_URL`, `TUBER_ADDR` and `BEANSTALKD_URL`
 that is set. `TUBER_URL` is the variable the Ruby gem reads and tuber-cli and
 tuber-tui read first, so one setting points every client at the same server.
-Despite the name it takes a bare address (`host:port` or `unix:<path>`), not a
-URL.
+Despite the name it takes a bare address (`host:port` or `unix:<path>`), or an
+`http://` URL for [HTTP](#http).
 
 ### Work
 
@@ -825,14 +885,16 @@ tuber work [OPTIONS]
 |---|---|---|
 | `-t`, `--tube` | `default` | Tube to watch |
 | `-j`, `--parallel` | `1` | Number of parallel workers |
-| `-a`, `--addr` | `$TUBER_URL`, `$TUBER_ADDR`, `$BEANSTALKD_URL`, or `localhost:11300` | Server address: `host:port`, `host`, `:port`, or `unix:<path>` |
+| `-a`, `--addr` | `$TUBER_URL`, `$TUBER_ADDR`, `$BEANSTALKD_URL`, or `localhost:11300` | Server address: `host:port`, `host`, `:port`, `unix:<path>`, or `http://host[:port][/path]` ([HTTP](#http)) |
 
 ```bash
 # Process jobs from the "emails" tube with 4 workers
 tuber work -t emails -j 4
 ```
 
-A command that exits 0 deletes its job; any other exit buries it. Jobs inherit
+A command that exits 0 deletes its job; any other exit buries it. A job whose
+body no shell can be given is buried too: one with a NUL byte, or longer than
+the system allows an argument (128 KiB on Linux). Jobs inherit
 the worker's stdout, so don't pipe it into something that exits early (`| head`):
 once the reader is gone, a job that prints fails on the closed pipe and is
 buried. The worker's own log lines go to stderr and are safe to pipe.
@@ -847,7 +909,7 @@ tuber tubes [OPTIONS]
 
 | Option | Default | Description |
 |---|---|---|
-| `-a`, `--addr` | `$TUBER_URL`, `$TUBER_ADDR`, `$BEANSTALKD_URL`, or `localhost:11300` | Server address: `host:port`, `host`, `:port`, or `unix:<path>` |
+| `-a`, `--addr` | `$TUBER_URL`, `$TUBER_ADDR`, `$BEANSTALKD_URL`, or `localhost:11300` | Server address: `host:port`, `host`, `:port`, `unix:<path>`, or `http://host[:port][/path]` ([HTTP](#http)) |
 
 ```bash
 $ tuber tubes
@@ -866,7 +928,7 @@ tuber schedules [OPTIONS]
 | Option | Default | Description |
 |---|---|---|
 | `-o`, `--owner` | — | Only this owner's entries |
-| `-a`, `--addr` | `$TUBER_URL`, `$TUBER_ADDR`, `$BEANSTALKD_URL`, or `localhost:11300` | Server address: `host:port`, `host`, `:port`, or `unix:<path>` |
+| `-a`, `--addr` | `$TUBER_URL`, `$TUBER_ADDR`, `$BEANSTALKD_URL`, or `localhost:11300` | Server address: `host:port`, `host`, `:port`, `unix:<path>`, or `http://host[:port][/path]` ([HTTP](#http)) |
 
 ```bash
 $ tuber schedules
@@ -885,7 +947,7 @@ tuber stats [OPTIONS]
 | Option | Default | Description |
 |---|---|---|
 | `-t`, `--tube` | — | Tube name (omit for global stats) |
-| `-a`, `--addr` | `$TUBER_URL`, `$TUBER_ADDR`, `$BEANSTALKD_URL`, or `localhost:11300` | Server address: `host:port`, `host`, `:port`, or `unix:<path>` |
+| `-a`, `--addr` | `$TUBER_URL`, `$TUBER_ADDR`, `$BEANSTALKD_URL`, or `localhost:11300` | Server address: `host:port`, `host`, `:port`, `unix:<path>`, or `http://host[:port][/path]` ([HTTP](#http)) |
 
 ```bash
 # Global stats

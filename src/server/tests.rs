@@ -7277,3 +7277,72 @@ fn state_times_keep_in_step_with_the_jobs() {
     }
     assert!(ready_seen > 20, "only ever {ready_seen} ready at once");
 }
+
+/// Where `--http-port` and `--http-listen` put the HTTP front.
+#[test]
+fn the_http_front_listens_where_the_flags_say() {
+    let at = |port, listen| http_front_addr(port, listen).unwrap();
+    assert_eq!(at(None, None), None);
+    // Loopback, not the queue's address: it's for a proxy in front.
+    assert_eq!(at(Some(8080), None), Some(("127.0.0.1".into(), 8080)));
+    assert_eq!(
+        at(Some(8080), Some("10.0.0.1")),
+        Some(("10.0.0.1".into(), 8080))
+    );
+    // A Unix socket needs no port, and ignores one.
+    for port in [None, Some(8080)] {
+        assert_eq!(
+            at(port, Some("unix:/run/h.sock")),
+            Some(("unix:/run/h.sock".into(), 0))
+        );
+    }
+    let refused = http_front_addr(None, Some("10.0.0.1")).unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+}
+
+/// What the HTTP front answers `request` with.
+async fn http_front_answer(front: &HttpFront, request: &str) -> String {
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let (mut client_read, mut client_write) = tokio::io::split(client);
+    client_write.write_all(request.as_bytes()).await.unwrap();
+    let (server_read, server_write) = tokio::io::split(server);
+    http_connection(server_read, server_write, front).await;
+    let mut reply = String::new();
+    tokio::io::AsyncReadExt::read_to_string(&mut client_read, &mut reply)
+        .await
+        .unwrap();
+    reply
+}
+
+/// While the server starts, the HTTP front says so on `/status`, and refuses
+/// `/tuber` until it serves, rather than staying closed.
+#[tokio::test]
+async fn the_http_front_refuses_the_protocol_until_the_server_serves() {
+    let status = Arc::new(Status::default());
+    status.progress.set_fraction("reading WAL", 42, 100);
+    let front = HttpFront {
+        status: Arc::clone(&status),
+        fd_budget: Arc::new(FdBudget::new(None)),
+        max_job_size: 1024,
+    };
+    let upgrade = "GET /tuber HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: tuber\r\n\r\n";
+    let refused = http_front_answer(&front, upgrade).await;
+    assert!(
+        refused.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+        "{refused}"
+    );
+
+    let starting = http_front_answer(&front, "GET /status HTTP/1.1\r\n\r\n").await;
+    assert!(starting.starts_with("HTTP/1.1 503 "), "{starting}");
+    assert!(
+        starting.contains(r#"{"state":"starting","step":"reading WAL","percent":42}"#),
+        "{starting}"
+    );
+
+    let metrics = http_front_answer(&front, "GET /metrics HTTP/1.1\r\n\r\n").await;
+    assert!(metrics.starts_with("HTTP/1.1 503 "), "{metrics}");
+
+    status.stopping();
+    let refused = http_front_answer(&front, upgrade).await;
+    assert!(refused.starts_with("HTTP/1.1 503 "), "{refused}");
+}
