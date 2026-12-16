@@ -89,7 +89,7 @@ in is never refused, so a plain retry is safe.
   longer fit in a WAL segment. That takes segments far smaller than the
   default.
 
-`stats-job` lists a job's groups. Up to 0.31.0 a duplicate's group was dropped,
+`stats-job` lists a job's groups. Up to 0.32.0 a duplicate's group was dropped,
 with the same reply, and an `aft:` job on it could run too early.
 
 #### Naming the tube on the put

@@ -2286,6 +2286,47 @@ fn a_join_that_would_close_a_cycle_is_refused_and_changes_nothing() {
     assert_groups_agree(&s);
 }
 
+/// A job its group has let go can't be held by it again, so it can join a
+/// group that one waits on. Here it was buried without being reserved, as its
+/// body couldn't be read, and the put that kicks it has a delay.
+#[test]
+fn a_released_aft_job_that_is_kicked_with_a_delay_can_join_what_its_group_waits_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = reopen(dir.path());
+    let c = register(&mut s);
+    // Group a has no jobs yet, so this one is ready at once.
+    let id = put_new(&mut s, c, "put 5 0 60 1 idp:k grp:b aft:a");
+    let body = s.jobs[&id].body.clone();
+    poison_body(&mut s, id);
+    assert_eq!(
+        say(&mut s, c, "reserve-with-timeout 0"),
+        Response::InternalError
+    );
+    assert_eq!(
+        (s.jobs[&id].state, s.jobs[&id].reserve_ct),
+        (JobState::Buried, 0)
+    );
+    s.jobs.get_mut(&id).unwrap().body = body;
+
+    let in_w = put_new(&mut s, c, "put 5 0 60 1 grp:w");
+    let in_a = put_new(&mut s, c, "put 5 0 60 1 grp:a aft:w");
+    assert_eq!(
+        say(&mut s, c, "put 5 60 60 1 idp:k grp:w"),
+        Response::InsertedDup(id, "KICKED", None)
+    );
+    assert_groups_agree(&s);
+
+    drop(s);
+    let mut s = reopen(dir.path());
+    assert_groups_agree(&s);
+    let c = register(&mut s);
+    make_ready(&mut s, id);
+    for id in [in_w, id, in_a] {
+        assert_eq!(s.jobs[&id].state, JobState::Ready, "job {id} is held");
+        say(&mut s, c, &format!("delete {id}"));
+    }
+}
+
 #[test]
 fn a_job_its_group_has_let_go_can_join_that_group() {
     // It was held by x, and no longer is, so nothing can wait for ever.
@@ -4097,6 +4138,74 @@ fn test_parse_bytes_variants() {
     assert!(parse_bytes("").is_err());
     assert!(parse_bytes("nope").is_err());
     assert!(parse_bytes("1.5g").is_err()); // decimals not supported
+}
+
+/// A job can be buried without ever being reserved, when its body can't be
+/// read. Its group released it before that, so a put that kicks it with a
+/// delay doesn't have it wait for the group again, nor does a restart.
+#[test]
+fn a_released_aft_job_is_not_held_again_by_the_delay_of_a_put_that_kicks_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = reopen(dir.path());
+    let c = register(&mut s);
+    let put = |s: &mut ServerState, delay: u32, idp: Option<&str>, grp: &str, aft: &str| {
+        let cmd = Command::Put {
+            pri: 0,
+            delay,
+            ttr: 10,
+            bytes: 1,
+            tube: None,
+            ext: JobExt {
+                idempotency_key: idp.map(|key| (key.into(), 0)),
+                group: Some(grp.into()),
+                after_group: Some(aft.into()),
+                ..Default::default()
+            },
+        };
+        s.handle_command(c, cmd, Some(b"x".to_vec()))
+    };
+    // Group a has no jobs yet, so this one is ready at once.
+    let Response::Inserted(id) = put(&mut s, 0, Some("k"), "b", "a") else {
+        panic!("not inserted")
+    };
+    let body = s.jobs[&id].body.clone();
+    poison_body(&mut s, id);
+    let reserve = Command::ReserveWithTimeout { timeout: 0 };
+    assert_eq!(s.handle_command(c, reserve, None), Response::InternalError);
+    assert_eq!(
+        (s.jobs[&id].state, s.jobs[&id].reserve_ct),
+        (JobState::Buried, 0)
+    );
+
+    // The disk reads again, and group a has a job by now.
+    s.jobs.get_mut(&id).unwrap().body = body;
+    let member = put_tagged(&mut s, c, Some("a"), None);
+    assert_eq!(
+        put(&mut s, 60, Some("k"), "b", "a"),
+        Response::InsertedDup(id, "KICKED", None)
+    );
+    assert_eq!(s.jobs[&id].state, JobState::Delayed);
+    // Nothing in group b waits on a, so a job in a may wait on b.
+    let Response::Inserted(after_b) = put(&mut s, 0, None, "a", "b") else {
+        panic!("not inserted")
+    };
+
+    drop(s);
+    let mut s = reopen(dir.path());
+    make_ready(&mut s, id);
+    assert_eq!(
+        s.jobs[&id].state,
+        JobState::Ready,
+        "held by its group again"
+    );
+    let c = register(&mut s);
+    for id in [id, member, after_b] {
+        s.handle_command(c, Command::ReserveJob { id }, None);
+        assert_eq!(
+            s.handle_command(c, Command::Delete { id }, None),
+            Response::Deleted
+        );
+    }
 }
 
 #[test]

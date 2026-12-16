@@ -317,7 +317,7 @@ There is still only one job for the book, and both lists wait for it. The same g
 
 If the job can't be added to the group, the put is refused and changes nothing. That's `BAD_FORMAT CYCLE` if the groups would wait on each other, and `OUT_OF_MEMORY` once a job is in 1,000 groups. [All the cases](docs/protocol.md#a-duplicates-group).
 
-Up to 0.31.0 the duplicate's group was dropped, with the same reply, and list-b's job could run before the price was in.
+Up to 0.32.0 the duplicate's group was dropped, with the same reply, and list-b's job could run before the price was in.
 
 #### Cooldown TTL
 

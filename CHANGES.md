@@ -2,17 +2,25 @@
 
 ## Unreleased
 
-**Upgrading from 0.31.0: a buried job with an `idp:` key is now tried again by the next put of that key** (below). Check for:
+**Upgrading from 0.32.0: check puts with both `idp:` and `grp:`.** A duplicate now adds its group to the job (below), so:
 
-- **Jobs that fail every time.** One that stayed buried is now tried once for each put or schedule fire that finds it so. Work you buried to stop it won't stay stopped while something still puts it: delete the job, or stop the puts.
-- **Clients that look for `BURIED` in a put's reply** to kick the job themselves. They'll see `KICKED` instead, and have nothing left to do.
-- **Puts with both `idp:` and `grp:`.** A duplicate now adds its group to the job (below), so an `aft:` job that used to run early waits, and a duplicate whose groups would wait on each other gets `BAD_FORMAT CYCLE`.
+- **An `aft:` job that used to run early waits**, for a buried job too.
+- **A duplicate can be refused**, if its job can't join the group.
 
-The WAL (v10) and TOAST (v2) formats are unchanged. An older v10 tuber started on this one's WAL skips the groups duplicates added.
+The WAL and TOAST formats are unchanged. An older tuber started on this one's WAL skips the groups duplicates added.
 
 **A duplicate put adds its `grp:` group to the job it matched** ([#68](https://github.com/tuberq/tuber/issues/68)). The group used to be dropped without a word. So if two batches wanted the same work, with one `idp:` key, the second was told it was queued, but its `aft:` job didn't wait for it and could run too early. Now the one job is in both groups, and each batch waits for it, across a restart too. If the job can't join, the put is refused and changes nothing: `BAD_FORMAT CYCLE` if the groups would wait on each other, `OUT_OF_MEMORY` past 1,000 groups or a full budget. A retry that names a group the job is in already is never refused. [More](README.md#a-duplicate-joins-its-group).
 
 `stats-job` has two new fields, `groups` and `group-count`, and `reserve-meta`, `list-jobs` and `list-reserved` give `group-count` for a job in more than one. `group` is still the first.
+
+## v0.32.0
+
+**Upgrading from 0.31.0: a buried job with an `idp:` key is now tried again by the next put of that key** (below). Check for:
+
+- **Jobs that fail every time.** One that stayed buried is now tried once for each put or schedule fire that finds it so. Work you buried to stop it won't stay stopped while something still puts it: delete the job, or stop the puts.
+- **Clients that look for `BURIED` in a put's reply** to kick the job themselves. They'll see `KICKED` instead, and have nothing left to do.
+
+The WAL and TOAST formats are unchanged.
 
 **A put whose `idp:` key names a buried job kicks it, and is answered `INSERTED <id> KICKED`** ([#62](https://github.com/tuberq/tuber/issues/62)). The job used to stay buried, the reply was `INSERTED <id> BURIED`, and nothing was queued. Most producers never looked, and a schedule can't, so one failure quietly stopped that work for good: a mail poll that failed once brought in no mail for six weeks. Now asking for the work again tries it again. There is still only one job for a key, so failures don't pile up. The job runs with its own body, not the new put's, and after the put's delay if it has one. `put-batch` and schedules do the same. A job whose body tuber can't read stays buried, and is answered `BURIED` as before. [More](README.md#a-put-kicks-a-buried-job).
 
@@ -23,6 +31,8 @@ The WAL (v10) and TOAST (v2) formats are unchanged. An older v10 tuber started o
 With `--max-job-size` over 16 MiB, `max-put-batch-bytes` is 256 bytes larger, to fit the longer line.
 
 **Kick a lot of buried jobs a few at a time: `kick-buried <tube> <count> before=<time>`.** A job that fails again is buried again behind the rest, so kicking 100 at a time, over and over, came round to the same jobs and never ran out. With `before=`, set to when you started, only the jobs that were buried by then are kicked, and `KICKED 0` means they've all been tried. It takes the times `list-jobs` does, and goes with `reason=`. Tuber 0.31.0 answers it `BAD_FORMAT` and kicks nothing. [More](docs/protocol.md#kick-buried-tube-count-beforetime-reasonnamern).
+
+**A start makes sure the names of its WAL and TOAST files are on disk, not only their contents.** If tuber was killed just after creating one, then started again, a power cut could take the whole file, and with it jobs it had answered `INSERTED`. It was found in a simulated crash, not on a real disk: ext4, XFS and btrfs normally save a new file's name with its first fsync.
 
 ## v0.31.0
 

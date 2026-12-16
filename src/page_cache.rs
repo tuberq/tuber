@@ -38,7 +38,8 @@ use std::path::Path;
 ///   folder that says so and a disk that may not. The next start appends to
 ///   that segment, and a power cut could then take the whole file.
 ///
-/// A missing `dir` is fine: it's a first start.
+/// A missing `dir` is fine: it's a first start. So is a read-only volume,
+/// which `tuber check` may be given (`unless_read_only`).
 pub fn drop_cached(dir: &Path, prefix: &str) -> io::Result<()> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -56,7 +57,7 @@ pub fn drop_cached(dir: &Path, prefix: &str) -> io::Result<()> {
             io::Error::new(e.kind(), format!("{what} {}: {e}", path.display()))
         };
         let file = File::open(&path).map_err(|e| context("opening", e))?;
-        fsync_file(&path, || file.sync_all()).map_err(|e| context("fsync", e))?;
+        unless_read_only(fsync_file(&path, || file.sync_all())).map_err(|e| context("fsync", e))?;
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
@@ -76,5 +77,19 @@ pub fn drop_cached(dir: &Path, prefix: &str) -> io::Result<()> {
             }
         }
     }
-    fsync_dir(dir).map_err(|e| io::Error::new(e.kind(), format!("fsync {}: {e}", dir.display())))
+    unless_read_only(fsync_dir(dir))
+        .map_err(|e| io::Error::new(e.kind(), format!("fsync {}: {e}", dir.display())))
+}
+
+/// An fsync's result, but fine if macOS refused it because the volume is
+/// read-only: nothing there can be waiting for the disk. Linux answers such
+/// an fsync with success, and gives this error when it has stopped writing to
+/// a failing disk, so there it stays an error.
+fn unless_read_only(fsync: io::Result<()>) -> io::Result<()> {
+    match fsync {
+        Err(e) if cfg!(target_os = "macos") && e.kind() == io::ErrorKind::ReadOnlyFilesystem => {
+            Ok(())
+        }
+        result => result,
+    }
 }

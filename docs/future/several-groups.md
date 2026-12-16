@@ -1,6 +1,6 @@
 # Several `grp:` groups on one job
 
-> **Status: built, for the release after 0.31.0 (#68) (2026-12-16).** How to
+> **Status: built, for the release after 0.32.0 (#68) (2026-12-16).** How to
 > use it is in [protocol.md](../protocol.md#a-duplicates-group); this is why
 > it's as it is. It was shelved on 2026-12-10 because nobody was known to hit
 > the bug, and then one of our apps could.

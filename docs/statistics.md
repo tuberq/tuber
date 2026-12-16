@@ -383,8 +383,8 @@ Returns per-job statistics in YAML format.
 | `idempotency-key` | Idempotency key (empty if none) |
 | `idempotency-ttl` | Cooldown TTL in seconds after deletion (0 if none) |
 | `group` | Group name (empty if none): the first, if the job is in several |
-| `groups` | Every [group](protocol.md#a-duplicates-group) the job is in, the first included, with commas between them: `"batch-1,batch-2"` (empty if none). After 0.31.0 |
-| `group-count` | How many groups the job is in. After 0.31.0 |
+| `groups` | Every [group](protocol.md#a-duplicates-group) the job is in, the first included, with commas between them: `"batch-1,batch-2"` (empty if none). After 0.32.0 |
+| `group-count` | How many groups the job is in. After 0.32.0 |
 | `after-group` | After-group dependency (empty if none) |
 | `concurrency-key` | Concurrency key (empty if none) |
 | `concurrency-limit` | The key's limit in force: its `con-set` limit, or else the smallest `:N` declared by its ready and reserved jobs and this one (0 if no key) |

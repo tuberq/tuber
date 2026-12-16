@@ -43,7 +43,7 @@ impl ServerState {
                             self.hold_for_group(&ag, job_id, tube_name);
                         }
                     } else if let Some(job) = self.jobs.get_mut(&job_id) {
-                        let released_by_group = job.after_group().is_some() && job.reserve_ct == 0;
+                        let released_by_group = job.after_group().is_some() && job.never_ready();
                         Self::set_job_state(&mut self.cons, &mut self.rates, &mut self.state_times, job, JobState::Ready);
                         job.deadline_at = None;
                         let key = job.ready_key();

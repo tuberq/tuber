@@ -3299,6 +3299,72 @@ fn set_read_only(dir: &Path, read_only: bool) {
     }
 }
 
+/// A read-only disk image of `dir`, mounted until dropped.
+#[cfg(target_os = "macos")]
+struct ReadOnlyImage(tempfile::TempDir);
+
+#[cfg(target_os = "macos")]
+impl ReadOnlyImage {
+    fn of(dir: &Path) -> ReadOnlyImage {
+        let at = tempfile::tempdir().unwrap();
+        let (image, mount) = (at.path().join("image.dmg"), at.path().join("mnt"));
+        std::fs::create_dir(&mount).unwrap();
+        hdiutil(&["makehybrid", "-quiet", "-hfs", "-o"], &[&image, dir]);
+        hdiutil(
+            &["attach", "-quiet", "-readonly", "-nobrowse", "-mountpoint"],
+            &[&mount, &image],
+        );
+        ReadOnlyImage(at)
+    }
+
+    fn path(&self) -> PathBuf {
+        self.0.path().join("mnt")
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for ReadOnlyImage {
+    fn drop(&mut self) {
+        hdiutil(&["detach", "-quiet", "-force"], &[&self.path()]);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn hdiutil(args: &[&str], paths: &[&Path]) {
+    let status = std::process::Command::new("hdiutil")
+        .args(args)
+        .args(paths)
+        .status()
+        .unwrap();
+    assert!(status.success(), "hdiutil {args:?} {paths:?}: {status}");
+}
+
+/// macOS refuses an fsync on a read-only volume, where Linux has nothing to
+/// do and says so. The check fsyncs what it's about to copy.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn test_check_reads_a_read_only_volume() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let srv = TestServer::start_with_wal(dir.path()).await;
+        let mut c = srv.connect().await;
+        // Too big to keep inline, so there's a TOAST segment to read too.
+        let body = "a".repeat(300);
+        c.mustsend(&format!("put 0 0 60 {}\r\n{body}\r\n", body.len()))
+            .await;
+        c.ckresp("INSERTED 1\r\n").await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(c);
+        let _ = srv.shutdown();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    let image = ReadOnlyImage::of(dir.path());
+    let (code, report) = run_check(&image.path(), &[]).await;
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report_line(&report, "Startup"), "opens cleanly");
+}
+
 #[tokio::test]
 async fn test_check_reports_a_clean_directory_as_its_server_counted_it() {
     let dir = tempfile::tempdir().unwrap();
