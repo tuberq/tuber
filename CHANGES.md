@@ -13,6 +13,8 @@ The WAL and TOAST formats are unchanged. An older tuber started on this one's WA
 
 `stats-job` has two new fields, `groups` and `group-count`, and `reserve-meta`, `list-jobs` and `list-reserved` give `group-count` for a job in more than one. `group` is still the first.
 
+**A restart no longer delays an `aft:` job a second time.** Once a job's own delay was over and only its group held it, a duplicate put that raised its priority saved that delay again. After a restart the job could then wait up to the whole delay once more, even with its group finished.
+
 ## v0.32.0
 
 **Upgrading from 0.31.0: a buried job with an `idp:` key is now tried again by the next put of that key** (below). Check for:
