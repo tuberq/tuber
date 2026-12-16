@@ -1,13 +1,13 @@
 # Changes
 
-## Unreleased
+## v0.33.0
 
 **Upgrading from 0.32.0: check puts with both `idp:` and `grp:`.** A duplicate now adds its group to the job (below), so:
 
 - **An `aft:` job that used to run early waits**, for a buried job too.
 - **A duplicate can be refused**, if its job can't join the group.
 
-The WAL and TOAST formats are unchanged. An older tuber started on this one's WAL skips the groups duplicates added.
+The WAL and TOAST formats are unchanged. Going back to 0.32.0 loses no jobs, but it forgets the groups duplicates added, so an `aft:` job waiting for one can run early.
 
 **A duplicate put adds its `grp:` group to the job it matched** ([#68](https://github.com/tuberq/tuber/issues/68)). The group used to be dropped without a word. So if two batches wanted the same work, with one `idp:` key, the second was told it was queued, but its `aft:` job didn't wait for it and could run too early. Now the one job is in both groups, and each batch waits for it, across a restart too. If the job can't join, the put is refused and changes nothing: `BAD_FORMAT CYCLE` if the groups would wait on each other, `OUT_OF_MEMORY` past 1,000 groups or a full budget. A retry that names a group the job is in already is never refused. [More](README.md#a-duplicate-joins-its-group).
 
