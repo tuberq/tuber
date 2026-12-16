@@ -7822,7 +7822,7 @@ fn reserve_meta_puts_the_job_s_stats_on_the_reserved_line() {
         meta_of(s.handle_command(c, Command::Reserve, None)).as_deref(),
         Some(
             "tube=fetch pri=100 delay=0 ttr=120 age=0 time-ready=0 reserves=1 timeouts=0 \
-             disconnects=0 loss-streak=0 releases=0 buries=0 kicks=0"
+             disconnects=0 loss-streak=0 releases=0 buries=0 kicks=0 releases-since-kick=0"
         )
     );
 }
@@ -7848,7 +7848,7 @@ fn reserve_meta_counts_the_job_s_earlier_tries() {
         meta_of(s.handle_command(c, Command::ReserveJob { id: 1 }, None)).as_deref(),
         Some(
             "tube=default pri=7 delay=30 ttr=60 age=0 time-ready=0 reserves=2 timeouts=0 \
-             disconnects=0 loss-streak=0 releases=1 buries=0 kicks=0"
+             disconnects=0 loss-streak=0 releases=1 buries=0 kicks=0 releases-since-kick=1"
         )
     );
 }
@@ -7880,7 +7880,7 @@ fn reserve_meta_adds_the_tags_the_job_was_put_with() {
     let meta = meta_of(s.handle_command(c, Command::Reserve, None)).unwrap();
     assert!(
         meta.ends_with(
-            " kicks=0 idempotency-key=isbn-978 idempotency-ttl=60 \
+            " kicks=0 releases-since-kick=0 idempotency-key=isbn-978 idempotency-ttl=60 \
              idempotency-until=deleted group=import after-group=fetch \
              concurrency-key=api concurrency-limit=5 concurrency-interval=0"
         ),
@@ -7890,7 +7890,9 @@ fn reserve_meta_adds_the_tags_the_job_was_put_with() {
     s.handle_command(c, put_con_cmd(0, 60, 1, "db", 1), Some(b"y".to_vec()));
     let meta = meta_of(s.handle_command(c, Command::Reserve, None)).unwrap();
     assert!(
-        meta.ends_with(" kicks=0 concurrency-key=db concurrency-limit=1 concurrency-interval=0"),
+        meta.ends_with(
+            " releases-since-kick=0 concurrency-key=db concurrency-limit=1 concurrency-interval=0"
+        ),
         "meta: {meta}"
     );
 }
@@ -9030,6 +9032,115 @@ fn a_cancelled_job_stays_cancelled_after_a_restart() {
     }
     // Its `con:` key is free.
     assert_eq!(reserve_now(&mut s, c), Some(4));
+}
+
+// --- Releases since the last kick (#56) ---
+
+/// `stats-job`'s releases, over the job's life and since its last kick.
+fn releases(s: &mut ServerState, c: u64, id: u64) -> (u32, u32) {
+    let Response::Ok(body) = s.handle_command(c, Command::StatsJob { id }, None) else {
+        panic!("no job {id}");
+    };
+    let body = String::from_utf8(body).unwrap();
+    let field = |name: &str| {
+        let line = body.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(": "));
+        line.unwrap().parse().unwrap()
+    };
+    (field("releases"), field("releases-since-kick"))
+}
+
+fn run(s: &mut ServerState, c: u64, line: &str) -> Response {
+    let cmd = protocol::parse_line(line.as_bytes()).unwrap();
+    s.handle_command(c, cmd, Some(b"x".to_vec()))
+}
+
+/// A worker that buries a job after so many releases gives it as many again
+/// once it's kicked, whichever way that's done.
+#[test]
+fn any_kick_starts_the_count_of_releases_again() {
+    for kick in ["kick-job 1", "kick 1", "kick-buried default 1", "put 0 0 60 1 idp:k"] {
+        let mut s = make_state();
+        let c = register(&mut s);
+        run(&mut s, c, "put 0 0 60 1 idp:k");
+        for n in 1..=2 {
+            assert_eq!(reserve_now(&mut s, c), Some(1));
+            run(&mut s, c, "release 1 0 0");
+            assert_eq!(releases(&mut s, c, 1), (n, n));
+        }
+        assert_eq!(reserve_now(&mut s, c), Some(1));
+        run(&mut s, c, "bury 1 0");
+        assert_eq!(releases(&mut s, c, 1), (2, 2), "a bury isn't a kick");
+        run(&mut s, c, kick);
+        assert_eq!(s.jobs[&1].state, JobState::Ready, "{kick}");
+        assert_eq!(releases(&mut s, c, 1), (2, 0), "{kick}");
+        reserve_now(&mut s, c);
+        run(&mut s, c, "release 1 0 100");
+        assert_eq!(releases(&mut s, c, 1), (3, 1), "{kick}");
+        // Delayed, not buried: any kick counts.
+        run(&mut s, c, "kick-job 1");
+        assert_eq!(releases(&mut s, c, 1), (3, 0), "{kick}");
+    }
+}
+
+/// Losing a job says nothing of how often a worker gave it back.
+#[test]
+fn a_loss_leaves_the_count_of_releases_alone() {
+    let mut s = make_state();
+    let c = register(&mut s);
+    run(&mut s, c, "put 0 0 60 1");
+    reserve_now(&mut s, c);
+    run(&mut s, c, "release 1 0 0");
+    reserve_now(&mut s, c);
+    run_out(&mut s);
+    assert_eq!((s.jobs[&1].timeout_ct, releases(&mut s, c, 1)), (1, (1, 1)));
+
+    let gone = register(&mut s);
+    assert_eq!(reserve_now(&mut s, gone), Some(1));
+    s.unregister_conn(gone);
+    assert_eq!((s.jobs[&1].disconnect_ct, releases(&mut s, c, 1)), (1, (1, 1)));
+}
+
+/// Whether replay counts the changes, or reads the count from the one record
+/// compaction rewrites the job as.
+#[test]
+fn the_count_of_releases_since_a_kick_survives_a_restart() {
+    for compacted in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = reopen(dir.path());
+        let c = register(&mut s);
+        // 1 is kicked and then released again, 2 was never kicked, and 3 has
+        // been kicked since its last release.
+        for _ in 1..=3 {
+            run(&mut s, c, "put 0 0 60 1");
+        }
+        let release = |s: &mut ServerState, id: u64| {
+            run(s, c, &format!("reserve-job {id}"));
+            assert_eq!(run(s, c, &format!("release {id} 0 0")), Response::Released);
+        };
+        let kick = |s: &mut ServerState, id: u64| {
+            run(s, c, &format!("reserve-job {id}"));
+            run(s, c, &format!("bury {id} 0"));
+            assert_eq!(run(s, c, &format!("kick-job {id}")), Response::KickedOne);
+        };
+        for id in [1, 1, 2, 2, 3] {
+            release(&mut s, id);
+        }
+        kick(&mut s, 1);
+        kick(&mut s, 3);
+        release(&mut s, 1);
+        if compacted {
+            for id in 1..=3 {
+                s.wal_write_put(id);
+            }
+        }
+        drop(s);
+
+        let mut s = reopen(dir.path());
+        let c = register(&mut s);
+        for (id, want) in [(1, (3, 1)), (2, (2, 2)), (3, (1, 0))] {
+            assert_eq!(releases(&mut s, c, id), want, "job {id}, compacted: {compacted}");
+        }
+    }
 }
 
 /// Whatever rewrites a held job's record keeps its session.

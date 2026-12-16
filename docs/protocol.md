@@ -413,7 +413,7 @@ them, so a job that isn't listed is no longer this connection's.
 list-reserved
 OK <bytes>
 ---
-- 42 tube=emails pri=100 delay=0 ttr=120 age=31 time-reserved=2 time-left=118 reserves=1 timeouts=0 disconnects=0 loss-streak=0 releases=0 buries=0 kicks=0
+- 42 tube=emails pri=100 delay=0 ttr=120 age=31 time-reserved=2 time-left=118 reserves=1 timeouts=0 disconnects=0 loss-streak=0 releases=0 buries=0 kicks=0 releases-since-kick=0
 ```
 
 Each line is the job's id, then fields as for [`list-jobs`](#list-jobs-tube-buried-limitn-aftertime-reasonnamern),
@@ -521,7 +521,7 @@ Once it's on, every job handed over, by `reserve`, `reserve-with-timeout`,
 byte count:
 
 ```
-RESERVED 42 5 tube=fetch pri=100 delay=0 ttr=120 age=31 time-ready=4 reserves=3 timeouts=0 disconnects=0 loss-streak=0 releases=2 buries=0 kicks=0 group=import
+RESERVED 42 5 tube=fetch pri=100 delay=0 ttr=120 age=31 time-ready=4 reserves=3 timeouts=0 disconnects=0 loss-streak=0 releases=2 buries=0 kicks=0 releases-since-kick=2 group=import
 hello
 ```
 
@@ -529,7 +529,8 @@ hello
 - **The keys and values are `stats-job`'s**, taken as the job is reserved, so
   `reserves` includes this reserve. Every line has `tube`, `pri`, `delay`,
   `ttr`, `age`, `time-ready`, `reserves`, `timeouts`, `disconnects`, `loss-streak`,
-  `releases`, `buries` and `kicks`, and each tag the job was put with: `idempotency-key` with
+  `releases`, `buries`, `kicks` and `releases-since-kick` (after 0.33.0), and
+  each tag the job was put with: `idempotency-key` with
   `idempotency-ttl` and `idempotency-until`, `group` (with `group-count` if
   [duplicates](#a-duplicates-group) have put the job in more than one;
   `stats-job` lists them), `after-group`, `concurrency-key` with
@@ -552,6 +553,31 @@ hello
   would say now, which is 0, as the job is no longer ready. A job that
   `reserve-job` took while it was delayed or buried has 0. `age - delay` isn't
   the same: it counts time spent reserved, buried or held by a group.
+
+#### Giving up on a job
+
+A worker that releases a job when it fails, and buries it after so many tries,
+should count them with `releases-since-kick`, not `releases`:
+
+```
+releases-since-kick >= 5    bury it
+otherwise                   release it, with a delay
+```
+
+`releases` is never reset. Once it's reached the limit, a job that's kicked is
+buried again the first time it fails. `releases-since-kick` goes back to 0 when
+the job is kicked, by any of `kick`, `kick-job`, `kick-buried` or a put of its
+`idp:` key, so a kick gives the job all its tries again. Kicking a delayed job
+does too, so one hurried along gets more tries than one left to wait.
+
+Tuber only counts them. A release can also mean "not now", as when the worker is
+shutting down or a host is rate limiting, and it can't tell which. What it does
+act on is a job that's [lost](../README.md#lost-jobs), which `loss-streak`
+counts.
+
+A beanstalkd or an older tuber has no such field: go by `releases` there. With
+`-b` the count is kept over a restart. A job that was released again after a
+kick before the upgrade may start from 0.
 
 #### DEADLINE_SOON
 
@@ -849,8 +875,8 @@ in. `buried` is the only state it lists so far, and has to be given.
 list-jobs emails buried limit=2
 OK <bytes>
 ---
-- 42 tube=emails pri=100 delay=0 ttr=120 age=9120 buried-at=2026-12-15T14:03:11.482019553Z bury-reason=Net::ReadTimeout reserves=3 timeouts=0 disconnects=0 loss-streak=0 releases=2 buries=1 kicks=0
-- 57 tube=emails pri=100 delay=0 ttr=120 age=8800 buried-at=2026-12-15T14:05:40.007113Z reserves=1 timeouts=0 disconnects=0 loss-streak=0 releases=0 buries=1 kicks=0 group=import
+- 42 tube=emails pri=100 delay=0 ttr=120 age=9120 buried-at=2026-12-15T14:03:11.482019553Z bury-reason=Net::ReadTimeout reserves=3 timeouts=0 disconnects=0 loss-streak=0 releases=2 buries=1 kicks=0 releases-since-kick=2
+- 57 tube=emails pri=100 delay=0 ttr=120 age=8800 buried-at=2026-12-15T14:05:40.007113Z reserves=1 timeouts=0 disconnects=0 loss-streak=0 releases=0 buries=1 kicks=0 releases-since-kick=0 group=import
 ```
 
 Each line is the job's id, then the `key=value` fields

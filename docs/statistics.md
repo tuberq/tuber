@@ -380,6 +380,7 @@ Returns per-job statistics in YAML format.
 | `releases` | Times this job has been released |
 | `buries` | Times this job has been buried |
 | `kicks` | Times this job has been kicked |
+| `releases-since-kick` | Times this job has been released since its last kick, or ever if it hasn't been kicked. [The one to give up on a job by](protocol.md#giving-up-on-a-job). After 0.33.0 |
 | `idempotency-key` | Idempotency key (empty if none) |
 | `idempotency-ttl` | Cooldown TTL in seconds after deletion (0 if none) |
 | `idempotency-until` | What ends the job's [hold on its key](protocol.md#how-long-an-idp-key-is-held): `deleted`, or `reserved` for `idp:<key>:until-reserved` (empty if it has no key). After 0.32.0 |
