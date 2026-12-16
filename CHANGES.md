@@ -17,6 +17,8 @@ The WAL and TOAST formats are unchanged. An older tuber started on this one's WA
 
 `stats-job`, `stats-idp`, `list-jobs`, `list-reserved` and `reserve-meta` have a new field, `idempotency-until`: `deleted` or `reserved`. Tuber 0.32.0 answers the tag `BAD_FORMAT`. Started on this one's WAL, it holds such a key until the job is deleted, and drops any schedule with the tag, with an error in its log, until the app syncs it without.
 
+**A restart no longer delays an `aft:` job a second time.** Once a job's own delay was over and only its group held it, a duplicate put that raised its priority saved that delay again. After a restart the job could then wait up to the whole delay once more, even with its group finished.
+
 ## v0.32.0
 
 **Upgrading from 0.31.0: a buried job with an `idp:` key is now tried again by the next put of that key** (below). Check for:
