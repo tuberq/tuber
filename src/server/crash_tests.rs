@@ -83,7 +83,7 @@ pub(super) fn view(s: &ServerState) -> View {
             Item::Job(*id),
             format!(
                 "{} {state} pri={} body={body:?} reserves={} losses={} releases={} buries={} kicks={} \
-                 reason={:?}",
+                 reason={:?} groups={:?}",
                 job.tube_name,
                 job.priority,
                 job.reserve_ct,
@@ -92,6 +92,7 @@ pub(super) fn view(s: &ServerState) -> View {
                 job.bury_ct,
                 job.kick_ct,
                 job.bury_reason(),
+                job.groups().collect::<Vec<_>>(),
             ),
         );
     }
@@ -166,6 +167,8 @@ pub(super) struct Driver {
     failed: u32,
     /// How many sessions were resumed.
     resumed: u32,
+    /// How many puts of a key in use added its job to another group.
+    joins: u32,
     /// The mirror: the manifests published, the segments handed over, and
     /// the directory each manifest described, with the steps then.
     dir: PathBuf,
@@ -207,6 +210,7 @@ impl Driver {
             faults,
             failed: 0,
             resumed: 0,
+            joins: 0,
             dir: dir.to_path_buf(),
             manifests,
             tap,
@@ -262,6 +266,7 @@ impl Driver {
         let r = f(&mut self.s, self.conn);
         self.history.push(view(&self.s));
         super::sessions::assert_reservations_agree(&self.s);
+        super::tests::assert_groups_agree(&self.s);
         self.mirror();
         // Only the schedule puts into its tube: by `fire`, or by a tick
         // whose clock passed its time.
@@ -286,10 +291,22 @@ impl Driver {
     }
 
     fn put(&mut self, pri: u32, delay: u32, tags: &str, body: &[u8]) -> Response {
-        self.send(
+        let before = self.joined();
+        let resp = self.send(
             &format!("put {pri} {delay} 600 {} {tags}", body.len()),
             Some(body),
-        )
+        );
+        self.joins += (self.joined() > before) as u32;
+        resp
+    }
+
+    /// How many groups jobs are in besides their first.
+    fn joined(&self) -> usize {
+        self.s
+            .jobs
+            .values()
+            .map(|j| j.joined_groups().count())
+            .sum()
     }
 
     /// End a group commit: in strict mode, the fsync its answers wait for.
@@ -443,7 +460,8 @@ fn body(n: usize, len: usize) -> Vec<u8> {
 }
 
 /// A mix of what a server sees, drawn from `rng`: puts with small bodies
-/// (in the WAL) and large ones (in TOAST), `idp:` keys with cooldowns,
+/// (in the WAL) and large ones (in TOAST), `idp:` keys with cooldowns, whose
+/// duplicates join groups,
 /// delays, `con:` keys and batches; reserves, releases, buries, kicks and
 /// deletes; schedule fires, settings, ticks, and passes of TOAST
 /// compaction. In strict mode commands are answered in group commits of one
@@ -482,9 +500,12 @@ pub(super) fn workload(d: &mut Driver, rng: &mut Rng, steps: usize) {
                 d.put(rng.below(3) as u32, 0, "", &body(n, 300 + rng.below(700)));
             }
             30..=36 => {
+                // Twice, in two groups, so one job is in both.
                 let key = format!("idp:key{}:3600", rng.below(6));
                 let len = if rng.below(2) == 0 { 40 } else { 400 };
-                d.put(0, 0, &key, &body(n, len));
+                for group in [n % 5, (n + 1) % 5] {
+                    d.put(1, 0, &format!("{key} grp:g{group}"), &body(n, len));
+                }
             }
             37..=39 => {
                 d.put(0, 3600, "", &body(n, 350));
@@ -559,14 +580,16 @@ pub(super) fn workload(d: &mut Driver, rng: &mut Rng, steps: usize) {
             92 => d.expire_detached(),
             93..=95 => {
                 // A job that fails, and whose key is put again: that kicks
-                // it, at the put's priority and after its delay.
-                let key = format!("idp:again{n}:3600");
+                // it, at the put's priority and after its delay, and into
+                // the put's group.
+                let key = format!("idp:again{n}:3600 grp:g{}", n % 5);
                 let len = if rng.below(2) == 0 { 40 } else { 400 };
                 let delay = 3600 * rng.below(2) as u32;
                 if let Response::Inserted(id) = d.put(1, 0, &key, &body(n, len)) {
                     d.cmd(&format!("reserve-job {id}"));
                     d.cmd(&format!("bury {id} 2 reason=Err::N{id}"));
-                    let again = d.put(0, delay, &key, &body(n, len + 1));
+                    let again = format!("idp:again{n}:3600 grp:again");
+                    let again = d.put(0, delay, &again, &body(n, len + 1));
                     assert_eq!(again, Response::InsertedDup(id, KICKED, Some(0)));
                 }
             }
@@ -615,6 +638,7 @@ fn recover(image: &Image, strict: bool) -> Result<Recovered, Failure> {
         lost: changes.iter().filter(|c| c.lost).map(|c| c.to_string()).collect(),
     };
     super::sessions::assert_reservations_agree(&s);
+    super::tests::assert_groups_agree(&s);
     drop(s);
     let again =
         open(dir.path(), strict).map_err(|e| ("a restart after it was refused", e.to_string()))?;
@@ -730,8 +754,22 @@ fn crash_test(strict: bool, faults: Faults) {
     let dir = tempfile::tempdir().unwrap();
     let mut d = Driver::start(dir.path(), strict, faults);
     workload(&mut d, &mut rng, steps);
-    let Driver { s, rec, history, fired, failed, resumed, mirrored, .. } = d;
-    assert!(failed > 0 || faults == Faults::None, "no TOAST operation failed");
+    let Driver {
+        s,
+        rec,
+        history,
+        fired,
+        failed,
+        resumed,
+        joins,
+        mirrored,
+        ..
+    } = d;
+    assert!(
+        failed > 0 || faults == Faults::None,
+        "no TOAST operation failed"
+    );
+    assert!(joins > 0, "no duplicate put joined a group");
     let points: Vec<CrashPoint> = rec.finish();
     drop(s);
 
@@ -835,7 +873,7 @@ fn crash_test(strict: bool, faults: Faults) {
     eprintln!(
         "crash test ({}{}): {} steps, {} points, {} images ({} distinct), {} starts that \
          changed the disk, {} images of a crash during one, {} manifests, {resumed} sessions \
-         resumed, {held} starts with a job held for one",
+         resumed, {held} starts with a job held for one, {joins} duplicates joined a group",
         if strict { "strict" } else { "relaxed" },
         match faults {
             Faults::None => String::new(),

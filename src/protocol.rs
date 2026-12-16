@@ -695,7 +695,7 @@ fn parse_tag(tags: &mut JobExt, part: &str) -> Result<bool, Response> {
         if !is_valid_key(val) {
             return Err(Response::BadFormat);
         }
-        once(&mut tags.after_group, val.to_string())?;
+        once(&mut tags.after_group, val.into())?;
     } else if let Some(val) = part.strip_prefix("con:") {
         // Parse con:key or con:key:N
         if let Some(colon_pos) = val.rfind(':') {
@@ -730,7 +730,7 @@ fn parse_tag(tags: &mut JobExt, part: &str) -> Result<bool, Response> {
 /// for X counts itself as pending, so it would be held forever. The shortest
 /// cycle; `ServerState::put_job` finds the longer ones.
 fn check_tags(tags: &JobExt) -> Result<(), Response> {
-    if tags.group.is_some() && tags.group == tags.after_group {
+    if tags.group.is_some() && tags.group.as_deref() == tags.after_group.as_deref() {
         return Err(Response::Cycle);
     }
     Ok(())

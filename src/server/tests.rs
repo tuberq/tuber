@@ -1208,7 +1208,7 @@ fn test_find_best_unblocked_matches_brute_force_under_random_ops() {
                     let idempotency_key = (next(10) == 0).then(|| (format!("i{}", next(3)), 0));
                     let (group, after_group) = match next(20) {
                         0 => (Some("g".to_string()), None),
-                        1 => (None, Some("g".to_string())),
+                        1 => (None, Some("g".into())),
                         _ => (None, None),
                     };
                     let cmd = Command::Put {
@@ -1223,6 +1223,7 @@ fn test_find_best_unblocked_matches_brute_force_under_random_ops() {
                             after_group,
                             concurrency_key,
                             rate_key: (next(10) < 4).then(|| KEYS[next(4) as usize].into()),
+                            joined: None,
                         },
                     };
                     s.handle_command(c, cmd, Some(b"x".to_vec()));
@@ -2048,6 +2049,565 @@ fn a_put_that_kicks_a_job_leaves_its_group_waiting_for_it() {
     s.handle_command(c, Command::ReserveJob { id: 1 }, None);
     s.handle_command(c, Command::Delete { id: 1 }, None);
     assert_eq!(s.jobs[&after].state, JobState::Ready);
+}
+
+// --- A duplicate put joins its group (#68) ---
+
+/// Send a command as a client would write it, a put with the body `x`.
+fn say(s: &mut ServerState, c: u64, line: &str) -> Response {
+    let body = line.starts_with("put ").then(|| b"x".to_vec());
+    let cmd = protocol::parse_line(line.as_bytes()).unwrap_or_else(|r| panic!("{line}: {r:?}"));
+    s.handle_command(c, cmd, body)
+}
+
+/// [`say`], for a reply with a body.
+fn ask(s: &mut ServerState, c: u64, line: &str) -> String {
+    match say(s, c, line) {
+        Response::Ok(data) => String::from_utf8(data).unwrap(),
+        other => panic!("{line}: {other:?}"),
+    }
+}
+
+fn put_new(s: &mut ServerState, c: u64, line: &str) -> u64 {
+    match say(s, c, line) {
+        Response::Inserted(id) => id,
+        other => panic!("{line}: {other:?}"),
+    }
+}
+
+/// A group's (pending, buried) jobs, (0, 0) if it has no record.
+fn group_counts(s: &ServerState, group: &str) -> (u64, u64) {
+    s.groups
+        .get(group)
+        .map_or((0, 0), |g| (g.pending, g.buried))
+}
+
+fn groups_of(s: &ServerState, id: u64) -> Vec<&str> {
+    s.jobs[&id].groups().collect()
+}
+
+/// Every group's counts are what its jobs say, and the memory in use what
+/// the jobs and cooldowns cost.
+pub(super) fn assert_groups_agree(s: &ServerState) {
+    let mut want: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
+    for job in s.jobs.values() {
+        for group in job.groups() {
+            let counts = want.entry(group).or_default();
+            counts.0 += 1;
+            counts.1 += (job.state == JobState::Buried) as u64;
+        }
+    }
+    let got: BTreeMap<&str, (u64, u64)> = (s.groups.iter())
+        .filter(|(_, g)| !g.is_complete())
+        .map(|(name, g)| (name.as_str(), (g.pending, g.buried)))
+        .collect();
+    assert_eq!(got, want);
+
+    let jobs: u64 = s
+        .jobs
+        .values()
+        .map(|j| ServerState::job_memory_cost(j))
+        .sum();
+    let cooldowns: u64 = (s.tubes.values())
+        .flat_map(|t| t.idempotency_cooldowns.keys())
+        .map(|key| ServerState::tombstone_memory_cost(key))
+        .sum();
+    assert_eq!(s.total_job_bytes, jobs + cooldowns);
+}
+
+#[test]
+fn a_duplicate_put_adds_its_group_to_the_job() {
+    // Batch 2 asked for the cover batch 1 had queued, and was told it was
+    // there. Its group was dropped, so its aft: job ran before the cover
+    // was done.
+    let mut s = make_state();
+    let c = register(&mut s);
+    let cover = put_new(&mut s, c, "put 5 0 60 1 idp:cover-9 grp:batch-1");
+    let one = put_new(&mut s, c, "put 9 0 60 1 aft:batch-1");
+    assert_eq!(
+        say(&mut s, c, "put 5 0 60 1 idp:cover-9 grp:batch-2"),
+        Response::InsertedDup(cover, "READY", None)
+    );
+    let two = put_new(&mut s, c, "put 9 0 60 1 aft:batch-2");
+    assert_eq!(groups_of(&s, cover), ["batch-1", "batch-2"]);
+    assert_eq!(s.jobs[&one].state, JobState::Delayed);
+    assert_eq!(s.jobs[&two].state, JobState::Delayed);
+    assert_groups_agree(&s);
+
+    assert_eq!(reserve_now(&mut s, c), Some(cover));
+    assert_eq!(reserve_now(&mut s, c), None, "both wait for the cover");
+    say(&mut s, c, &format!("delete {cover}"));
+    assert_eq!(s.jobs[&one].state, JobState::Ready);
+    assert_eq!(s.jobs[&two].state, JobState::Ready);
+    assert!(s.groups.is_empty(), "{:?}", s.groups);
+    assert_groups_agree(&s);
+}
+
+#[test]
+fn a_job_put_with_no_group_joins_its_first() {
+    let mut s = make_state();
+    let c = register(&mut s);
+    let id = put_new(&mut s, c, "put 5 0 60 1 idp:k");
+    say(&mut s, c, "put 5 0 60 1 idp:k grp:g");
+    assert_eq!(groups_of(&s, id), ["g"]);
+    assert_eq!(s.jobs[&id].group().map(String::as_str), Some("g"));
+    let after = put_new(&mut s, c, "put 9 0 60 1 aft:g");
+    assert_eq!(s.jobs[&after].state, JobState::Delayed);
+    assert_groups_agree(&s);
+}
+
+#[test]
+fn a_job_is_joined_whatever_its_state() {
+    let mut s = make_state();
+    let c = register(&mut s);
+    let dup = |id, state| Response::InsertedDup(id, state, None);
+
+    let delayed = put_new(&mut s, c, "put 5 60 60 1 idp:d grp:g1");
+    assert_eq!(
+        say(&mut s, c, "put 5 0 60 1 idp:d grp:g2"),
+        dup(delayed, "DELAYED")
+    );
+
+    let reserved = put_new(&mut s, c, "put 5 0 60 1 idp:r grp:g1");
+    say(&mut s, c, &format!("reserve-job {reserved}"));
+    assert_eq!(
+        say(&mut s, c, "put 5 0 60 1 idp:r grp:g2"),
+        dup(reserved, "RESERVED")
+    );
+
+    // A buried one is kicked too.
+    let buried = put_new(&mut s, c, "put 5 0 60 1 idp:b grp:g1");
+    say(&mut s, c, &format!("reserve-job {buried}"));
+    say(&mut s, c, &format!("bury {buried} 5"));
+    assert_eq!(
+        say(&mut s, c, "put 5 0 60 1 idp:b grp:g2"),
+        dup(buried, "KICKED")
+    );
+    assert_groups_agree(&s);
+
+    // And one still running has its group waited for.
+    let after = put_new(&mut s, c, "put 9 0 60 1 aft:g2");
+    for id in [delayed, buried, reserved] {
+        assert_eq!(groups_of(&s, id), ["g1", "g2"]);
+        assert_eq!(s.jobs[&after].state, JobState::Delayed);
+        say(&mut s, c, &format!("delete {id}"));
+        assert_groups_agree(&s);
+    }
+    assert_eq!(s.jobs[&after].state, JobState::Ready);
+}
+
+#[test]
+fn a_buried_job_that_cant_be_kicked_holds_the_group_it_joins() {
+    // Its body can't be read, so the put leaves it buried (#66).
+    let mut s = make_state();
+    let c = register(&mut s);
+    let id = put_new(&mut s, c, "put 5 0 60 1 idp:k grp:g1");
+    say(&mut s, c, &format!("reserve-job {id}"));
+    say(&mut s, c, &format!("bury {id} 5 reason=unreadable-body"));
+    let mut job = s.take_job(id).unwrap();
+    job.body = BodyRef::External(crate::job::BodyId(7), None);
+    s.insert_job(id, job);
+    assert_eq!(
+        say(&mut s, c, "put 5 0 60 1 idp:k grp:g2"),
+        Response::InsertedDup(id, "BURIED", None)
+    );
+    assert_eq!(group_counts(&s, "g2"), (1, 1));
+    assert_groups_agree(&s);
+    let after = put_new(&mut s, c, "put 9 0 60 1 aft:g2");
+    assert_eq!(s.jobs[&after].state, JobState::Delayed);
+    say(&mut s, c, "flush-buried default");
+    assert_eq!(s.jobs[&after].state, JobState::Ready);
+    assert_groups_agree(&s);
+}
+
+#[test]
+fn a_retry_in_the_same_group_changes_nothing() {
+    let mut s = make_state();
+    let c = register(&mut s);
+    let id = put_new(&mut s, c, "put 5 0 60 1 idp:k grp:g1");
+    for _ in 0..3 {
+        say(&mut s, c, "put 5 0 60 1 idp:k grp:g1");
+        say(&mut s, c, "put 5 0 60 1 idp:k grp:g2");
+        say(&mut s, c, "put 5 0 60 1 idp:k");
+    }
+    assert_eq!(groups_of(&s, id), ["g1", "g2"]);
+    assert_eq!(group_counts(&s, "g1"), (1, 0));
+    assert_eq!(group_counts(&s, "g2"), (1, 0));
+    assert_groups_agree(&s);
+}
+
+#[test]
+fn a_duplicate_of_a_finished_job_leaves_no_group() {
+    // In its cooldown the work is done, so there's nothing to wait for.
+    let mut s = make_state();
+    let c = register(&mut s);
+    let id = put_new(&mut s, c, "put 5 0 60 1 idp:k:60 grp:g1");
+    say(&mut s, c, &format!("delete {id}"));
+    assert_eq!(
+        say(&mut s, c, "put 5 0 60 1 idp:k:60 grp:g2"),
+        Response::InsertedDup(id, "DELETED", None)
+    );
+    assert!(s.groups.is_empty());
+    let after = put_new(&mut s, c, "put 9 0 60 1 aft:g2");
+    assert_eq!(s.jobs[&after].state, JobState::Ready);
+}
+
+/// What a refused put mustn't change.
+fn job_and_groups(s: &ServerState, id: u64) -> String {
+    let j = &s.jobs[&id];
+    let groups: BTreeMap<_, _> = (s.groups.iter())
+        .map(|(name, g)| (name, (g.pending, g.buried, &g.waiting_jobs)))
+        .collect();
+    format!(
+        "{:?} {} {:?} {:?} {groups:?}",
+        j.state, j.priority, j.deadline_at, j.ext
+    )
+}
+
+#[test]
+fn a_join_that_would_close_a_cycle_is_refused_and_changes_nothing() {
+    let mut s = make_state();
+    let c = register(&mut s);
+    // y's job waits on x, so x's can't wait on y.
+    put_new(&mut s, c, "put 5 0 60 1 grp:x");
+    let held = put_new(&mut s, c, "put 5 0 60 1 idp:h grp:y aft:x");
+    let before = job_and_groups(&s, held);
+    for line in ["put 1 0 60 1 idp:h grp:x", "put 1 60 60 1 idp:h grp:x"] {
+        assert_eq!(say(&mut s, c, line), Response::Cycle, "{line}");
+        assert_eq!(job_and_groups(&s, held), before, "{line}");
+    }
+    // Through another group too.
+    put_new(&mut s, c, "put 5 60 60 1 grp:x aft:w");
+    assert_eq!(say(&mut s, c, "put 1 0 60 1 idp:h grp:w"), Response::Cycle);
+
+    // A group joined later is part of the search: z's job waits on x now.
+    say(&mut s, c, "put 5 0 60 1 idp:h grp:z");
+    assert_eq!(say(&mut s, c, "put 5 60 60 1 grp:x aft:z"), Response::Cycle);
+    assert_groups_agree(&s);
+}
+
+#[test]
+fn a_job_its_group_has_let_go_can_join_that_group() {
+    // It was held by x, and no longer is, so nothing can wait for ever.
+    let mut s = make_state();
+    let c = register(&mut s);
+    let first = put_new(&mut s, c, "put 5 0 60 1 grp:x");
+    let id = put_new(&mut s, c, "put 5 0 60 1 idp:k grp:y aft:x");
+    say(&mut s, c, &format!("delete {first}"));
+    assert_eq!(s.jobs[&id].state, JobState::Ready);
+    assert_eq!(
+        say(&mut s, c, "put 5 0 60 1 idp:k grp:x"),
+        Response::InsertedDup(id, "READY", None)
+    );
+    assert_eq!(groups_of(&s, id), ["y", "x"]);
+}
+
+#[test]
+fn a_refused_join_leaves_a_buried_job_buried() {
+    let mut s = make_state();
+    let c = register(&mut s);
+    let id = put_new(&mut s, c, "put 5 0 60 1 idp:k grp:g0");
+    for i in 1..MAX_JOB_GROUPS {
+        say(&mut s, c, &format!("put 5 0 60 1 idp:k grp:g{i}"));
+    }
+    assert_eq!(groups_of(&s, id).len(), MAX_JOB_GROUPS);
+    say(&mut s, c, &format!("reserve-job {id}"));
+    say(&mut s, c, &format!("bury {id} 5"));
+    assert_groups_agree(&s);
+
+    let before = job_and_groups(&s, id);
+    assert_eq!(
+        say(&mut s, c, "put 1 0 60 1 idp:k grp:more"),
+        Response::OutOfMemory
+    );
+    assert_eq!(job_and_groups(&s, id), before);
+    assert!(!s.groups.contains_key("more"));
+
+    // A retry asks for nothing new, so it isn't refused.
+    assert_eq!(
+        say(&mut s, c, "put 5 0 60 1 idp:k grp:g7"),
+        Response::InsertedDup(id, "KICKED", None)
+    );
+    assert_groups_agree(&s);
+    say(&mut s, c, &format!("delete {id}"));
+    assert!(s.groups.is_empty());
+    assert_groups_agree(&s);
+}
+
+#[test]
+fn the_groups_a_job_joins_count_towards_the_memory_limit() {
+    let mut s = make_state();
+    let c = register(&mut s);
+    let id = put_new(&mut s, c, "put 5 0 60 1 idp:k grp:g0");
+    s.max_job_bytes = Some(s.total_job_bytes + 1000);
+    let name = |i: usize| format!("{i:0>200}");
+    let replies: Vec<Response> = (0..6)
+        .map(|i| say(&mut s, c, &format!("put 5 0 60 1 idp:k grp:{}", name(i))))
+        .take_while(|resp| *resp != Response::OutOfMemory)
+        .collect();
+    let joined = replies.len();
+    assert!(
+        (1..=4).contains(&joined),
+        "{joined} names of 200 bytes fitted in 1000"
+    );
+    assert_eq!(s.stats.refused_memory_ct, 1);
+    assert_groups_agree(&s);
+    let dup = Response::InsertedDup(id, "READY", None);
+    assert_eq!(
+        say(&mut s, c, &format!("put 5 0 60 1 idp:k grp:{}", name(0))),
+        dup
+    );
+    say(&mut s, c, &format!("delete {id}"));
+    assert_eq!(s.total_job_bytes, 0);
+}
+
+#[test]
+fn every_way_a_job_changes_counts_in_each_of_its_groups() {
+    let mut s = make_state();
+    let c = register(&mut s);
+    // Each line finds job {} reserved and leaves it out of its groups, or
+    // kicked or reserved again after a bury.
+    let ends: [&[&str]; 9] = [
+        &["delete {}"],
+        &["release {} 5 0", "delete {}"],
+        &["release {} 5 60", "kick-job {}", "delete {}"],
+        &["bury {} 5", "delete {}"],
+        &["bury {} 5", "kick 1", "delete {}"],
+        &["bury {} 5", "kick-job {}", "flush-tube default"],
+        &["bury {} 5", "kick-buried default 9", "delete {}"],
+        &["bury {} 5", "reserve-job {}", "delete {}"],
+        &["bury {} 5", "flush-buried default"],
+    ];
+    for end in ends {
+        let id = put_new(&mut s, c, "put 5 0 60 1 idp:k grp:g1");
+        say(&mut s, c, "put 5 0 60 1 idp:k grp:g2");
+        say(&mut s, c, "put 5 0 60 1 idp:k grp:g3");
+        // In a tube of its own, as `flush-tube` clears the other.
+        say(&mut s, c, "use after");
+        let waiting =
+            ["g1", "g2", "g3"].map(|g| put_new(&mut s, c, &format!("put 5 0 60 1 aft:{g}")));
+        say(&mut s, c, "use default");
+        say(&mut s, c, &format!("reserve-job {id}"));
+        for line in end {
+            let line = line.replace("{}", &id.to_string());
+            for id in waiting {
+                assert_eq!(
+                    s.jobs[&id].state,
+                    JobState::Delayed,
+                    "before {line} of {end:?}"
+                );
+            }
+            say(&mut s, c, &line);
+            assert_groups_agree(&s);
+        }
+        assert!(!s.jobs.contains_key(&id), "{end:?}");
+        assert!(s.groups.is_empty(), "{end:?} left {:?}", s.groups);
+        for id in waiting {
+            assert_eq!(s.jobs[&id].state, JobState::Ready, "after {end:?}");
+            say(&mut s, c, &format!("delete {id}"));
+        }
+    }
+}
+
+#[test]
+fn a_batchs_duplicates_join_its_group() {
+    // The whole of a list's update in one batch: its fetches, one of them
+    // another list's already, and then itself after them.
+    let mut s = make_state();
+    let c = register(&mut s);
+    let shared = put_new(&mut s, c, "put 5 0 60 1 idp:b1 grp:list-a");
+    let jobs = vec![
+        batch_job(5, b"x", tagged(Some("b1"), Some("list-b"), None)),
+        batch_job(5, b"x", tagged(Some("b2"), Some("list-b"), None)),
+        batch_job(9, b"x", tagged(None, None, Some("list-b"))),
+    ];
+    let resp = s.handle_command(c, put_batch(jobs), None);
+    let (fetch, update) = (shared + 1, shared + 2);
+    assert_eq!(
+        resp,
+        Response::InsertedBatch(vec![
+            Response::InsertedDup(shared, "READY", None),
+            Response::Inserted(fetch),
+            Response::Inserted(update),
+        ])
+    );
+    say(&mut s, c, &format!("delete {fetch}"));
+    assert_eq!(
+        s.jobs[&update].state,
+        JobState::Delayed,
+        "the shared fetch isn't done"
+    );
+    say(&mut s, c, &format!("delete {shared}"));
+    assert_eq!(s.jobs[&update].state, JobState::Ready);
+}
+
+#[test]
+fn a_refused_join_stops_the_batch_before_the_job_that_waits_for_it() {
+    let mut s = make_state();
+    let c = register(&mut s);
+    put_new(&mut s, c, "put 5 0 60 1 grp:x");
+    put_new(&mut s, c, "put 5 0 60 1 idp:h grp:y aft:x");
+    let jobs = vec![
+        batch_job(5, b"x", tagged(Some("h"), Some("x"), None)),
+        batch_job(5, b"x", tagged(None, None, Some("x"))),
+    ];
+    assert_eq!(
+        s.handle_command(c, put_batch(jobs), None),
+        Response::InsertedBatch(vec![Response::Cycle])
+    );
+}
+
+#[test]
+fn the_stats_show_every_group_a_job_is_in() {
+    let mut s = make_state();
+    let c = register(&mut s);
+    say(&mut s, c, "reserve-meta on");
+    let id = put_new(&mut s, c, "put 5 0 60 1 idp:k grp:g1");
+    let has = |yaml: &str, line: &str| {
+        assert!(yaml.lines().any(|l| l == line), "no {line:?} in:\n{yaml}");
+    };
+    let yaml = ask(&mut s, c, &format!("stats-job {id}"));
+    has(&yaml, "group: \"g1\"");
+    has(&yaml, "groups: \"g1\"");
+    has(&yaml, "group-count: 1");
+
+    say(&mut s, c, "put 5 0 60 1 idp:k grp:g2");
+    let yaml = ask(&mut s, c, &format!("stats-job {id}"));
+    has(&yaml, "group: \"g1\"");
+    has(&yaml, "groups: \"g1,g2\"");
+    has(&yaml, "group-count: 2");
+    for group in ["g1", "g2"] {
+        has(&ask(&mut s, c, &format!("stats-group {group}")), "ready: 1");
+    }
+
+    let Response::Reserved {
+        meta: Some(meta), ..
+    } = say(&mut s, c, "reserve-with-timeout 0")
+    else {
+        panic!("not reserved")
+    };
+    let fields: Vec<&str> = meta.split(' ').collect();
+    assert!(fields.contains(&"group=g1"), "{meta}");
+    assert!(fields.contains(&"group-count=2"), "{meta}");
+
+    // One in a single group says no more than it did.
+    put_new(&mut s, c, "put 5 0 60 1 grp:g3");
+    let Response::Reserved {
+        meta: Some(meta), ..
+    } = say(&mut s, c, "reserve-with-timeout 0")
+    else {
+        panic!("not reserved")
+    };
+    assert!(
+        meta.contains(" group=g3") && !meta.contains("group-count"),
+        "{meta}"
+    );
+    let none = put_new(&mut s, c, "put 5 0 60 1");
+    let yaml = ask(&mut s, c, &format!("stats-job {none}"));
+    has(&yaml, "groups: \"\"");
+    has(&yaml, "group-count: 0");
+}
+
+#[test]
+fn the_groups_a_job_joined_survive_a_restart_and_a_compaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = reopen(dir.path());
+    let c = register(&mut s);
+    let ready = put_new(&mut s, c, "put 5 0 60 1 idp:a grp:g1");
+    let delayed = put_new(&mut s, c, "put 5 600 60 1 idp:b grp:g1");
+    let kicked = put_new(&mut s, c, "put 5 0 60 1 idp:c");
+    say(&mut s, c, &format!("reserve-job {kicked}"));
+    say(&mut s, c, &format!("bury {kicked} 5"));
+    for key in ["a", "b", "c"] {
+        for group in ["g1", "g2", "g3"] {
+            say(&mut s, c, &format!("put 4 0 60 1 idp:{key} grp:{group}"));
+        }
+    }
+    let after = put_new(&mut s, c, "put 9 0 60 1 aft:g3");
+    assert!(s.sync_wal());
+
+    let check = |s: &ServerState, when: &str| {
+        for (id, state) in [
+            (ready, JobState::Ready),
+            (delayed, JobState::Delayed),
+            (kicked, JobState::Ready),
+        ] {
+            assert_eq!(groups_of(s, id), ["g1", "g2", "g3"], "{when}");
+            assert_eq!(
+                (s.jobs[&id].state, s.jobs[&id].priority),
+                (state, 4),
+                "{when}"
+            );
+        }
+        assert_eq!(s.jobs[&after].state, JobState::Delayed, "{when}");
+        assert_groups_agree(s);
+    };
+    check(&s, "before");
+    drop(s);
+    let mut s = reopen(dir.path());
+    check(&s, "after a restart");
+
+    // Compaction writes each job again, whole.
+    for id in [ready, delayed, kicked] {
+        s.wal_write_put(id);
+    }
+    assert!(s.sync_wal());
+    drop(s);
+    let mut s = reopen(dir.path());
+    check(&s, "after a compaction and a restart");
+
+    let c = register(&mut s);
+    for id in [ready, delayed, kicked] {
+        s.tick();
+        assert_eq!(s.jobs[&after].state, JobState::Delayed);
+        say(&mut s, c, &format!("delete {id}"));
+    }
+    s.tick();
+    assert_eq!(s.jobs[&after].state, JobState::Ready);
+}
+
+#[test]
+fn only_a_duplicate_with_a_new_group_is_journalled() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = reopen(dir.path());
+    let c = register(&mut s);
+    let records = |s: &ServerState| s.wal.as_ref().unwrap().ops_written();
+    let id = put_new(&mut s, c, "put 5 0 60 1 idp:k grp:g1");
+    let before = records(&s);
+    say(&mut s, c, "put 5 0 60 1 idp:k grp:g1");
+    assert_eq!(records(&s), before, "a retry");
+    say(&mut s, c, "put 5 0 60 1 idp:k grp:g2");
+    assert_eq!(records(&s), before + 1, "a join");
+    say(&mut s, c, "put 4 0 60 1 idp:k grp:g3");
+    assert_eq!(records(&s), before + 2, "a join that raises the priority");
+    say(&mut s, c, &format!("reserve-job {id}"));
+    say(&mut s, c, &format!("bury {id} 5"));
+    let before = records(&s);
+    say(&mut s, c, "put 4 0 60 1 idp:k grp:g4");
+    assert_eq!(records(&s), before + 1, "a join that kicks, in one record");
+}
+
+#[test]
+fn a_join_whose_record_cant_be_written_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = reopen(dir.path());
+    let c = register(&mut s);
+    put_new(&mut s, c, "put 5 0 60 1 idp:k grp:g1");
+    s.wal.as_mut().unwrap().inject_io_failure_after(0);
+    assert_eq!(
+        say(&mut s, c, "put 5 0 60 1 idp:k grp:g2"),
+        Response::InternalError
+    );
+    assert!(s.wal_failed);
+    // And so is one after that. A plain retry is answered as it was.
+    assert_eq!(
+        say(&mut s, c, "put 5 0 60 1 idp:k grp:g3"),
+        Response::InternalError
+    );
+    assert_eq!(
+        say(&mut s, c, "put 5 0 60 1 idp:k grp:g1"),
+        Response::InsertedDup(1, "READY", None)
+    );
 }
 
 #[test]
@@ -3688,7 +4248,7 @@ fn an_aft_job_whose_group_has_no_members_leaves_no_group_behind() {
                 bytes: 1,
                 tube: None,
                 ext: JobExt {
-                    after_group: Some(format!("g{i}")),
+                    after_group: Some(format!("g{i}").into()),
                     ..Default::default()
                 },
             },
@@ -6197,13 +6757,14 @@ fn a_long_lived_group_keeps_only_the_waits_it_still_has() {
 #[test]
 fn the_cycle_check_matches_a_brute_force_search_and_nothing_deadlocks() {
     // Random puts across five groups, any with grp: and aft: (its own group
-    // included), mixed with reserves, deletes, releases, kicks, reserve-job
+    // included), some a duplicate that joins its group to a job there
+    // (#68), mixed with reserves, deletes, releases, kicks, reserve-job
     // and delays coming due. Each put is refused as a cycle exactly when a
     // search of the waits rebuilt from the job table says so. Then every
     // job is let run: with no cycle let in, all of them complete.
     const GROUPS: [&str; 5] = ["a", "b", "c", "d", "e"];
     let still_waits = |j: &Job| j.state == JobState::Delayed && j.reserve_ct == 0;
-    let mut refused = 0;
+    let (mut refused, mut joined, mut refused_joins) = (0, 0, 0);
     for seed in 1..=8u64 {
         let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let mut next = move |n: u64| {
@@ -6223,6 +6784,13 @@ fn the_cycle_check_matches_a_brute_force_search_and_nothing_deadlocks() {
                     };
                     let (group, after) = (pick(&mut next), pick(&mut next));
                     let delay = if next(3) == 0 { 60 } else { 0 };
+                    let key = (next(2) == 0).then(|| format!("k{}", next(8)));
+                    // The job the key names, if any. The put's `aft:` is
+                    // dropped then, and it's that job's that counts.
+                    let dup = key
+                        .as_ref()
+                        .and_then(|k| s.tubes["default"].idempotency_keys.get(k))
+                        .copied();
 
                     // What the job table says: the waits as they stand, and
                     // whether this job would add one that closes a cycle.
@@ -6230,12 +6798,28 @@ fn the_cycle_check_matches_a_brute_force_search_and_nothing_deadlocks() {
                         .jobs
                         .values()
                         .filter(|j| still_waits(j))
-                        .filter_map(|j| Some((j.group()?.clone(), j.after_group()?.clone())))
+                        .flat_map(|j| {
+                            let after = j.after_group().map(str::to_owned);
+                            j.groups()
+                                .filter_map(move |g| Some((g.to_owned(), after.clone()?)))
+                        })
                         .collect();
-                    let expect_cycle = match (&group, &after) {
-                        (Some(g), Some(a)) => {
-                            let incomplete = s.jobs.values().any(|j| j.group() == Some(a));
-                            let adds_wait = delay > 0 || incomplete || g == a;
+                    let in_already =
+                        |g: &str| dup.is_some_and(|id| s.jobs[&id].groups().any(|of| of == g));
+                    let waits_for = match dup {
+                        Some(id) => s.jobs[&id].after_group().map(str::to_owned),
+                        None => after.clone(),
+                    };
+                    let expect_cycle = match (&group, &waits_for) {
+                        (Some(g), Some(a)) if !in_already(g) => {
+                            let adds_wait = match dup {
+                                Some(id) => still_waits(&s.jobs[&id]),
+                                None => {
+                                    let members =
+                                        s.jobs.values().any(|j| j.groups().any(|of| of == a));
+                                    delay > 0 || members || g == a
+                                }
+                            };
                             let mut seen = HashSet::from([a.clone()]);
                             let mut todo = vec![a.clone()];
                             while let Some(n) = todo.pop() {
@@ -6249,6 +6833,7 @@ fn the_cycle_check_matches_a_brute_force_search_and_nothing_deadlocks() {
                         }
                         _ => false,
                     };
+                    let joins = dup.is_some() && group.as_deref().is_some_and(|g| !in_already(g));
                     let cmd = Command::Put {
                         pri: next(4) as u32,
                         delay,
@@ -6256,8 +6841,9 @@ fn the_cycle_check_matches_a_brute_force_search_and_nothing_deadlocks() {
                         bytes: 1,
                         tube: None,
                         ext: JobExt {
+                            idempotency_key: key.map(|k| (k, 0)),
                             group: group.clone(),
-                            after_group: after.clone(),
+                            after_group: after.as_deref().map(Into::into),
                             ..Default::default()
                         },
                     };
@@ -6268,6 +6854,9 @@ fn the_cycle_check_matches_a_brute_force_search_and_nothing_deadlocks() {
                         "seed {seed}: put grp:{group:?} aft:{after:?} delay {delay} got {resp:?}"
                     );
                     refused += expect_cycle as u32;
+                    joined += (joins && !expect_cycle) as u32;
+                    refused_joins += (joins && expect_cycle) as u32;
+                    assert_groups_agree(&s);
                 }
                 40..=59 => {
                     if let Some(id) = reserve_now(&mut s, c) {
@@ -6342,11 +6931,24 @@ fn the_cycle_check_matches_a_brute_force_search_and_nothing_deadlocks() {
         let left: Vec<_> = s
             .jobs
             .values()
-            .map(|j| (j.id, j.state, j.group().cloned(), j.after_group().cloned()))
+            .map(|j| {
+                (
+                    j.id,
+                    j.state,
+                    j.groups().collect::<Vec<_>>(),
+                    j.after_group(),
+                )
+            })
             .collect();
         assert!(left.is_empty(), "seed {seed}: deadlocked {left:?}");
+        assert!(s.groups.is_empty(), "seed {seed}: left {:?}", s.groups);
     }
     assert!(refused > 50, "only {refused} puts were refused as cycles");
+    assert!(joined > 50, "only {joined} duplicates joined a group");
+    assert!(
+        refused_joins > 50,
+        "only {refused_joins} joins were refused as cycles"
+    );
 }
 
 #[test]
@@ -7634,9 +8236,10 @@ fn state_times_keep_in_step_with_the_jobs() {
                 let ext = JobExt {
                     idempotency_key: (rand(3) == 0).then(|| (format!("i{}", rand(5)), 0)),
                     group: (rand(6) == 0).then(|| "g".to_string()),
-                    after_group: (rand(6) == 0).then(|| "h".to_string()),
+                    after_group: (rand(6) == 0).then(|| "h".into()),
                     concurrency_key: (rand(4) == 0).then(|| ("c".to_string(), 2)),
                     rate_key: (rand(4) == 0).then(|| "r".into()),
+                    joined: None,
                 };
                 let put = Command::Put { pri, delay, ttr: 60, bytes: 1, tube: None, ext };
                 s.handle_command(c, put, Some(b"x".to_vec()));

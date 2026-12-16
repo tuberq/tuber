@@ -27,8 +27,8 @@ each: a second is refused with `BAD_FORMAT`. Before 0.23.0 the last one won.
 
 | Tag | Description |
 |---|---|
-| `idp:<key>` or `idp:<key>:<ttl>` | Idempotency key. Deduplicates within the tube — if a live job with the same key exists, returns the original ID and state. Optional TTL (seconds) keeps deduplicating after the job is deleted, unless it was buried when deleted (by `delete` or `flush-buried`). If that job is buried, the put kicks it (below). A duplicate's own tags are ignored: it doesn't join its `grp:` group, so an `aft:` job on that group won't wait for it. |
-| `grp:<name>` | Assign the job to a named group for fan-out/fan-in. |
+| `idp:<key>` or `idp:<key>:<ttl>` | Idempotency key. Deduplicates within the tube — if a live job with the same key exists, returns the original ID and state. Optional TTL (seconds) keeps deduplicating after the job is deleted, unless it was buried when deleted (by `delete` or `flush-buried`). If that job is buried, the put kicks it (below). A duplicate's `grp:` is added to the job it matched ([below](#a-duplicates-group)), and its other tags are ignored. |
+| `grp:<name>` | Assign the job to a named group for fan-out/fan-in. Puts of the same `idp:` key can each add the job to a group of their own. |
 | `aft:<name>` | Hold the job until all jobs in the named group are deleted. The group is checked when the job is put, or when its delay is up; once released, the job isn't held again. A put that would make groups wait on each other is refused (`BAD_FORMAT CYCLE`, below). |
 | `con:<key>` or `con:<key>:<N>` | Concurrency key. Limits parallel reservations sharing this key, in any tube. Default limit is 1. Jobs with different limits for one key get the smallest declared by any of them that is ready or reserved. A limit set with [`con-set`](#concurrency-key-commands) overrides `:N`. `:N` is deprecated: set the limit on the key instead. |
 | `rate:<key>` | Rate key. Once [`rate-set`](#rate-key-commands) gives the key an interval, its jobs, in any tube, start at least that far apart. Until then it holds nothing back. Separate from any `con:` key of the same name, and a job can have both. After 0.23.0: an older tuber refuses the put with `BAD_FORMAT`. |
@@ -57,6 +57,40 @@ Responses:
   (status 74), closing the connection with no reply. Then the job's record
   may have reached disk, and the restart may bring it back. Either way, retry
   with an `idp:` key, which dedups against it if it does.
+
+#### A duplicate's group
+
+Two groups can want the same work. The first put queues it, and a later one
+with the same `idp:` key adds no job, but its `grp:` is added to the job that's
+there, so an `aft:` job on either group waits for it:
+
+```
+put 0 0 60 1 idp:cover-9 grp:batch-1\r\n     INSERTED 50
+put 0 0 60 1 idp:cover-9 grp:batch-2\r\n     INSERTED 50 READY
+put 0 0 60 1 aft:batch-2\r\n                 waits for job 50 to be deleted
+```
+
+A job that's ready, delayed, reserved or buried is added to the group. One
+that's been deleted, with its key in its cooldown, isn't: the work is done, so
+there's nothing to wait for. Only the group is added. The duplicate's `aft:`,
+`con:` and `rate:` are ignored, as the first put decides how the job runs.
+
+A put that can't add its group is refused, and then changes nothing: it doesn't
+kick the job or raise its priority either. One whose group the job is already
+in is never refused, so a plain retry is safe.
+
+- `BAD_FORMAT CYCLE` if the job may still be held by its own `aft:` group, and
+  that group waits on the new one (or is the new one), so neither could ever
+  complete.
+- `OUT_OF_MEMORY` if the job is in 1,000 groups, or the memory budget is full.
+  The names count towards `--max-jobs-size`.
+- `OUT_OF_STORAGE` if the disk budget is full.
+- `JOB_TOO_BIG` if the job's record, with all its groups' names, would no
+  longer fit in a WAL segment. That takes segments far smaller than the
+  default.
+
+`stats-job` lists a job's groups. Up to 0.31.0 a duplicate's group was dropped,
+with the same reply, and an `aft:` job on it could run too early.
 
 #### Naming the tube on the put
 
@@ -447,7 +481,8 @@ hello
   `reserves` includes this reserve. Every line has `tube`, `pri`, `delay`,
   `ttr`, `age`, `time-ready`, `reserves`, `timeouts`, `disconnects`, `loss-streak`,
   `releases`, `buries` and `kicks`, and each tag the job was put with: `idempotency-key` and
-  `idempotency-ttl`, `group`, `after-group`, `concurrency-key` with
+  `idempotency-ttl`, `group` (with `group-count` if [duplicates](#a-duplicates-group)
+  have put the job in more than one; `stats-job` lists them), `after-group`, `concurrency-key` with
   `concurrency-limit` and `concurrency-interval`, and `rate-key` with
   `rate-interval`. A tag the job doesn't have is left out. The limit and the
   intervals (ms, 0 for none) are the keys' values in force (`con-set`,

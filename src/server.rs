@@ -26,7 +26,8 @@ use crate::rate::RateKeys;
 use crate::state_times::StateTimes;
 use crate::tube::{Cooldown, EWMA_ALPHA, Tube, TubeStats};
 use crate::wal::{
-    IdpTombstone, RecordRef, StateChangeReason, StoredPause, StoredSetting, Wal, WalObserver,
+    IdpTombstone, RecordRef, StateChange, StateChangeReason, StoredPause, StoredSetting, Wal,
+    WalObserver,
 };
 
 /// Threshold separating "fast" from "slow" jobs for dual EWMA tracking (seconds).
@@ -43,6 +44,15 @@ const FAIR_TIME_FLOOR: f64 = 0.01;
 ///
 /// If `struct Job` in src/job.rs grows significantly, revisit this constant.
 const JOB_OVERHEAD_BYTES: u64 = 512;
+
+/// The most groups a job can be in. Each duplicate put can add one
+/// (`ServerState::join_group`), and a job that never finishes never leaves
+/// any, so something has to stop it.
+const MAX_JOB_GROUPS: usize = 1000;
+
+/// What each group a job joins costs in memory beyond its name: the pointer
+/// and length, and the allocator's rounding up.
+const JOINED_GROUP_OVERHEAD_BYTES: u64 = 32;
 
 /// Fixed memory overhead per idempotency-cooldown tombstone, beyond its key:
 /// its entry in the tube's cooldown map and in `cooldown_expiry`, and the
@@ -515,7 +525,6 @@ struct Detached {
     state_since: Instant,
     created_at: Instant,
     idempotency_key: Option<(String, u32)>,
-    group: Option<String>,
     has_concurrency_key: bool,
 }
 
@@ -935,7 +944,15 @@ impl ServerState {
     // `self.jobs.remove`, and `idempotency_cooldowns` to audit.
 
     fn job_memory_cost(job: &Job) -> u64 {
-        job.body_size() as u64 + JOB_OVERHEAD_BYTES
+        let joined: u64 = job
+            .joined_groups()
+            .map(Self::joined_group_memory_cost)
+            .sum();
+        job.body_size() as u64 + JOB_OVERHEAD_BYTES + joined
+    }
+
+    fn joined_group_memory_cost(group: &str) -> u64 {
+        group.len() as u64 + JOINED_GROUP_OVERHEAD_BYTES
     }
 
     fn tombstone_memory_cost(key: &str) -> u64 {
@@ -1876,13 +1893,16 @@ impl ServerState {
     /// The answer to a put whose `idp:` key names a job in `tube_name`, live
     /// or in cooldown: `INSERTED <id> <state>`, raising a live job's priority
     /// to `pri` if that's more urgent. A buried one is kicked, for when the
-    /// put's `delay` is up. `None` if it names none.
+    /// put's `delay` is up. A live one is added to the put's `group` (#68),
+    /// or if it can't be the put is refused and changes nothing. `None` if it
+    /// names none.
     fn idempotent_retry(
         &mut self,
         tube_name: &str,
         key: &str,
         pri: u32,
         delay: u32,
+        group: Option<&str>,
     ) -> Option<Response> {
         // Idempotency dedup: if key already exists for a live job, return original ID + state.
         // If the new put has a higher priority (lower number), upgrade the existing job's priority.
@@ -1891,13 +1911,26 @@ impl ServerState {
             .get(tube_name)
             .and_then(|t| t.idempotency_keys.get(key))
         {
-            if self.retryable(existing_id) {
-                return Some(self.retry_buried(existing_id, pri, delay));
+            let kick = self.retryable(existing_id);
+            // A retry asks to join a group the job is in already.
+            let joins = group.filter(|group| {
+                (self.jobs.get(&existing_id)).is_some_and(|j| j.groups().all(|g| g != *group))
+            });
+            if let Some(group) = joins
+                && let Some(refused) = self.refuse_join(existing_id, group, kick.then_some(delay))
+            {
+                return Some(refused);
+            }
+            if kick {
+                let resp = self.retry_buried(existing_id, pri, delay, joins);
+                return Some(self.unless_unwritten(joins, resp));
             }
             let upgraded_pri = if let Some(existing_job) = self.jobs.get_mut(&existing_id)
-                && pri < existing_job.priority
+                && (pri < existing_job.priority || joins.is_some())
             {
                 let old_pri = existing_job.priority;
+                let raised = (pri < old_pri).then_some(pri);
+                let pri = raised.unwrap_or(old_pri);
                 let state = existing_job.state;
                 // The record is stamped now, and replay counts its delay from
                 // the stamp, so journal what is left of a delay, as
@@ -1912,7 +1945,7 @@ impl ServerState {
 
                 if let Some(tube) = self.tubes.get_mut(tube_name) {
                     // If job is Ready, re-sort the ready heap
-                    if state == JobState::Ready {
+                    if state == JobState::Ready && raised.is_some() {
                         tube.ready.remove_by_id(existing_id);
                         tube.ready.insert(existing_job);
                         // Update urgent stats if crossing threshold. Only Ready
@@ -1926,16 +1959,21 @@ impl ServerState {
                     }
                 }
 
-                self.record_state_change(
+                self.record_change(
                     existing_id,
-                    Some(state),
-                    pri,
-                    delay,
-                    0,
-                    StateChangeReason::None,
+                    StateChange {
+                        new_state: Some(state),
+                        new_priority: pri,
+                        new_delay_nanos: delay.as_nanos().min(u64::MAX as u128) as u64,
+                        joined_group: joins.map(Into::into),
+                        ..StateChange::default()
+                    },
                 );
+                if let Some(group) = joins {
+                    self.join_group(existing_id, group);
+                }
 
-                Some(pri)
+                raised
             } else {
                 None
             };
@@ -1948,11 +1986,8 @@ impl ServerState {
             if let Some(tube) = self.tubes.get_mut(tube_name) {
                 tube.stat.idp_dedups.count(Some(state));
             }
-            return Some(Response::InsertedDup(
-                existing_id,
-                state.as_protocol_str(),
-                upgraded_pri,
-            ));
+            let resp = Response::InsertedDup(existing_id, state.as_protocol_str(), upgraded_pri);
+            return Some(self.unless_unwritten(joins, resp));
         }
 
         // Idempotency cooldown dedup: if key is in cooldown period, return original ID (job is deleted)
@@ -1995,12 +2030,102 @@ impl ServerState {
         (self.body_store.as_ref()).is_some_and(|bs| bs.read_body_checked(*body, *crc).is_ok())
     }
 
+    /// The answer to a duplicate put asking job `id` to join `group`, which
+    /// it isn't in, if it can't: nothing is changed then. Dropping only the
+    /// group, as tuber used to, lets an `aft:` job run before work its group
+    /// asked for. `kick` is the put's delay, if it's to kick the job.
+    fn refuse_join(&mut self, id: u64, group: &str, kick: Option<u32>) -> Option<Response> {
+        let job = self.jobs.get(&id)?;
+        // A job its own `aft:` group may still hold keeps every group it's
+        // in from completing until then, as one put with both tags does.
+        let may_be_held = job.reserve_ct == 0
+            && match kick {
+                Some(delay) => delay > 0,
+                None => job.state == JobState::Delayed,
+            };
+        if let Some(after) = job.after_group().filter(|_| may_be_held).map(str::to_owned)
+            && self.closes_cycle(group, &after)
+        {
+            return Some(Response::Cycle);
+        }
+
+        // As for a new job: it couldn't be made durable.
+        if self.wal_failed {
+            return Some(Response::InternalError);
+        }
+
+        let job = self.jobs.get(&id)?;
+        // The job's first group is part of its fixed cost, as a put's is.
+        if job.group().is_some() {
+            if job.groups().count() >= MAX_JOB_GROUPS {
+                return Some(Response::OutOfMemory);
+            }
+            if self.memory_limit_exceeded(Self::joined_group_memory_cost(group)) {
+                self.stats.refused_memory_ct += 1;
+                self.recent_refusals.add(self.uptime_minutes());
+                return Some(Response::OutOfMemory);
+            }
+        }
+        if self.storage_limit_exceeded(0) {
+            self.stats.refused_storage_ct += 1;
+            self.recent_refusals.add(self.uptime_minutes());
+            return Some(Response::OutOfStorage);
+        }
+        // Compaction writes the job again with all its groups, and that has
+        // to fit in a segment, as a put's record does.
+        if let Some(wal) = &self.wal {
+            let size = crate::wal::estimate_full_job_size(job) + 3 + group.len();
+            if !wal.reserve_put(size) {
+                return Some(Response::JobTooBig);
+            }
+        }
+        None
+    }
+
+    /// Add job `id` to `group`, which it isn't in and
+    /// [`ServerState::refuse_join`] has let it join.
+    fn join_group(&mut self, id: u64, group: &str) {
+        let Some(job) = self.jobs.get_mut(&id) else {
+            return;
+        };
+        let cost = Self::job_memory_cost(job);
+        job.ext_mut().join(group);
+        self.total_job_bytes = self
+            .total_job_bytes
+            .saturating_add(Self::job_memory_cost(job) - cost);
+
+        let gs = self
+            .groups
+            .entry(group.to_owned())
+            .or_insert_with(GroupState::new);
+        gs.pending += 1;
+        if job.state == JobState::Buried {
+            gs.buried += 1;
+        }
+        if still_waits(&self.jobs, id)
+            && let Some(after) = self.jobs.get(&id).and_then(|j| j.after_group())
+        {
+            let after = after.to_owned();
+            self.add_group_wait(group, &after, id);
+        }
+    }
+
+    /// `resp`, unless the put it answers asked its job to join a group and
+    /// that couldn't be journalled: then it's as for a new job.
+    fn unless_unwritten(&self, joins: Option<&str>, resp: Response) -> Response {
+        if joins.is_some() && self.wal_failed {
+            return Response::InternalError;
+        }
+        resp
+    }
+
     /// Kick buried job `id` for a put that named it by its `idp:` key (#62).
     /// Left buried, it would hold the key and have every such put dropped.
     /// The put's priority counts if it's more urgent, as for any duplicate,
     /// and here its delay does too, since nothing else says when to run the
-    /// job. One record has it all, so a crash keeps the whole put or none.
-    fn retry_buried(&mut self, id: u64, pri: u32, delay: u32) -> Response {
+    /// job, and so does the group it `joins`. One record has it all, so a
+    /// crash keeps the whole put or none.
+    fn retry_buried(&mut self, id: u64, pri: u32, delay: u32, joins: Option<&str>) -> Response {
         let mut raised = None;
         if let Some(job) = self.jobs.get_mut(&id) {
             if pri < job.priority {
@@ -2013,7 +2138,10 @@ impl ServerState {
         }
         self.unbury(id);
         let delay = Duration::from_secs(delay as u64);
-        self.requeue_job(id, delay, StateChangeReason::Kick);
+        self.requeue_job_joining(id, delay, StateChangeReason::Kick, joins);
+        if let Some(group) = joins {
+            self.join_group(id, group);
+        }
         Response::InsertedDup(id, KICKED, raised)
     }
 
@@ -2143,9 +2271,11 @@ impl ServerState {
         ext: JobExt,
     ) -> Response {
         // A retry is answered before anything that refuses a new job: it
-        // adds none, and a refusal would say its job wasn't queued.
+        // adds none, and a refusal would say its job wasn't queued. One that
+        // asks the job to join another group can be refused that.
         if let Some(key) = ext.idempotency_key.as_ref().map(|(k, _)| k.as_str())
-            && let Some(dup) = self.idempotent_retry(tube_name, key, pri, delay)
+            && let Some(dup) =
+                self.idempotent_retry(tube_name, key, pri, delay, ext.group.as_deref())
         {
             if let Some(conn) = producer.and_then(|id| self.conns.get_mut(&id)) {
                 conn.set_producer();
@@ -2341,7 +2471,7 @@ impl ServerState {
             // Hold this after-job: mark as delayed with no deadline (held indefinitely)
             job.state = JobState::Delayed;
             job.deadline_at = None;
-            let after_group_name = job.after_group().cloned();
+            let after_group_name = job.after_group().map(str::to_owned);
             self.insert_job(id, job);
             if let Some(ag) = &after_group_name {
                 self.hold_for_group(ag, id, tube_name);
@@ -2497,12 +2627,7 @@ impl ServerState {
                 // Group tracking: un-bury decrements the buried count, as
                 // in kick — otherwise the group can never complete and its
                 // aft: jobs are held forever.
-                if let Some(job) = self.jobs.get(&id)
-                    && let Some(grp) = job.group()
-                    && let Some(gs) = self.groups.get_mut(grp)
-                {
-                    gs.buried = gs.buried.saturating_sub(1);
-                }
+                self.uncount_buried_in_groups(id);
             }
             JobState::Delayed => {
                 if let Some(tube) = self.tubes.get_mut(&*tube_name) {
@@ -2786,11 +2911,9 @@ impl ServerState {
             state_since: job.state_since,
             created_at: job.created_at,
             idempotency_key: job.idempotency_key().cloned(),
-            group: job.group().cloned(),
             has_concurrency_key: job.concurrency_key().is_some(),
         };
         let (pri, reserver) = (job.priority, job.reserver_id);
-        let after_group = job.after_group().cloned();
 
         match d.state {
             JobState::Reserved => {
@@ -2831,22 +2954,47 @@ impl ServerState {
             }
         }
 
-        if let Some(grp) = &d.group
-            && let Some(gs) = self.groups.get_mut(grp)
-        {
-            gs.pending = gs.pending.saturating_sub(1);
-            if d.state == JobState::Buried {
-                gs.buried = gs.buried.saturating_sub(1);
-            }
-        }
-        if let Some(ag) = &after_group
-            && let Some(gs) = self.groups.get_mut(ag)
-            && gs.remove_waiting_job(id)
+        if self.leave_groups(id)
             && let Some(tube) = self.tubes.get_mut(&*d.tube_name)
         {
             tube.stat.held_ct = tube.stat.held_ct.saturating_sub(1);
         }
         Some(d)
+    }
+
+    /// Take job `id`, which is about to go, out of its groups' counts, and
+    /// off the waiting list of the group it's after: whether it was on it.
+    /// Its groups may be complete once it's gone
+    /// ([`ServerState::complete_groups`]).
+    fn leave_groups(&mut self, id: u64) -> bool {
+        let Some(job) = self.jobs.get(&id) else {
+            return false;
+        };
+        for group in job.groups() {
+            if let Some(gs) = self.groups.get_mut(group) {
+                gs.pending = gs.pending.saturating_sub(1);
+                if job.state == JobState::Buried {
+                    gs.buried = gs.buried.saturating_sub(1);
+                }
+            }
+        }
+        job.after_group()
+            .and_then(|after| self.groups.get_mut(after))
+            .is_some_and(|gs| gs.remove_waiting_job(id))
+    }
+
+    /// Job `id` is no longer buried, so take it out of its groups' counts of
+    /// buried jobs. Left in, they could never complete, and their `aft:`
+    /// jobs would be held for ever.
+    fn uncount_buried_in_groups(&mut self, id: u64) {
+        let Some(job) = self.jobs.get(&id) else {
+            return;
+        };
+        for group in job.groups() {
+            if let Some(gs) = self.groups.get_mut(group) {
+                gs.buried = gs.buried.saturating_sub(1);
+            }
+        }
     }
 
     /// Hold `aft:` job `id` until its group completes: on the group's
@@ -2861,12 +3009,11 @@ impl ServerState {
     }
 
     /// Remove job `id`, detached by [`ServerState::detach_job`], and act on
-    /// what that frees: its group may be complete, and a `con:` slot may
+    /// what that frees: its groups may be complete, and a `con:` slot may
     /// unblock a parked worker (mirroring `cmd_release`).
     fn remove_detached(&mut self, id: u64, d: &Detached) {
-        self.delete_job(id);
-        if let Some(grp) = &d.group {
-            self.check_group_completion(grp);
+        if let Some(job) = self.delete_job(id) {
+            self.complete_groups(job.groups());
         }
         if d.has_concurrency_key && !self.waiters.is_empty() {
             self.process_queue();
@@ -2987,27 +3134,10 @@ impl ServerState {
         self.stats.reserved_ct = self.stats.reserved_ct.saturating_sub(reserved_removed);
 
         // Group tracking: decrement pending/buried counts for flushed jobs
-        let mut affected_groups: Vec<String> = Vec::new();
         for &id in &job_ids {
-            if let Some(job) = self.jobs.get(&id) {
-                if let Some(grp) = job.group()
-                    && let Some(gs) = self.groups.get_mut(grp)
-                {
-                    gs.pending = gs.pending.saturating_sub(1);
-                    if job.state == JobState::Buried {
-                        gs.buried = gs.buried.saturating_sub(1);
-                    }
-                    if !affected_groups.contains(grp) {
-                        affected_groups.push(grp.clone());
-                    }
-                }
-                if let Some(ag) = job.after_group()
-                    && let Some(gs) = self.groups.get_mut(ag)
-                {
-                    gs.remove_waiting_job(id);
-                }
-            }
+            self.leave_groups(id);
         }
+        let mut affected_groups: HashSet<String> = HashSet::new();
 
         // WAL: write delete for each job, then drop them from the in-memory
         // map. Body releases are batched into a single BodyStore call so
@@ -3021,13 +3151,13 @@ impl ServerState {
         // leaves the operator no clean recovery either.
         for &id in &job_ids {
             self.record_state_change(id, None, 0, Duration::ZERO, 0, StateChangeReason::None);
-            self.delete_job(id);
+            if let Some(job) = self.delete_job(id) {
+                affected_groups.extend(job.groups().map(str::to_owned));
+            }
         }
 
         // Check if any affected groups completed
-        for grp in &affected_groups {
-            self.check_group_completion(grp);
-        }
+        self.complete_groups(affected_groups.iter().map(String::as_str));
 
         // As in cmd_delete: freed slots, or a looser limit, can unblock a
         // waiter on the same key in another tube.
@@ -3057,18 +3187,13 @@ impl ServerState {
             return Response::Flushed(0);
         }
 
-        use std::collections::HashSet;
         let mut affected_groups: HashSet<String> = HashSet::new();
         // Count jobs we actually delete rather than trusting the drained-list
         // length, so a buried/jobs desync can't skew the stats counters.
         let mut deleted: u64 = 0;
         for id in ids {
-            let (idempotency_key, group_name, after_group_name) = match self.jobs.get(&id) {
-                Some(job) => (
-                    job.idempotency_key().cloned(),
-                    job.group().cloned(),
-                    job.after_group().cloned(),
-                ),
+            let idempotency_key = match self.jobs.get(&id) {
+                Some(job) => job.idempotency_key().cloned(),
                 None => continue,
             };
             deleted += 1;
@@ -3081,23 +3206,13 @@ impl ServerState {
                 tube.idempotency_keys.remove(&key_tuple.0);
             }
 
-            // Group tracking (mirror cmd_delete:1467-1479).
-            if let Some(ref grp) = group_name
-                && let Some(gs) = self.groups.get_mut(grp)
-            {
-                gs.pending = gs.pending.saturating_sub(1);
-                gs.buried = gs.buried.saturating_sub(1);
-                affected_groups.insert(grp.clone());
-            }
-            if let Some(ref ag) = after_group_name
-                && let Some(gs) = self.groups.get_mut(ag)
-            {
-                gs.remove_waiting_job(id);
-            }
+            self.leave_groups(id);
 
             // WAL delete record, then drop the job from memory.
             self.record_state_change(id, None, 0, Duration::ZERO, 0, StateChangeReason::None);
-            self.delete_job(id);
+            if let Some(job) = self.delete_job(id) {
+                affected_groups.extend(job.groups().map(str::to_owned));
+            }
         }
 
         // Counters: buried jobs are leaving for good. Derived from jobs actually
@@ -3109,9 +3224,7 @@ impl ServerState {
         self.stats.buried_ct = self.stats.buried_ct.saturating_sub(deleted);
         self.stats.total_delete_ct += deleted;
 
-        for grp in &affected_groups {
-            self.check_group_completion(grp);
-        }
+        self.complete_groups(affected_groups.iter().map(String::as_str));
 
         Response::Flushed(deleted as u32)
     }
@@ -3187,6 +3300,18 @@ impl ServerState {
     /// Put back a job that's already out of its queue, or off the connection
     /// that held it: ready, or after `delay` if it isn't zero. Journal why.
     fn requeue_job(&mut self, job_id: u64, delay: Duration, reason: StateChangeReason) {
+        self.requeue_job_joining(job_id, delay, reason, None);
+    }
+
+    /// [`ServerState::requeue_job`], with the group the job is about to join
+    /// in the same record.
+    fn requeue_job_joining(
+        &mut self,
+        job_id: u64,
+        delay: Duration,
+        reason: StateChangeReason,
+        joins: Option<&str>,
+    ) {
         let Some(tube_name) = self.jobs.get(&job_id).map(|j| j.tube_name.clone()) else {
             return;
         };
@@ -3225,7 +3350,17 @@ impl ServerState {
             job.deadline_at = Some(due);
             tube.delay.insert((due, job_id), job_id);
         }
-        self.record_state_change(job_id, Some(state), pri, delay, 0, reason);
+        self.record_change(
+            job_id,
+            StateChange {
+                new_state: Some(state),
+                new_priority: pri,
+                new_delay_nanos: delay.as_nanos().min(u64::MAX as u128) as u64,
+                reason,
+                joined_group: joins.map(Into::into),
+                ..StateChange::default()
+            },
+        );
     }
 
     /// Bury a job that's already out of its queue, or off the connection that
@@ -3246,10 +3381,10 @@ impl ServerState {
         let pri = job.priority;
 
         // Group tracking: buried jobs block group completion
-        if let Some(grp) = job.group()
-            && let Some(gs) = self.groups.get_mut(grp)
-        {
-            gs.buried += 1;
+        for group in job.groups() {
+            if let Some(gs) = self.groups.get_mut(group) {
+                gs.buried += 1;
+            }
         }
 
         if let Some(tube) = self.tubes.get_mut(&*job.tube_name) {
@@ -3526,14 +3661,7 @@ impl ServerState {
             }
             self.stats.buried_ct = self.stats.buried_ct.saturating_sub(1);
 
-            // Group tracking: un-bury decrements buried count
-            if let Some(job) = self.jobs.get(&job_id)
-                && let Some(grp) = job.group()
-                && let Some(gs) = self.groups.get_mut(grp)
-            {
-                gs.buried = gs.buried.saturating_sub(1);
-            }
-
+            self.uncount_buried_in_groups(job_id);
             self.requeue_job(job_id, Duration::ZERO, StateChangeReason::Kick);
             kicked += 1;
         }
@@ -3574,7 +3702,7 @@ impl ServerState {
     }
 
     /// Take buried job `id` off its tube's buried list and out of the counts
-    /// of buried jobs, its group's among them, for `requeue_job` to queue.
+    /// of buried jobs, its groups' among them, for `requeue_job` to queue.
     fn unbury(&mut self, id: u64) {
         let Some(job) = self.jobs.get(&id) else {
             return;
@@ -3584,11 +3712,7 @@ impl ServerState {
             tube.stat.buried_ct = tube.stat.buried_ct.saturating_sub(1);
         }
         self.stats.buried_ct = self.stats.buried_ct.saturating_sub(1);
-        if let Some(grp) = job.group()
-            && let Some(gs) = self.groups.get_mut(grp)
-        {
-            gs.buried = gs.buried.saturating_sub(1);
-        }
+        self.uncount_buried_in_groups(id);
     }
 
     fn cmd_pause_tube(&mut self, tube_name: &str, delay: u32) -> Response {
@@ -3653,6 +3777,7 @@ impl ServerState {
         let time_ready = if job.state == JobState::Ready { in_state } else { 0 };
         let time_reserved = if job.state == JobState::Reserved { in_state } else { 0 };
         let buried_at = job.buried_time().map(|t| t.to_string());
+        let groups: Vec<&str> = job.groups().collect();
 
         let yaml = format!(
             "---\n\
@@ -3679,6 +3804,8 @@ impl ServerState {
              idempotency-key: {}\n\
              idempotency-ttl: {}\n\
              group: {}\n\
+             groups: {}\n\
+             group-count: {}\n\
              after-group: {}\n\
              concurrency-key: {}\n\
              concurrency-limit: {}\n\
@@ -3712,7 +3839,10 @@ impl ServerState {
                 .map(|(_, ttl)| *ttl)
                 .unwrap_or(0),
             Quoted(job.group().map(|s| s.as_str()).unwrap_or("")),
-            Quoted(job.after_group().map(|s| s.as_str()).unwrap_or("")),
+            // No name has a comma (`protocol::is_valid_name_byte`).
+            Quoted(&groups.join(",")),
+            groups.len(),
+            Quoted(job.after_group().unwrap_or("")),
             Quoted(job.concurrency_key().map(|(k, _)| k.as_str()).unwrap_or("")),
             con_limit,
             con_interval.as_millis(),
@@ -3888,7 +4018,7 @@ impl ServerState {
 
         let (mut ready, mut reserved, mut delayed, mut buried) = (0u64, 0u64, 0u64, 0u64);
         for job in self.jobs.values() {
-            if job.group().map(|s| s.as_str()) != Some(group_name) {
+            if job.groups().all(|g| g != group_name) {
                 continue;
             }
             match job.state {
@@ -4390,8 +4520,21 @@ impl ServerState {
         })
     }
 
-    /// Check if a group is complete and promote any waiting after-jobs to ready.
-    fn check_group_completion(&mut self, group_name: &str) {
+    /// Promote to ready the `aft:` jobs waiting on each of `groups` that's
+    /// complete, then hand out what's ready.
+    fn complete_groups<'a>(&mut self, groups: impl Iterator<Item = &'a str>) {
+        let mut released = false;
+        for group in groups {
+            released |= self.complete_group(group);
+        }
+        if released {
+            self.process_queue();
+        }
+    }
+
+    /// Check if a group is complete and promote any waiting after-jobs to
+    /// ready: whether there were any.
+    fn complete_group(&mut self, group_name: &str) -> bool {
         let is_complete = self
             .groups
             .get(group_name)
@@ -4399,7 +4542,7 @@ impl ServerState {
             .unwrap_or(false);
 
         if !is_complete {
-            return;
+            return false;
         }
 
         // Take waiting jobs out of the group
@@ -4451,9 +4594,7 @@ impl ServerState {
             }
         }
 
-        if !waiting_jobs.is_empty() {
-            self.process_queue();
-        }
+        !waiting_jobs.is_empty()
     }
 
     /// Try to match waiting connections with ready jobs.
@@ -4970,15 +5111,30 @@ impl ServerState {
         expiry_epoch_secs: u64,
         reason: StateChangeReason,
     ) {
+        self.record_change(
+            job_id,
+            StateChange {
+                new_state: state,
+                new_priority: pri,
+                new_delay_nanos: delay.as_nanos().min(u64::MAX as u128) as u64,
+                expiry_epoch_secs,
+                reason,
+                ..StateChange::default()
+            },
+        );
+    }
+
+    /// [`ServerState::record_state_change`], for one that says more. The WAL
+    /// fills in what it takes from the job (`Wal::write_change`).
+    fn record_change(&mut self, job_id: u64, change: StateChange) {
         let Some(job) = self.jobs.get_mut(&job_id) else {
             return;
         };
-        if let Some(state) = state {
-            job.count_change(state, reason);
+        if let Some(state) = change.new_state {
+            job.count_change(state, change.reason);
         }
         if let Some(wal) = self.wal.as_mut()
-            && let Err(e) =
-                wal.write_state_change(job, state, pri, delay, expiry_epoch_secs, reason)
+            && let Err(e) = wal.write_change(job, change)
         {
             self.fail_wal("write_state_change", e);
         }
