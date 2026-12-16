@@ -3757,6 +3757,74 @@ fn test_parse_bytes_variants() {
     assert!(parse_bytes("1.5g").is_err()); // decimals not supported
 }
 
+/// A job can be buried without ever being reserved, when its body can't be
+/// read. Its group released it before that, so a put that kicks it with a
+/// delay doesn't have it wait for the group again, nor does a restart.
+#[test]
+fn a_released_aft_job_is_not_held_again_by_the_delay_of_a_put_that_kicks_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = reopen(dir.path());
+    let c = register(&mut s);
+    let put = |s: &mut ServerState, delay: u32, idp: Option<&str>, grp: &str, aft: &str| {
+        let cmd = Command::Put {
+            pri: 0,
+            delay,
+            ttr: 10,
+            bytes: 1,
+            tube: None,
+            ext: JobExt {
+                idempotency_key: idp.map(|key| (key.into(), HeldUntil::Deleted(0))),
+                group: Some(grp.into()),
+                after_group: Some(aft.into()),
+                ..Default::default()
+            },
+        };
+        s.handle_command(c, cmd, Some(b"x".to_vec()))
+    };
+    // Group a has no jobs yet, so this one is ready at once.
+    let Response::Inserted(id) = put(&mut s, 0, Some("k"), "b", "a") else {
+        panic!("not inserted")
+    };
+    let body = s.jobs[&id].body.clone();
+    poison_body(&mut s, id);
+    let reserve = Command::ReserveWithTimeout { timeout: 0 };
+    assert_eq!(s.handle_command(c, reserve, None), Response::InternalError);
+    assert_eq!(
+        (s.jobs[&id].state, s.jobs[&id].reserve_ct),
+        (JobState::Buried, 0)
+    );
+
+    // The disk reads again, and group a has a job by now.
+    s.jobs.get_mut(&id).unwrap().body = body;
+    let member = put_tagged(&mut s, c, Some("a"), None);
+    assert_eq!(
+        put(&mut s, 60, Some("k"), "b", "a"),
+        Response::InsertedDup(id, "KICKED", None)
+    );
+    assert_eq!(s.jobs[&id].state, JobState::Delayed);
+    // Nothing in group b waits on a, so a job in a may wait on b.
+    let Response::Inserted(after_b) = put(&mut s, 0, None, "a", "b") else {
+        panic!("not inserted")
+    };
+
+    drop(s);
+    let mut s = reopen(dir.path());
+    make_ready(&mut s, id);
+    assert_eq!(
+        s.jobs[&id].state,
+        JobState::Ready,
+        "held by its group again"
+    );
+    let c = register(&mut s);
+    for id in [id, member, after_b] {
+        s.handle_command(c, Command::ReserveJob { id }, None);
+        assert_eq!(
+            s.handle_command(c, Command::Delete { id }, None),
+            Response::Deleted
+        );
+    }
+}
+
 #[test]
 fn a_released_aft_job_is_not_held_again_after_a_delayed_release() {
     // Job 1 is put before group g has a job, so it is released at once.
