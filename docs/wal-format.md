@@ -410,9 +410,8 @@ The two record types number their fields separately. A FullJob's:
 | `4` | loss streak | timeouts and disconnects in a row, if not 0: u32 LE    |
 | `5` | bury reason | why the job was buried, if it still is and has one: UTF-8 |
 | `6` | session     | while the job is reserved in one, its ID: 1 to 36 bytes of ASCII |
+| `7` | joined group | a group the job is in besides the fixed `group`: its name, UTF-8. One field for each |
 | `8` | `idp:` key held until reserved | there for `idp:<key>:until-reserved`, and empty. The fixed layout's TTL is 0, so a reader that skips this holds the key until the job is deleted |
-
-(`7` is set aside for work that isn't in yet.)
 
 A StateChange's:
 
@@ -421,6 +420,7 @@ A StateChange's:
 | `1` | buried at | on a change to Buried: as a FullJob's                    |
 | `2` | bury reason | on a change to Buried: as a FullJob's                  |
 | `3` | session   | on a change to Reserved, in a session: as a FullJob's    |
+| `4` | joined group | the group a duplicate put added the job to: its name, UTF-8. The state is what the put left: the job's own, or Ready or Delayed if it was kicked |
 
 A record with no fields is what v9 wrote.
 

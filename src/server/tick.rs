@@ -35,7 +35,11 @@ impl ServerState {
                         if let Some(job) = self.jobs.get_mut(&job_id) {
                             job.deadline_at = None;
                         }
-                        if let Some(ag) = self.jobs.get(&job_id).and_then(|j| j.after_group().cloned()) {
+                        if let Some(ag) = self
+                            .jobs
+                            .get(&job_id)
+                            .and_then(|j| j.after_group().map(str::to_owned))
+                        {
                             self.hold_for_group(&ag, job_id, tube_name);
                         }
                     } else if let Some(job) = self.jobs.get_mut(&job_id) {
@@ -416,11 +420,6 @@ impl ServerState {
             let delay = job.delay;
             let buried_at = job.bury.as_ref().map_or(0, |b| b.at);
             let held_idp_key = job.held_idp_key().map(str::to_owned);
-            let group = job.group().cloned();
-            let waits_on = job
-                .after_group()
-                .filter(|_| super::still_waits(&self.jobs, id))
-                .cloned();
 
             self.ensure_tube(&tube_name);
 
@@ -487,18 +486,27 @@ impl ServerState {
             }
 
             // Rebuild group state
-            if let Some(ref grp) = group {
+            let Some(job) = self.jobs.get(&id) else {
+                continue;
+            };
+            for group in job.groups() {
                 let gs = self
                     .groups
-                    .entry(grp.clone())
+                    .entry(group.to_owned())
                     .or_insert_with(GroupState::new);
                 gs.pending += 1;
                 if state == JobState::Buried {
                     gs.buried += 1;
                 }
             }
-            if let (Some(grp), Some(after)) = (&group, &waits_on) {
-                self.add_group_wait(grp, after, id);
+            if let Some(after) = job.after_group()
+                && super::still_waits(&self.jobs, id)
+            {
+                let after = after.to_owned();
+                let groups: Vec<String> = job.groups().map(str::to_owned).collect();
+                for group in &groups {
+                    self.add_group_wait(group, &after, id);
+                }
             }
         }
 

@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+**Upgrading from 0.32.0: check puts with both `idp:` and `grp:`.** A duplicate now adds its group to the job (below), so:
+
+- **An `aft:` job that used to run early waits**, for a buried job too.
+- **A duplicate can be refused**, if its job can't join the group.
+
+The WAL and TOAST formats are unchanged. An older tuber started on this one's WAL skips the groups duplicates added.
+
+**A duplicate put adds its `grp:` group to the job it matched** ([#68](https://github.com/tuberq/tuber/issues/68)). The group used to be dropped without a word. So if two batches wanted the same work, with one `idp:` key, the second was told it was queued, but its `aft:` job didn't wait for it and could run too early. Now the one job is in both groups, and each batch waits for it, across a restart too. If the job can't join, the put is refused and changes nothing: `BAD_FORMAT CYCLE` if the groups would wait on each other, `OUT_OF_MEMORY` past 1,000 groups or a full budget. A retry that names a group the job is in already is never refused. [More](README.md#a-duplicate-joins-its-group).
+
+`stats-job` has two new fields, `groups` and `group-count`, and `reserve-meta`, `list-jobs` and `list-reserved` give `group-count` for a job in more than one. `group` is still the first.
+
+**A put can queue another job while the last one runs: `idp:<key>:until-reserved`** ([#63](https://github.com/tuberq/tuber/issues/63)). A job holds its `idp:` key until it's deleted, so a change made while it runs was dropped as a duplicate, though the job may have read its data already. With `until-reserved`, where a cooldown would go, it holds the key only until a worker reserves it. A put after that queues another job, and more puts are duplicates of that one. A job that's released, lost or buried takes its key back. `tuber put --idp <key>:until-reserved` and schedules take it too. [More](README.md#until-a-worker-reserves-the-job).
+
+`stats-job`, `stats-idp`, `list-jobs`, `list-reserved` and `reserve-meta` have a new field, `idempotency-until`: `deleted` or `reserved`. Tuber 0.32.0 answers the tag `BAD_FORMAT`. Started on this one's WAL, it holds such a key until the job is deleted, and drops any schedule with the tag, with an error in its log, until the app syncs it without.
+
+## v0.32.0
+
 **Upgrading from 0.31.0: a buried job with an `idp:` key is now tried again by the next put of that key** (below). Check for:
 
 - **Jobs that fail every time.** One that stayed buried is now tried once for each put or schedule fire that finds it so. Work you buried to stop it won't stay stopped while something still puts it: delete the job, or stop the puts.
@@ -13,15 +30,13 @@ The WAL and TOAST formats are unchanged.
 
 `total-deduped-buried`, `buried-streak` and their metrics count what they did, the puts and fires that found the job buried, so an alert on them now says the job keeps failing rather than that it isn't running. `tuber put` still warns on stderr, and says it kicked the job.
 
-**A put can queue another job while the last one runs: `idp:<key>:until-reserved`** ([#63](https://github.com/tuberq/tuber/issues/63)). A job holds its `idp:` key until it's deleted, so a change made while it runs was dropped as a duplicate, though the job may have read its data already. With `until-reserved`, where a cooldown would go, it holds the key only until a worker reserves it. A put after that queues another job, and more puts are duplicates of that one. A job that's released, lost or buried takes its key back. `tuber put --idp <key>:until-reserved` and schedules take it too. [More](README.md#until-a-worker-reserves-the-job).
-
-`stats-job`, `stats-idp`, `list-jobs`, `list-reserved` and `reserve-meta` have a new field, `idempotency-until`: `deleted` or `reserved`. Tuber 0.31.0 answers the tag `BAD_FORMAT`. Started on this one's WAL, it holds such a key until the job is deleted, and drops any schedule with the tag, with an error in its log, until the app syncs it without.
-
 **A put can name its tube: `put 0 0 60 5 tube:emails`.** The tube came only from the last `use` on the connection, so threads sharing one could send each other's jobs to the wrong tube, with nothing in the reply to show it. `tube:` is for that job alone and doesn't change the tube in `use`. Each line of a `put-batch` can have its own, so one batch can go into several tubes. Tuber 0.31.0 answers it `BAD_FORMAT` and puts nothing, and beanstalkd would read the body as commands, so a client should know its server first. [More](docs/protocol.md#naming-the-tube-on-the-put).
 
 With `--max-job-size` over 16 MiB, `max-put-batch-bytes` is 256 bytes larger, to fit the longer line.
 
 **Kick a lot of buried jobs a few at a time: `kick-buried <tube> <count> before=<time>`.** A job that fails again is buried again behind the rest, so kicking 100 at a time, over and over, came round to the same jobs and never ran out. With `before=`, set to when you started, only the jobs that were buried by then are kicked, and `KICKED 0` means they've all been tried. It takes the times `list-jobs` does, and goes with `reason=`. Tuber 0.31.0 answers it `BAD_FORMAT` and kicks nothing. [More](docs/protocol.md#kick-buried-tube-count-beforetime-reasonnamern).
+
+**A start makes sure the names of its WAL and TOAST files are on disk, not only their contents.** If tuber was killed just after creating one, then started again, a power cut could take the whole file, and with it jobs it had answered `INSERTED`. It was found in a simulated crash, not on a real disk: ext4, XFS and btrfs normally save a new file's name with its first fsync.
 
 ## v0.31.0
 

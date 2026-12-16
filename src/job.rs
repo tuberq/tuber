@@ -217,11 +217,25 @@ impl HeldUntil {
 pub struct JobExt {
     pub idempotency_key: Option<(String, HeldUntil)>,
     pub group: Option<String>,
-    pub after_group: Option<String>,
+    /// A `Box<str>`, which leaves room for `joined`.
+    pub after_group: Option<Box<str>>,
     pub concurrency_key: Option<(String, u32)>,
     /// A `Box<str>`, as every job with any tag pays for this field.
     pub rate_key: Option<Box<str>>,
+    /// The groups the job is in besides `group`: no put carries these, a
+    /// duplicate put adds its own ([`JobExt::join`]).
+    pub joined: Option<Box<JoinedGroups>>,
 }
+
+// Every job with a tag has one of these, and the allocator's next size after
+// 128 bytes is 160.
+const _: () = assert!(std::mem::size_of::<JobExt>() <= 128);
+
+/// The groups that puts naming a job by its `idp:` key added it to, after its
+/// first (#68), in the order they did. Boxed in [`JobExt`], as few jobs with
+/// tags have any.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JoinedGroups(Vec<Box<str>>);
 
 /// The tags as a put line would carry them, defaults left out.
 impl std::fmt::Display for JobExt {
@@ -259,6 +273,31 @@ impl std::fmt::Display for JobExt {
 }
 
 impl JobExt {
+    /// The groups the job is in, the one it was put with first.
+    pub fn groups(&self) -> impl Iterator<Item = &str> {
+        self.group
+            .as_deref()
+            .into_iter()
+            .chain(self.joined_groups())
+    }
+
+    /// The groups it's in besides `group`.
+    pub fn joined_groups(&self) -> impl Iterator<Item = &str> {
+        self.joined.iter().flat_map(|j| j.0.iter().map(|g| &**g))
+    }
+
+    /// Add the job to `group`, if it isn't in it: its first, if it has none.
+    pub fn join(&mut self, group: &str) {
+        if self.groups().any(|g| g == group) {
+            return;
+        }
+        if self.group.is_none() {
+            self.group = Some(group.to_owned());
+        } else {
+            self.joined.get_or_insert_default().0.push(group.into());
+        }
+    }
+
     /// True when every key is absent — such an ext should not be stored.
     pub fn is_empty(&self) -> bool {
         self.idempotency_key.is_none()
@@ -266,6 +305,7 @@ impl JobExt {
             && self.after_group.is_none()
             && self.concurrency_key.is_none()
             && self.rate_key.is_none()
+            && self.joined.is_none()
     }
 }
 
@@ -501,6 +541,11 @@ impl Job {
         }
         if let Some(group) = self.group() {
             let _ = write!(meta, " group={group}");
+            // How many, not which: they could be 200 kB (`stats-job` says).
+            let groups = self.groups().count();
+            if groups > 1 {
+                let _ = write!(meta, " group-count={groups}");
+            }
         }
         if let Some(after) = self.after_group() {
             let _ = write!(meta, " after-group={after}");
@@ -559,8 +604,19 @@ impl Job {
         self.ext.as_ref().and_then(|e| e.group.as_ref())
     }
 
-    pub fn after_group(&self) -> Option<&String> {
-        self.ext.as_ref().and_then(|e| e.after_group.as_ref())
+    /// The groups the job is in: the one it was put with, and those
+    /// duplicate puts added (#68).
+    pub fn groups(&self) -> impl Iterator<Item = &str> {
+        self.ext.iter().flat_map(|e| e.groups())
+    }
+
+    /// The groups it's in besides [`Job::group`].
+    pub fn joined_groups(&self) -> impl Iterator<Item = &str> {
+        self.ext.iter().flat_map(|e| e.joined_groups())
+    }
+
+    pub fn after_group(&self) -> Option<&str> {
+        self.ext.as_ref().and_then(|e| e.after_group.as_deref())
     }
 
     pub fn concurrency_key(&self) -> Option<&(String, u32)> {

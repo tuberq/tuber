@@ -289,11 +289,35 @@ put 0 0 30 5 idp:poll
 
 It's what `kick-job` does, and there is still only the one job, so work that fails every time doesn't pile up. It's tried once for each `put` that finds it buried.
 
-- **The job's own body runs, not the new put's**, as for any duplicate, and its own TTR and tags apply. If the body was what was wrong, delete the job before putting the fixed one.
+- **The job's own body runs, not the new put's**, as for any duplicate, and its own TTR and tags apply (the put's `grp:` is [added to them](#a-duplicate-joins-its-group)). If the body was what was wrong, delete the job before putting the fixed one.
 - **The put's delay counts**, as nothing else says when to run the job: `put 0 60 ...` kicks it to run in 60 seconds. (Any other duplicate's delay is ignored.)
 - **A job whose body tuber can't read** (`bury-reason` is `unreadable-body`) stays buried, answered `BURIED`, since no worker could be given it. Delete it, and the next `put` queues a new one.
 
 Up to 0.31.0 the job stayed buried, the reply was `INSERTED <id> BURIED`, and nothing was queued.
+
+#### A Duplicate Joins Its Group
+
+Two groups of jobs can need the same work. Say two lists share a book, and each wants its total worked out once its books' prices are in ([job groups](#job-groups-fan-out--fan-in)):
+
+```text
+put 0 0 30 5 idp:book-9 grp:list-a
+<body>
+→ INSERTED 1
+
+put 0 0 30 5 idp:book-9 grp:list-b
+<body>
+→ INSERTED 1 READY       (one job, now in both groups)
+
+put 0 0 30 5 aft:list-b
+<body>
+→ INSERTED 2             (held until job 1 is deleted)
+```
+
+There is still only one job for the book, and both lists wait for it. The same goes for a job that's delayed, reserved or buried. During a cooldown (below) the work is done, so there's nothing to join.
+
+If the job can't be added to the group, the put is refused and changes nothing. That's `BAD_FORMAT CYCLE` if the groups would wait on each other, and `OUT_OF_MEMORY` once a job is in 1,000 groups. [All the cases](docs/protocol.md#a-duplicates-group).
+
+Up to 0.32.0 the duplicate's group was dropped, with the same reply, and list-b's job could run before the price was in.
 
 #### Cooldown TTL
 
@@ -342,7 +366,7 @@ However many changes come while job 1 runs, there's one job 2.
 - **There's no cooldown,** which would drop the late changes this is for.
 - **Each job's own tag says how long it holds the key.** While a job put with plain `idp:key` runs, a `put` with `until-reserved` is still a duplicate of it.
 
-Tuber 0.31.0 and older answer `BAD_FORMAT` and put nothing.
+Tuber 0.32.0 and older answer `BAD_FORMAT` and put nothing.
 
 ### Job Groups (Fan-out / Fan-in)
 
@@ -393,6 +417,7 @@ waiting-jobs: 1
 A buried job blocks group completion. Kick it to let the group finish. If you don't know which group to look at, `list-groups` lists the unfinished ones.
 
 - **Group names are global** — jobs in the same group can span multiple tubes.
+- **A job can be in several groups** if puts with its `idp:` key name them ([above](#a-duplicate-joins-its-group)). One put can name only one.
 - **Cycles are refused** — a job with `grp:x aft:y` keeps x from completing until y does, so if y already waits on x, directly or through other groups, neither ever could. The put that would close such a cycle gets `BAD_FORMAT CYCLE`, and nothing is stored. A job naming the same group in both tags gets it too. An `aft:` job counts from its put until it's released, kicked, reserved or deleted; one with a delay counts from the start, since it's held if its group is incomplete when it comes due.
 
 ### Concurrency Keys

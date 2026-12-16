@@ -199,7 +199,7 @@ Done, for the WAL v10 release. `con:` did two jobs in 0.22.0: how many run at on
 
 ### Several `grp:` groups on one job
 
-Shelved. A duplicate `idp:` put drops its `grp:`, so a batch's `aft:` job can run before work the batch asked for, but nobody is known to hit it. WAL v10 leaves room to add it later. The design is in [`docs/future/several-groups.md`](future/several-groups.md).
+Done, after 0.32.0 (#68). A duplicate `idp:` put dropped its `grp:`, so a batch's `aft:` job could run before work the batch had asked for, if another batch had asked first. Now the duplicate adds its group to the job it matched. Left out: several `grp:` tags on one put. The design is in [`docs/future/several-groups.md`](future/several-groups.md).
 
 ## Known Pain Points (C version) That Rust Helps With
 
