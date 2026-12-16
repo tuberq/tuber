@@ -456,7 +456,7 @@ Reduce round trips when working with many jobs at once.
 
 #### put-batch
 
-Put up to 1000 jobs into the `use` tube with one command. After the
+Put up to 1000 jobs with one command. After the
 `put-batch <count> <bytes>` line comes a frame of `<bytes>`: each job's `put`
 line without the verb, then its body.
 
@@ -474,9 +474,10 @@ goodbye
 → INSERTED 3
 ```
 
-Job lines take the same tags as `put` (`idp:`, `grp:`, `aft:`, `con:`, `rate:`), and
-the jobs go in as if sent one after another: an `idp:` key a later job repeats
-dedups against the earlier one.
+Job lines take the same tags as `put` (`idp:`, `grp:`, `aft:`, `con:`, `rate:`,
+`tube:`), and the jobs go in as if sent one after another: an `idp:` key a later
+job repeats dedups against the earlier one. Each goes into the `use` tube, or the
+one its `tube:` names, so one batch can go into several.
 
 `INSERTED_BATCH <n>` is followed by one line per job tried, each the reply
 `put` would give that job. The first job refused (`OUT_OF_MEMORY`, say) stops
@@ -1079,8 +1080,8 @@ All commands are `\r\n`-terminated. `<id>` is a 64-bit job ID, `<pri>` is a 32-b
 | Command | Description |
 |---|---|
 | `put <pri> <delay> <ttr> <bytes> [tags]\r\n<body>\r\n` | Submit a job. Returns `INSERTED <id>` or `BURIED <id>`. |
-| **+** `put-batch <count> <bytes>\r\n<frame>` | Submit up to 1000 jobs to the `use` tube in one command. Returns `INSERTED_BATCH <n>` and one `put` reply per job tried. See [Batch Operations](#batch-operations). |
-| `use <tube>\r\n` | Set the tube for subsequent `put` commands. Returns `USING <tube>`. |
+| **+** `put-batch <count> <bytes>\r\n<frame>` | Submit up to 1000 jobs in one command, to the `use` tube or the one each names (`tube:`). Returns `INSERTED_BATCH <n>` and one `put` reply per job tried. See [Batch Operations](#batch-operations). |
+| `use <tube>\r\n` | Set the tube for subsequent `put` commands that don't name one (`tube:`). Returns `USING <tube>`. |
 
 **+ Put extension tags** — append space-separated tags after `<bytes>`, at most one of each:
 
@@ -1090,6 +1091,7 @@ All commands are `\r\n`-terminated. `<id>` is a 64-bit job ID, `<pri>` is a 32-b
 | `grp:<name>` | Assigns the job to a group for fan-out/fan-in. See [Job Groups](#job-groups-fan-out--fan-in). |
 | `aft:<name>` | Holds the job until all jobs in the named group are deleted. See [Job Groups](#job-groups-fan-out--fan-in). |
 | `con:<key>` or `con:<key>:<limit>` | Concurrency key — limits how many jobs per key can be reserved at once (default 1). See [Concurrency Keys](#concurrency-keys). |
+| `tube:<name>` | Puts this job into that tube, without changing the one in `use`, so threads sharing a connection can't send each other's jobs to the wrong tube. Tuber after 0.31.0. See [the protocol](docs/protocol.md#naming-the-tube-on-the-put). |
 
 ### Worker commands
 

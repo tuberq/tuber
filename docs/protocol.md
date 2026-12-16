@@ -32,6 +32,7 @@ each: a second is refused with `BAD_FORMAT`. Before 0.23.0 the last one won.
 | `aft:<name>` | Hold the job until all jobs in the named group are deleted. The group is checked when the job is put, or when its delay is up; once released, the job isn't held again. A put that would make groups wait on each other is refused (`BAD_FORMAT CYCLE`, below). |
 | `con:<key>` or `con:<key>:<N>` | Concurrency key. Limits parallel reservations sharing this key, in any tube. Default limit is 1. Jobs with different limits for one key get the smallest declared by any of them that is ready or reserved. A limit set with [`con-set`](#concurrency-key-commands) overrides `:N`. `:N` is deprecated: set the limit on the key instead. |
 | `rate:<key>` | Rate key. Once [`rate-set`](#rate-key-commands) gives the key an interval, its jobs, in any tube, start at least that far apart. Until then it holds nothing back. Separate from any `con:` key of the same name, and a job can have both. After 0.23.0: an older tuber refuses the put with `BAD_FORMAT`. |
+| `tube:<name>` | Put this job into that tube, whatever the connection uses, and leave what it uses alone ([below](#naming-the-tube-on-the-put)). After 0.31.0: an older tuber refuses the put with `BAD_FORMAT`. |
 
 Responses:
 - `INSERTED <id>\r\n` — new job created
@@ -56,6 +57,27 @@ Responses:
   (status 74), closing the connection with no reply. Then the job's record
   may have reached disk, and the restart may bring it back. Either way, retry
   with an `idp:` key, which dedups against it if it does.
+
+#### Naming the tube on the put
+
+A put goes into the connection's `use` tube, so a client that puts into more
+than one sends `use` first, and threads that share a connection must keep the
+two together: a `use` from another thread in between sends the job to the wrong
+tube, and the reply doesn't say so. With `tube:` the put says it itself:
+
+```
+put 0 0 60 5 tube:emails\r\n
+hello\r\n
+```
+
+It's for that job only, and `list-tube-used` still answers what it did. The
+tube is created if there isn't one, as `use` does. An `idp:` key dedups in the
+tube named, not the used one.
+
+Tuber 0.7.2 to 0.31.0 answers `BAD_FORMAT`, with nothing put and the body thrown
+away, so the connection can go on to send `use` and the put without the tag. A
+`put-batch` with it is refused whole there. Don't send it to beanstalkd, which
+refuses a put with any tag and then reads the body as commands.
 
 #### A put whose `idp:` key names a buried job
 
@@ -102,9 +124,9 @@ retry on the same connection.
 
 ### put-batch \<count\> \<bytes\>\r\n\<frame\>
 
-Insert up to 1000 jobs into the `use` tube with one command, applied in
-order. The frame is `<count>` jobs, each a job line, what `put` takes after
-its verb, then its body:
+Insert up to 1000 jobs with one command, applied in order, into the `use` tube
+or the one a job's line names (`tube:<name>`). The frame is `<count>` jobs,
+each a job line, what `put` takes after its verb, then its body:
 
 ```
 put-batch <count> <bytes>\r\n
@@ -114,7 +136,8 @@ put-batch <count> <bytes>\r\n
 ```
 
 `<bytes>` on the first line is the length of the whole frame: every job
-line, body and CRLF. Tags work as they do for `put`, and the jobs are put as
+line, body and CRLF. Tags work as they do for `put`, so one batch can go into
+several tubes, and the jobs are put as
 if sent one after another, with no other command between them: an `idp:`
 key a later job repeats dedups against the earlier one.
 
@@ -167,7 +190,8 @@ connection.
 
 **Parked reserves are served once the batch is in**, not after each job, so
 a waiting `reserve-batch` gets up to its count rather than the first job,
-and a waiting `reserve` gets the batch's most urgent job.
+and a waiting `reserve` gets the batch's most urgent job. When the batch went
+into several tubes, the reserve that has waited longest is still served first.
 
 **Durability.** With `--sync-interval 0`, one fsync covers the batch before
 the reply goes out. A batch isn't atomic across a crash: the WAL replays in
@@ -185,7 +209,8 @@ put in `cmd-put`, and the command once in `cmd-put-batch` (see
 
 ### use \<tube\>\r\n
 
-Switch the connection's use tube.
+Switch the connection's use tube: where its puts go, unless they name another
+(`tube:`), and where `kick` and the `peek-*` commands look.
 
 Response: `USING <tube>\r\n`
 
@@ -494,7 +519,8 @@ spec, which runs to the end of the line:
 
 - Tags: `idp:`, `grp:`, `aft:`, `con:`, `rate:` as on `put`, carried by every fire,
   plus `catchup:<seconds>`, at most one of each: fire a missed tick only if it is at most that
-  old (`catchup:0`: never). Without it, a run of missed ticks fires once.
+  old (`catchup:0`: never). Without it, a run of missed ticks fires once. Not
+  `tube:`, as the line names the tube already.
 - Spec: 5-field cron with an optional trailing IANA zone, or a `CRON_TZ=`
   prefix; `@hourly`, `@daily`/`@midnight`, `@weekly`, `@monthly`,
   `@yearly`/`@annually`, with an optional zone; or `every <n>(s|m|h|d)

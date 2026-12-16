@@ -17,6 +17,9 @@ pub enum Command {
         delay: u32,
         ttr: u32,
         bytes: u32,
+        /// The tube its `tube:` tag names, for this job alone; without one
+        /// it goes into the connection's `use` tube.
+        tube: Option<String>,
         ext: JobExt,
     },
     Use {
@@ -123,10 +126,10 @@ pub enum Command {
     DeleteBatch {
         ids: Vec<u64>,
     },
-    /// `put-batch <count> <bytes>`: `count` puts into the `use` tube, in a
-    /// frame of `bytes` after the line. The parser reads the line; the
-    /// connection reads the frame into `jobs` ([`parse_put_batch_frame`])
-    /// before the engine sees the command.
+    /// `put-batch <count> <bytes>`: `count` puts, each into the `use` tube or
+    /// the one it names, in a frame of `bytes` after the line. The parser
+    /// reads the line; the connection reads the frame into `jobs`
+    /// ([`parse_put_batch_frame`]) before the engine sees the command.
     PutBatch {
         count: u32,
         bytes: u32,
@@ -200,6 +203,8 @@ pub struct BatchJob {
     pub pri: u32,
     pub delay: u32,
     pub ttr: u32,
+    /// As `Command::Put`'s.
+    pub tube: Option<String>,
     pub ext: JobExt,
     pub body: Vec<u8>,
 }
@@ -738,6 +743,10 @@ struct JobLine {
     delay: u32,
     ttr: u32,
     bytes: u32,
+    /// The `tube:` tag. Apart from `tags`, which are kept with the job: this
+    /// only says where to put it. `schedule-put` has no such tag, as its line
+    /// names the tube already.
+    tube: Option<String>,
     tags: JobExt,
 }
 
@@ -751,9 +760,15 @@ fn parse_job_line(rest: &str) -> Result<JobLine, Response> {
     let ttr = parts[2].parse::<u32>().map_err(|_| Response::BadFormat)?;
     let bytes = parts[3].parse::<u32>().map_err(|_| Response::BadFormat)?;
 
+    let mut tube = None;
     let mut tags = JobExt::default();
     for part in &parts[4..] {
-        if !parse_tag(&mut tags, part)? {
+        if let Some(name) = part.strip_prefix("tube:") {
+            if !is_valid_tube_name(name) {
+                return Err(Response::BadFormat);
+            }
+            once(&mut tube, name.to_string())?;
+        } else if !parse_tag(&mut tags, part)? {
             return Err(Response::BadFormat);
         }
     }
@@ -763,6 +778,7 @@ fn parse_job_line(rest: &str) -> Result<JobLine, Response> {
         delay,
         ttr,
         bytes,
+        tube,
         tags,
     })
 }
@@ -773,6 +789,7 @@ fn parse_put(rest: &str) -> Result<Command, Response> {
         delay,
         ttr,
         bytes,
+        tube,
         tags,
     } = parse_job_line(rest)?;
     Ok(Command::Put {
@@ -780,6 +797,7 @@ fn parse_put(rest: &str) -> Result<Command, Response> {
         delay,
         ttr,
         bytes,
+        tube,
         ext: tags,
     })
 }
@@ -794,8 +812,8 @@ pub const MAX_PUT_BATCH: u32 = 1000;
 pub const MAX_PUT_BATCH_BYTES: u32 = 16 * 1024 * 1024;
 
 /// Room for one job line and the CRLFs around its body. The longest line
-/// the tags allow is under 1,100 bytes.
-const PUT_BATCH_LINE_ROOM: u32 = 1280;
+/// the tags allow is under 1,300 bytes.
+const PUT_BATCH_LINE_ROOM: u32 = 1536;
 
 /// The frame limit in force: [`MAX_PUT_BATCH_BYTES`], or enough for one job
 /// of `max_job_size` if that's more, so any job `put` takes fits in a batch.
@@ -899,6 +917,7 @@ pub fn parse_put_batch_frame(
             delay,
             ttr,
             bytes,
+            tube,
             tags,
         } = parse_job_line(line)?;
         if bytes > max_job_size {
@@ -915,6 +934,7 @@ pub fn parse_put_batch_frame(
             pri,
             delay,
             ttr,
+            tube,
             ext: tags,
             body: rest[..len].to_vec(),
         });
@@ -1416,6 +1436,7 @@ mod tests {
             delay,
             ttr,
             bytes,
+            tube: None,
             ext: JobExt::default(),
         }
     }
@@ -1450,6 +1471,7 @@ mod tests {
                 delay: 0,
                 ttr: 10,
                 bytes: 5,
+                tube: None,
                 ext: JobExt {
                     idempotency_key: Some(("abc123".into(), 0)),
                     ..Default::default()
@@ -1467,6 +1489,7 @@ mod tests {
                 delay: 0,
                 ttr: 10,
                 bytes: 5,
+                tube: None,
                 ext: JobExt {
                     idempotency_key: Some(("k1".into(), 0)),
                     group: Some("g1".into()),
@@ -1487,6 +1510,7 @@ mod tests {
                 delay: 0,
                 ttr: 10,
                 bytes: 5,
+                tube: None,
                 ext: JobExt {
                     idempotency_key: Some(("k1".into(), 0)),
                     concurrency_key: Some(("c1".into(), 1)),
@@ -1957,6 +1981,7 @@ mod tests {
                 delay: 0,
                 ttr: 10,
                 bytes: 5,
+                tube: None,
                 ext: JobExt {
                     concurrency_key: Some(("api".into(), 5)),
                     ..Default::default()
@@ -1974,6 +1999,7 @@ mod tests {
                 delay: 0,
                 ttr: 10,
                 bytes: 5,
+                tube: None,
                 ext: JobExt {
                     concurrency_key: Some(("mykey".into(), 1)),
                     ..Default::default()
@@ -2001,6 +2027,7 @@ mod tests {
                 delay: 0,
                 ttr: 10,
                 bytes: 5,
+                tube: None,
                 ext: JobExt {
                     concurrency_key: Some(("api".into(), 1)),
                     ..Default::default()
@@ -2018,6 +2045,7 @@ mod tests {
                 delay: 0,
                 ttr: 10,
                 bytes: 5,
+                tube: None,
                 ext: JobExt {
                     idempotency_key: Some(("key".into(), 60)),
                     ..Default::default()
@@ -2035,6 +2063,7 @@ mod tests {
                 delay: 0,
                 ttr: 10,
                 bytes: 5,
+                tube: None,
                 ext: JobExt {
                     idempotency_key: Some(("key".into(), 0)),
                     ..Default::default()
@@ -2123,6 +2152,48 @@ mod tests {
     }
 
     #[test]
+    fn test_a_put_can_name_its_tube() {
+        let put = |tube: Option<&str>, idp: Option<&str>| Command::Put {
+            pri: 1,
+            delay: 2,
+            ttr: 10,
+            bytes: 5,
+            tube: tube.map(Into::into),
+            ext: JobExt {
+                idempotency_key: idp.map(|k| (k.into(), 0)),
+                ..Default::default()
+            },
+        };
+        for (line, want) in [
+            ("put 1 2 10 5", put(None, None)),
+            ("put 1 2 10 5 tube:emails", put(Some("emails"), None)),
+            // Anywhere among the tags.
+            ("put 1 2 10 5 tube:a idp:k", put(Some("a"), Some("k"))),
+            ("put 1 2 10 5 idp:k tube:a", put(Some("a"), Some("k"))),
+        ] {
+            assert_eq!(parse_command(line), Ok(want), "{line}");
+        }
+
+        // In a batch, each job for itself.
+        let frame = b"0 0 1 1 tube:a\r\nx\r\n0 0 1 1\r\ny\r\n0 0 1 1 tube:b\r\nz\r\n";
+        let jobs = parse_put_batch_frame(frame, 3, 65535).unwrap();
+        let tubes: Vec<_> = jobs.iter().map(|j| j.tube.as_deref()).collect();
+        assert_eq!(tubes, [Some("a"), None, Some("b")]);
+
+        let long = "t".repeat(201);
+        for tag in ["tube:", "tube:-bad", "tube:a:b", &format!("tube:{long}")] {
+            let line = format!("put 0 0 10 5 {tag}");
+            assert_eq!(parse_command(&line), Err(Response::BadFormat), "{tag}");
+        }
+        // A schedule's line has a place for its tube: not two ways to say it.
+        assert!(parse_schedule_put_line("a t 0 0 1 2 @daily").is_ok());
+        assert_eq!(
+            parse_schedule_put_line("a t 0 0 1 2 tube:b @daily").unwrap_err(),
+            Response::BadFormat
+        );
+    }
+
+    #[test]
     fn test_a_repeated_tag_is_refused() {
         // The last one won, and the rest were dropped without a word.
         for tags in [
@@ -2133,6 +2204,7 @@ mod tests {
             "con:a con:b",
             "con:a con:a",
             "con:a:2 idp:x con:a",
+            "tube:a tube:b",
         ] {
             assert_eq!(
                 parse_command(&format!("put 0 0 10 5 {tags}")),
@@ -2538,7 +2610,9 @@ mod tests {
     fn test_put_batch_line_room_fits_the_longest_line() {
         let (n, k) = (u32::MAX, "k".repeat(200));
         let other = "o".repeat(200);
-        let line = format!("{n} {n} {n} {n} idp:{k}:{n} grp:{k} aft:{other} con:{k}:{n} rate:{k}");
+        let line = format!(
+            "{n} {n} {n} {n} idp:{k}:{n} grp:{k} aft:{other} con:{k}:{n} rate:{k} tube:{k}"
+        );
         assert!(parse_job_line(&line).is_ok());
         let crlfs = 4;
         assert!(line.len() + crlfs <= PUT_BATCH_LINE_ROOM as usize);
