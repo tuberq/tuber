@@ -415,7 +415,14 @@ pub struct Tube {
     pub delay: IndexHeap<DelayKey>,
     pub buried: VecDeque<u64>,
     pub stat: TubeStats,
+    /// The newest job that holds each `idp:` key, which is the one a put with
+    /// the key finds unless it's buried (`ServerState::job_for_idp_key`). Kept
+    /// by `hold_idp_key` and `drop_idp_key`.
     pub idempotency_keys: HashMap<String, u64>,
+    /// The older jobs also waiting with a key, where `idempotency_keys` has the
+    /// newest. Only `until-reserved` jobs: one lets go of its key when it's
+    /// reserved, a put queues another, and the first is then released, say.
+    pub idempotency_behind: HashMap<String, BTreeSet<u64>>,
     /// Keyed by the same `Arc` as the key's entry in `ServerState::cooldown_expiry`.
     pub idempotency_cooldowns: HashMap<Arc<str>, Cooldown>,
     pub using_ct: u32,
@@ -435,6 +442,7 @@ impl Tube {
             delay: IndexHeap::new(),
             buried: VecDeque::new(),
             idempotency_keys: HashMap::new(),
+            idempotency_behind: HashMap::new(),
             idempotency_cooldowns: HashMap::new(),
             stat: TubeStats::default(),
             using_ct: 0,
@@ -475,12 +483,57 @@ impl Tube {
         }
     }
 
+    /// Job `id` holds `key` ([`Job::held_idp_key`]): name it, or the newest if
+    /// others hold it too. Nothing changes if it was held already. Going by
+    /// the newest, a restart names the same one, whatever order it finds the
+    /// jobs in.
+    ///
+    /// [`Job::held_idp_key`]: crate::job::Job::held_idp_key
+    pub fn hold_idp_key(&mut self, key: &str, id: u64) {
+        let Some(named) = self.idempotency_keys.get_mut(key) else {
+            self.idempotency_keys.insert(key.to_owned(), id);
+            return;
+        };
+        if *named == id {
+            return;
+        }
+        let older = id.min(*named);
+        *named = id.max(*named);
+        self.idempotency_behind
+            .entry(key.to_owned())
+            .or_default()
+            .insert(older);
+    }
+
+    /// Job `id` holds `key` no longer, if it did. The next newest that does
+    /// is named instead.
+    pub fn drop_idp_key(&mut self, key: &str, id: u64) {
+        let Some(named) = self.idempotency_keys.get_mut(key) else {
+            return;
+        };
+        let Some(behind) = self.idempotency_behind.get_mut(key) else {
+            if *named == id {
+                self.idempotency_keys.remove(key);
+            }
+            return;
+        };
+        if *named != id {
+            behind.remove(&id);
+        } else if let Some(next) = behind.pop_last() {
+            *named = next;
+        }
+        if behind.is_empty() {
+            self.idempotency_behind.remove(key);
+        }
+    }
+
     /// Give back the room a burst of jobs left behind ([`crate::shrink`]).
     pub fn shrink_if_sparse(&mut self) {
         self.ready.shrink_if_sparse();
         self.delay.shrink_if_sparse();
         crate::shrink::shrink_if_sparse(&mut self.buried);
         crate::shrink::shrink_if_sparse(&mut self.idempotency_keys);
+        crate::shrink::shrink_if_sparse(&mut self.idempotency_behind);
         crate::shrink::shrink_if_sparse(&mut self.idempotency_cooldowns);
     }
 

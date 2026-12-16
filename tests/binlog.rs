@@ -2927,7 +2927,7 @@ async fn test_flush_tube_cooldowns_stay_cleared_after_a_restart() {
 /// A v7 WAL, as tuber 0.15 wrote it: job `id` put with `idp:KEY:3600` and
 /// deleted, its delete record carrying the cooldown's expiry.
 fn write_v7_wal_with_cooldown(dir: &Path, id: u64) {
-    use tuber::job::{Job, JobExt};
+    use tuber::job::{HeldUntil, Job, JobExt};
     use tuber::wal::{StateChange, serialize_full_job, serialize_state_change};
     let mut job = Job::new(
         id,
@@ -2938,7 +2938,7 @@ fn write_v7_wal_with_cooldown(dir: &Path, id: u64) {
         "default",
     );
     job.set_ext(JobExt {
-        idempotency_key: Some(("KEY".to_string(), 3600)),
+        idempotency_key: Some(("KEY".to_string(), HeldUntil::Deleted(3600))),
         ..Default::default()
     });
     let expiry = std::time::SystemTime::now()

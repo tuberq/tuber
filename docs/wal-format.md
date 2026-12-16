@@ -411,6 +411,7 @@ The two record types number their fields separately. A FullJob's:
 | `5` | bury reason | why the job was buried, if it still is and has one: UTF-8 |
 | `6` | session     | while the job is reserved in one, its ID: 1 to 36 bytes of ASCII |
 | `7` | joined group | a group the job is in besides the fixed `group`: its name, UTF-8. One field for each |
+| `8` | `idp:` key held until reserved | there for `idp:<key>:until-reserved`, and empty. The fixed layout's TTL is 0, so a reader that skips this holds the key until the job is deleted |
 
 A StateChange's:
 

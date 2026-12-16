@@ -14,7 +14,7 @@ use jiff::Timestamp;
 
 use crate::body_store::BodyStore;
 use crate::body_store::DurablePoint;
-use crate::job::{BodyId, BodyRef, Bury, Job, JobExt, JobState};
+use crate::job::{BodyId, BodyRef, Bury, HeldUntil, Job, JobExt, JobState};
 use crate::progress::{Progress, percent};
 use crate::session::SessionId;
 
@@ -101,6 +101,7 @@ const EXT_BURY_REASON: u8 = 5;
 const EXT_SESSION: u8 = 6;
 /// One for each group after the job's first.
 const EXT_JOINED_GROUP: u8 = 7;
+const EXT_IDP_UNTIL_RESERVED: u8 = 8;
 
 // And a StateChange's, numbered separately
 const STATE_CHANGE_EXT_BURIED_AT: u8 = 1;
@@ -917,7 +918,7 @@ pub fn serialize_full_job(job: &Job) -> Vec<u8> {
     write_option_string(payload, job.idempotency_key().map(|(k, _)| k.as_str()));
     payload.extend_from_slice(
         &job.idempotency_key()
-            .map_or(0u32, |(_, ttl)| *ttl)
+            .map_or(0u32, |(_, until)| until.cooldown())
             .to_le_bytes(),
     );
 
@@ -981,6 +982,9 @@ pub fn serialize_full_job(job: &Job) -> Vec<u8> {
     }
     for group in job.joined_groups() {
         p.ext_field(EXT_JOINED_GROUP, group.as_bytes());
+    }
+    if let Some((_, HeldUntil::Reserved)) = job.idempotency_key() {
+        p.ext_field(EXT_IDP_UNTIL_RESERVED, &[]);
     }
 
     p.frame(RECORD_TYPE_FULL_JOB, job.id)
@@ -1305,6 +1309,10 @@ pub fn estimate_full_job_size_raw(
         + tags.concurrency_key.as_ref().map_or(0, |(key, _)| key.len())
         // an extension field: id(1) + len(2) + key
         + tags.rate_key.as_ref().map_or(0, |key| 3 + key.len())
+        + match tags.idempotency_key {
+            Some((_, HeldUntil::Reserved)) => 3,
+            _ => 0,
+        }
         + tags.joined_groups().map(|group| 3 + group.len()).sum::<usize>();
     fixed + variable + body_section_bytes(body_len, body_external)
 }
@@ -1531,7 +1539,7 @@ fn deserialize_full_job(data: &[u8], version: u32) -> Result<(WalRecord, usize),
     // idempotency_key + ttl
     let idempotency_key_str = read_option_string(payload, &mut off)?;
     let idempotency_ttl = read_u32!();
-    let idempotency_key = idempotency_key_str.map(|k| (k, idempotency_ttl));
+    let mut idempotency_key = idempotency_key_str.map(|k| (k, HeldUntil::Deleted(idempotency_ttl)));
 
     // group, after_group
     let group = read_option_string(payload, &mut off)?;
@@ -1606,6 +1614,11 @@ fn deserialize_full_job(data: &[u8], version: u32) -> Result<(WalRecord, usize),
                 EXT_DISCONNECTS => disconnect_ct = u32::from_le_bytes(ext_bytes(value)?),
                 EXT_LOSS_STREAK => loss_streak = u32::from_le_bytes(ext_bytes(value)?),
                 EXT_SESSION => session = Some(ext_session(value)?),
+                EXT_IDP_UNTIL_RESERVED => {
+                    if let Some((_, until)) = &mut idempotency_key {
+                        *until = HeldUntil::Reserved;
+                    }
+                }
                 EXT_JOINED_GROUP => {
                     joined.push(std::str::from_utf8(value).map_err(|_| WalError::InvalidData)?);
                 }
@@ -4040,7 +4053,7 @@ mod tests {
         job.release_ct = 2;
         job.bury_ct = 0;
         job.kick_ct = 1;
-        job.ext_mut().idempotency_key = Some(("idem-key".to_string(), 60));
+        job.ext_mut().idempotency_key = Some(("idem-key".to_string(), HeldUntil::Deleted(60)));
         job.ext_mut().group = Some("group1".to_string());
         job.ext_mut().concurrency_key = Some(("conc".to_string(), 3));
         job.ext_mut().rate_key = Some("rate".into());
@@ -4071,7 +4084,7 @@ mod tests {
             assert_eq!(j.kick_ct, 1);
             assert_eq!(
                 j.idempotency_key().cloned(),
-                Some(("idem-key".to_string(), 60))
+                Some(("idem-key".to_string(), HeldUntil::Deleted(60)))
             );
             assert_eq!(j.group().map(|s| s.as_str()), Some("group1"));
             assert!(j.after_group().is_none());
@@ -4449,7 +4462,7 @@ mod tests {
     fn the_size_estimate_counts_a_job_s_tags() {
         let mut job = new_job(b"data");
         job.set_ext(crate::job::JobExt {
-            idempotency_key: Some(("order-1234".into(), 60)),
+            idempotency_key: Some(("order-1234".into(), HeldUntil::Deleted(60))),
             group: Some("batch-7".into()),
             after_group: Some("batch-6".into()),
             concurrency_key: Some(("customer-42".into(), 2)),
@@ -4457,6 +4470,7 @@ mod tests {
             joined: None,
         });
         assert_eq!(estimate_full_job_size(&job), serialize_full_job(&job).len());
+        job.ext_mut().idempotency_key = Some(("order-1234".into(), HeldUntil::Reserved));
         job.ext_mut().join("batch-8");
         job.ext_mut().join("batch-19");
         assert_eq!(estimate_full_job_size(&job), serialize_full_job(&job).len());
@@ -4503,6 +4517,23 @@ mod tests {
 
     /// Two fields no tuber writes, the second empty.
     const UNKNOWN_FIELDS: &[u8] = &[254, 3, 0, b'a', b'b', b'c', 255, 0, 0];
+
+    /// The record is `idp:<key>`'s and an empty field, whose number is for
+    /// good. An older v10 tuber skips it, and holds the key until the job is
+    /// deleted.
+    #[test]
+    fn a_key_held_until_reserved_is_read_back_so() {
+        let mut job = make_test_job(9, b"x");
+        job.ext_mut().idempotency_key = Some(("k".into(), HeldUntil::Deleted(0)));
+        let plain = serialize_full_job(&job);
+        job.ext_mut().idempotency_key = Some(("k".into(), HeldUntil::Reserved));
+        let record = serialize_full_job(&job);
+        assert_eq!(record, with_fields(&plain, &[8, 0, 0]));
+        match deserialize_record(&record, WAL_VERSION).unwrap().0 {
+            WalRecord::FullJob(read) => assert_eq!(read.ext, job.ext),
+            other => panic!("expected a FullJob, got {other:?}"),
+        }
+    }
 
     fn a_state_change() -> Vec<u8> {
         let reason = StateChangeReason::Release;

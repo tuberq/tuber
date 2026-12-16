@@ -84,8 +84,8 @@ async fn a_buried_job_is_listed_with_its_stats() {
         lines[0],
         format!(
             "{id} tube=emails pri=7 delay=0 ttr=60 age=0 buried-at={at} reserves=1 timeouts=0 disconnects=0 \
-             loss-streak=0 releases=0 buries=1 kicks=0 idempotency-key=k idempotency-ttl=0 group=g \
-             concurrency-key=api concurrency-limit=3 concurrency-interval=0 rate-key=r rate-interval=0"
+             loss-streak=0 releases=0 buries=1 kicks=0 idempotency-key=k idempotency-ttl=0 \
+             idempotency-until=deleted group=g concurrency-key=api concurrency-limit=3 concurrency-interval=0 rate-key=r rate-interval=0"
         )
     );
 

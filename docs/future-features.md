@@ -43,7 +43,7 @@ Prevent duplicate jobs on retry. Scoped per-tube.
 put 100 0 60 11 idp:my-key\r\n
 ```
 
-- Key lives as long as the job; removed on delete
+- Key lives as long as the job; removed on delete. `idp:<key>:until-reserved` lets go of it when a worker reserves the job, so a change while the job runs queues another
 - Second put with same key returns `INSERTED <original-id>` (not an error — truly idempotent)
 
 ### `grp:` and `aft:` — Job Groups (Fan-out/Fan-in)

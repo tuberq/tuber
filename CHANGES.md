@@ -13,6 +13,10 @@ The WAL and TOAST formats are unchanged. An older tuber started on this one's WA
 
 `stats-job` has two new fields, `groups` and `group-count`, and `reserve-meta`, `list-jobs` and `list-reserved` give `group-count` for a job in more than one. `group` is still the first.
 
+**A put can queue another job while the last one runs: `idp:<key>:until-reserved`** ([#63](https://github.com/tuberq/tuber/issues/63)). A job holds its `idp:` key until it's deleted, so a change made while it runs was dropped as a duplicate, though the job may have read its data already. With `until-reserved`, where a cooldown would go, it holds the key only until a worker reserves it. A put after that queues another job, and more puts are duplicates of that one. A job that's released, lost or buried takes its key back. `tuber put --idp <key>:until-reserved` and schedules take it too. [More](README.md#until-a-worker-reserves-the-job).
+
+`stats-job`, `stats-idp`, `list-jobs`, `list-reserved` and `reserve-meta` have a new field, `idempotency-until`: `deleted` or `reserved`. Tuber 0.32.0 answers the tag `BAD_FORMAT`. Started on this one's WAL, it holds such a key until the job is deleted, and drops any schedule with the tag, with an error in its log, until the app syncs it without.
+
 **A restart no longer delays an `aft:` job a second time.** Once a job's own delay was over and only its group held it, a duplicate put that raised its priority saved that delay again. After a restart the job could then wait up to the whole delay once more, even with its group finished.
 
 ## v0.32.0

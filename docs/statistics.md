@@ -190,7 +190,7 @@ A `put` whose `idp:` key matches a job already in the tube creates nothing and r
 | Field | Description |
 |---|---|
 | `total-deduped-ready` | Dedups against a ready job |
-| `total-deduped-reserved` | Dedups against a reserved job |
+| `total-deduped-reserved` | Dedups against a reserved job. None for a job put with `idp:<key>:until-reserved`, as it doesn't hold its key then |
 | `total-deduped-delayed` | Dedups against a delayed job |
 | `total-deduped-buried` | Dedups against a buried job, which the put kicked (or left, if its body can't be read) |
 | `total-deduped-deleted` | Dedups against a cooldown tombstone (`idp:<key>:<ttl>`, job already deleted) |
@@ -382,6 +382,7 @@ Returns per-job statistics in YAML format.
 | `kicks` | Times this job has been kicked |
 | `idempotency-key` | Idempotency key (empty if none) |
 | `idempotency-ttl` | Cooldown TTL in seconds after deletion (0 if none) |
+| `idempotency-until` | What ends the job's [hold on its key](protocol.md#how-long-an-idp-key-is-held): `deleted`, or `reserved` for `idp:<key>:until-reserved` (empty if it has no key). After 0.32.0 |
 | `group` | Group name (empty if none): the first, if the job is in several |
 | `groups` | Every [group](protocol.md#a-duplicates-group) the job is in, the first included, with commas between them: `"batch-1,batch-2"` (empty if none). After 0.32.0 |
 | `group-count` | How many groups the job is in. After 0.32.0 |
@@ -418,13 +419,15 @@ extension and has no beanstalkd-client compatibility surface.
 ## Idempotency Key Stats (`stats-idp <tube> <key>`)
 
 The job an `idp:` key names in a tube, in YAML. `NOT_FOUND` if it names none,
-live or in cooldown, so a put with the key would queue a new job.
+live or in cooldown, so a put with the key would queue a new job. That's so
+while a job put with `idp:<key>:until-reserved` is reserved.
 
 | Field | Description |
 |---|---|
 | `tube`, `key` | As asked for |
 | `id` | The job's id |
 | `state` | `ready`, `reserved`, `delayed` or `buried`; `deleted` for a key in cooldown, whose job is gone |
+| `idempotency-until` | As in `stats-job`: `deleted` or `reserved`. After 0.32.0 |
 | `cooldown-left` | Seconds until the cooldown ends, rounded up (0 unless `deleted`) |
 
 ## Con Key Stats (`stats-con <key>`)

@@ -27,7 +27,7 @@ each: a second is refused with `BAD_FORMAT`. Before 0.23.0 the last one won.
 
 | Tag | Description |
 |---|---|
-| `idp:<key>` or `idp:<key>:<ttl>` | Idempotency key. Deduplicates within the tube — if a live job with the same key exists, returns the original ID and state. Optional TTL (seconds) keeps deduplicating after the job is deleted, unless it was buried when deleted (by `delete` or `flush-buried`). If that job is buried, the put kicks it (below). A duplicate's `grp:` is added to the job it matched ([below](#a-duplicates-group)), and its other tags are ignored. |
+| `idp:<key>`, `idp:<key>:<ttl>` or `idp:<key>:until-reserved` | Idempotency key. Deduplicates within the tube — if a live job with the same key exists, returns the original ID and state. Optional TTL (seconds) keeps deduplicating after the job is deleted, unless it was buried when deleted (by `delete` or `flush-buried`). `until-reserved` stops deduplicating when the job is reserved ([below](#how-long-an-idp-key-is-held)). If that job is buried, the put kicks it (below). A duplicate's `grp:` is added to the job it matched ([below](#a-duplicates-group)), and its other tags are ignored. |
 | `grp:<name>` | Assign the job to a named group for fan-out/fan-in. Puts of the same `idp:` key can each add the job to a group of their own. |
 | `aft:<name>` | Hold the job until all jobs in the named group are deleted. The group is checked when the job is put, or when its delay is up; once released, the job isn't held again. A put that would make groups wait on each other is refused (`BAD_FORMAT CYCLE`, below). |
 | `con:<key>` or `con:<key>:<N>` | Concurrency key. Limits parallel reservations sharing this key, in any tube. Default limit is 1. Jobs with different limits for one key get the smallest declared by any of them that is ready or reserved. A limit set with [`con-set`](#concurrency-key-commands) overrides `:N`. `:N` is deprecated: set the limit on the key instead. |
@@ -112,6 +112,31 @@ Tuber 0.7.2 to 0.31.0 answers `BAD_FORMAT`, with nothing put and the body thrown
 away, so the connection can go on to send `use` and the put without the tag. A
 `put-batch` with it is refused whole there. Don't send it to beanstalkd, which
 refuses a put with any tag and then reads the body as commands.
+
+#### How long an `idp:` key is held
+
+What follows the key says until when a put with it is a duplicate:
+
+| Tag | The job holds the key until |
+|---|---|
+| `idp:report` | it's deleted |
+| `idp:report:300` | 300 seconds after it's deleted |
+| `idp:report:until-reserved` | a worker reserves it |
+
+With `until-reserved`, a put while the job runs queues another, which starts
+after whatever the put is about. Any reserve ends the hold: `reserve`,
+`reserve-batch` or `reserve-job`. A job that goes back to its queue or is
+buried, by its worker or because it was lost, holds the key again.
+
+By then a put may have queued a second job with the key. Both stay, and while
+either waits a put is a duplicate: of the newer, if both do. It kicks a buried
+one ([below](#a-put-whose-idp-key-names-a-buried-job)) only if neither is ready
+or delayed. Deleting one doesn't end the other's hold.
+
+It's the job's own tag that counts, not the put's, so a job put with
+`idp:report` holds the key while it runs, whatever a later put says.
+
+After 0.32.0: an older tuber refuses the put with `BAD_FORMAT`.
 
 #### A put whose `idp:` key names a buried job
 
@@ -480,9 +505,10 @@ hello
 - **The keys and values are `stats-job`'s**, taken as the job is reserved, so
   `reserves` includes this reserve. Every line has `tube`, `pri`, `delay`,
   `ttr`, `age`, `time-ready`, `reserves`, `timeouts`, `disconnects`, `loss-streak`,
-  `releases`, `buries` and `kicks`, and each tag the job was put with: `idempotency-key` and
-  `idempotency-ttl`, `group` (with `group-count` if [duplicates](#a-duplicates-group)
-  have put the job in more than one; `stats-job` lists them), `after-group`, `concurrency-key` with
+  `releases`, `buries` and `kicks`, and each tag the job was put with: `idempotency-key` with
+  `idempotency-ttl` and `idempotency-until`, `group` (with `group-count` if
+  [duplicates](#a-duplicates-group) have put the job in more than one;
+  `stats-job` lists them), `after-group`, `concurrency-key` with
   `concurrency-limit` and `concurrency-interval`, and `rate-key` with
   `rate-interval`. A tag the job doesn't have is left out. The limit and the
   intervals (ms, 0 for none) are the keys' values in force (`con-set`,
