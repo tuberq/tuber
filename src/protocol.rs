@@ -126,6 +126,10 @@ pub enum Command {
     DeleteBatch {
         ids: Vec<u64>,
     },
+    /// Delete a job in any state, whoever has it reserved.
+    Cancel {
+        id: u64,
+    },
     /// `put-batch <count> <bytes>`: `count` puts, each into the `use` tube or
     /// the one it names, in a frame of `bytes` after the line. The parser
     /// reads the line; the connection reads the frame into `jobs`
@@ -236,6 +240,7 @@ pub enum Response {
     DeadlineSoon,
     TimedOut,
     Deleted,
+    Cancelled,
     Released,
     Touched,
     /// Reply to `touch-all`: how many held jobs had their deadline extended.
@@ -336,6 +341,7 @@ impl Response {
             Response::DeadlineSoon => buf.extend_from_slice(b"DEADLINE_SOON\r\n"),
             Response::TimedOut => buf.extend_from_slice(b"TIMED_OUT\r\n"),
             Response::Deleted => buf.extend_from_slice(b"DELETED\r\n"),
+            Response::Cancelled => buf.extend_from_slice(b"CANCELLED\r\n"),
             Response::Released => buf.extend_from_slice(b"RELEASED\r\n"),
             Response::Touched => buf.extend_from_slice(b"TOUCHED\r\n"),
             Response::TouchedAll(n) => { let _ = write!(buf, "TOUCHED_ALL {n}\r\n"); }
@@ -526,6 +532,8 @@ pub fn parse_command(line: &str) -> Result<Command, Response> {
         parse_delete_batch(rest)
     } else if let Some(rest) = line.strip_prefix("delete ") {
         parse_uint(rest).map(|id| Command::Delete { id })
+    } else if let Some(rest) = args_of(line, "cancel") {
+        parse_uint(rest).map(|id| Command::Cancel { id })
     } else if let Some(rest) = line.strip_prefix("release ") {
         parse_release(rest)
     } else if let Some(rest) = line.strip_prefix("bury ") {
