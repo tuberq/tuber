@@ -367,10 +367,10 @@ pub struct Job {
     /// job, or it was kicked. Enough of them bury it (`LossPolicy`).
     pub loss_streak: u32,
     pub release_ct: u32,
-    /// Releases since the job was last kicked, buried or delayed. A worker
-    /// that buries a job after so many releases goes by this one, so that a
-    /// kick gives the job its tries again (#56). Tuber doesn't act on it: a
-    /// release can also mean "not now".
+    /// Releases since the job's last kick, or since its put without one. A
+    /// worker that buries a job after so many releases goes by this one, so
+    /// that a kick gives the job its tries again (#56). Tuber doesn't act on
+    /// it: a release can also mean "not now".
     pub releases_since_kick: u32,
     pub bury_ct: u32,
     pub kick_ct: u32,
