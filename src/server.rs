@@ -1873,6 +1873,28 @@ impl ServerState {
             .unwrap_or_else(|| "default".to_string())
     }
 
+    /// The job a put with `idp:<key>` into `tube_name` finds. The newest that
+    /// holds the key, if it isn't buried: one still to run will do for the
+    /// put, so a buried one needn't be kicked. If they all are, the newest
+    /// that can be.
+    fn job_for_idp_key(&self, tube_name: &str, key: &str) -> Option<u64> {
+        let tube = self.tubes.get(tube_name)?;
+        let newest = *tube.idempotency_keys.get(key)?;
+        let Some(behind) = tube.idempotency_behind.get(key) else {
+            return Some(newest);
+        };
+        let holders = || std::iter::once(newest).chain(behind.iter().rev().copied());
+        let is_buried = |id| {
+            self.jobs
+                .get(&id)
+                .is_some_and(|j| j.state == JobState::Buried)
+        };
+        holders()
+            .find(|&id| !is_buried(id))
+            .or_else(|| holders().find(|&id| self.retryable(id)))
+            .or(Some(newest))
+    }
+
     /// The answer to a put whose `idp:` key names a job in `tube_name`, live
     /// or in cooldown: `INSERTED <id> <state>`, raising a live job's priority
     /// to `pri` if that's more urgent. A buried one is kicked, for when the
@@ -1886,11 +1908,7 @@ impl ServerState {
     ) -> Option<Response> {
         // Idempotency dedup: if key already exists for a live job, return original ID + state.
         // If the new put has a higher priority (lower number), upgrade the existing job's priority.
-        if let Some(&existing_id) = self
-            .tubes
-            .get(tube_name)
-            .and_then(|t| t.idempotency_keys.get(key))
-        {
+        if let Some(existing_id) = self.job_for_idp_key(tube_name, key) {
             if self.retryable(existing_id) {
                 return Some(self.retry_buried(existing_id, pri, delay));
             }
@@ -3958,11 +3976,12 @@ impl ServerState {
         let Some(tube) = self.tubes.get(tube_name) else {
             return Response::NotFound;
         };
-        let (id, state, until, cooldown_left) = if let Some(id) = tube.idempotency_keys.get(key)
-            && let Some(job) = self.jobs.get(id)
+        let (id, state, until, cooldown_left) = if let Some(id) =
+            self.job_for_idp_key(tube_name, key)
+            && let Some(job) = self.jobs.get(&id)
             && let Some((_, until)) = job.idempotency_key()
         {
-            (*id, job.state.as_str(), *until, 0)
+            (id, job.state.as_str(), *until, 0)
         } else if let Some(cooldown) = tube.idempotency_cooldowns.get(key)
             && let Ok(left) = cooldown.expires_at.duration_since(SystemTime::now())
             && !left.is_zero()

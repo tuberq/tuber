@@ -415,8 +415,9 @@ pub struct Tube {
     pub delay: IndexHeap<DelayKey>,
     pub buried: VecDeque<u64>,
     pub stat: TubeStats,
-    /// The job each `idp:` key names, the one a put with the key finds. Kept by
-    /// `hold_idp_key` and `drop_idp_key`.
+    /// The newest job that holds each `idp:` key, which is the one a put with
+    /// the key finds unless it's buried (`ServerState::job_for_idp_key`). Kept
+    /// by `hold_idp_key` and `drop_idp_key`.
     pub idempotency_keys: HashMap<String, u64>,
     /// The older jobs also waiting with a key, where `idempotency_keys` has the
     /// newest. Only `until-reserved` jobs: one lets go of its key when it's

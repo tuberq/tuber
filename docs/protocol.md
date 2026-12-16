@@ -95,8 +95,9 @@ after whatever the put is about. Any reserve ends the hold: `reserve`,
 buried, by its worker or because it was lost, holds the key again.
 
 By then a put may have queued a second job with the key. Both stay, and while
-either waits a put is a duplicate: of the newer, if both do. Deleting one
-doesn't end the other's hold.
+either waits a put is a duplicate: of the newer, if both do. It kicks a buried
+one ([below](#a-put-whose-idp-key-names-a-buried-job)) only if neither is ready
+or delayed. Deleting one doesn't end the other's hold.
 
 It's the job's own tag that counts, not the put's, so a job put with
 `idp:report` holds the key while it runs, whatever a later put says.

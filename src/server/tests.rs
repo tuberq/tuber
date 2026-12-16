@@ -2118,6 +2118,10 @@ fn idp_keys_name_their_jobs_under_random_ops() {
             0..=5 => {
                 let key = format!("k{}", rand(4));
                 let held = s.tubes["default"].idempotency_keys.contains_key(&key);
+                let to_run = s
+                    .jobs
+                    .values()
+                    .any(|j| j.held_idp_key() == Some(&key) && j.state != JobState::Buried);
                 let ext = JobExt {
                     idempotency_key: Some((key, HOLDS[rand(3) as usize])),
                     ..Default::default()
@@ -2137,6 +2141,9 @@ fn idp_keys_name_their_jobs_under_random_ops() {
                     held,
                     "step {step}"
                 );
+                // And it kicks a buried one only when no other is to run.
+                let kicked = matches!(resp, Response::InsertedDup(_, KICKED, _));
+                assert_eq!(kicked, held && !to_run, "step {step}");
                 *if held { &mut dropped } else { &mut queued } += 1;
                 assert_idp_keys_name_their_jobs(&s);
                 continue;
@@ -2202,6 +2209,29 @@ fn put_until_reserved(s: &mut ServerState, c: u64) -> Response {
         ext,
     };
     s.handle_command(c, put, Some(b"x".to_vec()))
+}
+
+#[test]
+fn a_put_kicks_an_older_buried_job_if_the_newest_has_no_body() {
+    let mut s = make_state();
+    let c = register(&mut s);
+    assert_eq!(put_until_reserved(&mut s, c), Response::Inserted(1));
+    assert_eq!(reserve_now(&mut s, c), Some(1));
+    assert_eq!(put_until_reserved(&mut s, c), Response::Inserted(2));
+    poison_body(&mut s, 2);
+    let reserve = Command::ReserveWithTimeout { timeout: 0 };
+    assert_eq!(s.handle_command(c, reserve, None), Response::InternalError);
+    // A put of the key now has only a job no worker can be given.
+    let dup = |id, state| Response::InsertedDup(id, state, None);
+    assert_eq!(put_until_reserved(&mut s, c), dup(2, "BURIED"));
+
+    let bury = Command::Bury {
+        id: 1,
+        pri: 0,
+        reason: None,
+    };
+    assert_eq!(s.handle_command(c, bury, None), Response::Buried);
+    assert_eq!(put_until_reserved(&mut s, c), dup(1, "KICKED"));
 }
 
 #[test]

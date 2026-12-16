@@ -114,6 +114,33 @@ async fn a_job_that_comes_back_to_a_newer_one_waits_behind_it() {
 }
 
 #[tokio::test]
+async fn a_put_kicks_a_buried_job_only_if_none_is_waiting() {
+    let srv = TestServer::start().await;
+    let mut c = srv.connect().await;
+    for id in [1, 2] {
+        assert_eq!(put(&mut c, "a", TAG).await, format!("INSERTED {id}"));
+        assert_eq!(c.reserve_now().await, Some(id));
+    }
+    c.ck("bury 2 0", "BURIED").await;
+    c.ck("release 1 0 600", "RELEASED").await;
+
+    // Job 1 is still to run, so the put needs nothing more of job 2.
+    assert_eq!(put(&mut c, "a", TAG).await, "INSERTED 1 DELAYED");
+    let named = c.stats("stats-idp default k").await;
+    assert_eq!(field(&named, "id"), "1", "what a put would find");
+    c.ck("kick-job 1", "KICKED").await;
+    assert_eq!(put(&mut c, "a", TAG).await, "INSERTED 1 READY");
+    assert_eq!(field(&c.stats("stats-job 2").await, "state"), "buried");
+
+    // With both buried, one is kicked, and the next put finds that one.
+    assert_eq!(c.reserve_now().await, Some(1));
+    c.ck("bury 1 0", "BURIED").await;
+    assert_eq!(put(&mut c, "a", TAG).await, "INSERTED 2 KICKED");
+    assert_eq!(put(&mut c, "a", TAG).await, "INSERTED 2 READY");
+    assert_eq!(field(&c.stats("stats-job 1").await, "state"), "buried");
+}
+
+#[tokio::test]
 async fn the_other_holds_are_as_they_were() {
     let srv = TestServer::start().await;
     let mut c = srv.connect().await;
