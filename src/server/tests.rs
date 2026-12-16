@@ -8991,6 +8991,47 @@ fn a_restart_keeps_a_sessions_jobs_reserved() {
     assert!(!s.jobs.contains_key(&2));
 }
 
+/// A restart must not bring back a cancelled job, nor start the cooldown its
+/// key would have had if it had finished, whatever state it was in.
+#[test]
+fn a_cancelled_job_stays_cancelled_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = reopen(dir.path());
+    let c = register(&mut s);
+    let put = |s: &mut ServerState, line: &str| {
+        let cmd = protocol::parse_line(line.as_bytes()).unwrap();
+        s.handle_command(c, cmd, Some(b"x".to_vec()))
+    };
+    let (a, _) = in_session(&mut s, "worker");
+    put(&mut s, "put 0 0 60 1 idp:held:300 con:k");
+    assert_eq!(reserve_now(&mut s, a), Some(1));
+    put(&mut s, "put 0 0 60 1 idp:ready:300");
+    put(&mut s, "put 0 100 60 1 idp:delayed:300");
+    put(&mut s, "put 0 0 60 1 con:k");
+    s.unregister_conn(a);
+    for id in 1..=3 {
+        let cancel = Command::Cancel { id };
+        assert_eq!(s.handle_command(c, cancel, None), Response::Cancelled);
+    }
+    assert_reservations_agree(&s);
+    assert!(s.sessions.is_empty());
+    drop(s);
+
+    let mut s = reopen(dir.path());
+    assert_reservations_agree(&s);
+    assert_eq!(s.jobs.keys().copied().collect::<Vec<_>>(), [4]);
+    for key in ["held", "ready", "delayed"] {
+        let reply = s.handle_command(
+            c,
+            protocol::parse_line(format!("put 9 0 60 1 idp:{key}:300").as_bytes()).unwrap(),
+            Some(b"x".to_vec()),
+        );
+        assert!(matches!(reply, Response::Inserted(_)), "{key}: {reply:?}");
+    }
+    // Its `con:` key is free.
+    assert_eq!(reserve_now(&mut s, c), Some(4));
+}
+
 /// Whatever rewrites a held job's record keeps its session.
 #[test]
 fn a_held_jobs_session_outlasts_compaction_and_a_priority_upgrade() {

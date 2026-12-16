@@ -349,12 +349,13 @@ const OP_LIST_SCHEDULES: usize = 52;
 const OP_STATS_SCHEDULE: usize = 53;
 const OP_DRAIN: usize = 54;
 const OP_UNDRAIN: usize = 55;
+const OP_CANCEL: usize = 56;
 /// One more than the last of them.
-const OP_CT: usize = 56;
+const OP_CT: usize = 57;
 
 /// What `stats` calls each counter, in the order it lists them. `/metrics` has
 /// the same ones, as `tuber_cmd_total`.
-pub(crate) const CMD_COUNTERS: [(&str, usize); 52] = [
+pub(crate) const CMD_COUNTERS: [(&str, usize); 53] = [
     ("cmd-put", OP_PUT),
     ("cmd-put-batch", OP_PUT_BATCH),
     ("cmd-peek", OP_PEEKJOB),
@@ -367,6 +368,7 @@ pub(crate) const CMD_COUNTERS: [(&str, usize); 52] = [
     ("cmd-reserve-batch", OP_RESERVE_BATCH),
     ("cmd-delete", OP_DELETE),
     ("cmd-delete-batch", OP_DELETE_BATCH),
+    ("cmd-cancel", OP_CANCEL),
     ("cmd-release", OP_RELEASE),
     ("cmd-use", OP_USE),
     ("cmd-watch", OP_WATCH),
@@ -1692,6 +1694,10 @@ impl ServerState {
                 self.stats.op_ct[OP_DELETE] += ids.len() as u64;
                 self.cmd_delete_batch(conn_id, ids)
             }
+            Command::Cancel { id } => {
+                self.stats.op_ct[OP_CANCEL] += 1;
+                self.cmd_cancel(id)
+            }
             Command::Release { id, pri, delay } => {
                 self.stats.op_ct[OP_RELEASE] += 1;
                 self.cmd_release(conn_id, id, pri, delay)
@@ -2913,9 +2919,10 @@ impl ServerState {
     }
 
     /// Take job `id` out of its queue, its reserver's hold, its tube's `idp:`
-    /// keys and its groups' counts, ahead of removing it: the part a delete
-    /// and an `unput` share. `None` if there's no such job, or, given the
-    /// connection asking (`by`), if another connection has it reserved.
+    /// keys and its groups' counts, ahead of removing it: the part a delete,
+    /// a cancel and an `unput` share. `None` if there's no such job, or,
+    /// given the connection asking (`by`), if another connection has it
+    /// reserved.
     fn detach_job(&mut self, id: u64, by: Option<u64>) -> Option<Detached> {
         let job = self.jobs.get(&id)?;
         if let Some(conn_id) = by
@@ -3054,6 +3061,24 @@ impl ServerState {
             }
         }
         Response::DeletedBatch { deleted, not_found }
+    }
+
+    /// Delete job `id` in any state, whoever has it reserved (#64), where
+    /// `delete` refuses another connection's: that protects a job from the
+    /// late answer of a worker that lost it. The worker isn't told. The job
+    /// didn't finish, so unlike a worker's delete this starts no `idp:`
+    /// cooldown and its time isn't a sample of how long jobs take.
+    fn cmd_cancel(&mut self, id: u64) -> Response {
+        let Some(d) = self.detach_job(id, None) else {
+            return Response::NotFound;
+        };
+        if let Some(tube) = self.tubes.get_mut(&*d.tube_name) {
+            tube.stat.total_delete_ct += 1;
+        }
+        self.stats.total_delete_ct += 1;
+        self.record_state_change(id, None, 0, Duration::ZERO, 0, StateChangeReason::None);
+        self.remove_detached(id, &d);
+        Response::Cancelled
     }
 
     fn cmd_flush_tube(&mut self, tube_name: &str) -> Response {

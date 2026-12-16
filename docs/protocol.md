@@ -339,6 +339,30 @@ Delete up to 1000 jobs by ID, space-separated.
 Response: `DELETED_BATCH <deleted> <not_found>\r\n`, or `BAD_FORMAT\r\n`
 for no IDs, more than 1000, or one that isn't a number.
 
+### cancel \<id\>\r\n
+
+Delete a job in any state, whoever has it reserved. It's for a job that's stuck:
+its worker hangs but still touches it, or has gone and left it in a
+[session](#session-idrn). `delete` from another connection is `NOT_FOUND`, so
+that a worker whose TTR ran out can't delete the job another has by then.
+
+**The work isn't stopped.** The worker isn't told, and finds out when it next
+asks: `touch`, `delete`, `release` and `bury` answer `NOT_FOUND`, `touch-all`
+counts one fewer, and `list-reserved` leaves the job out. The job's `con:` key
+is free at once, so another job with that key can start while the worker is
+still running this one. To stop it, stop the worker.
+
+Otherwise it's what deleting a buried job does. The work wasn't finished, so its
+`idp:` key starts no cooldown, and a put with that key queues a new job. The job
+leaves its `grp:` groups, and if it was the last in one, the `aft:` jobs waiting
+on that group run. If they shouldn't, cancel them first.
+
+Anyone who can connect can send it, as with `flush-tube`.
+
+After 0.33.0: an older tuber, and beanstalkd, answer `UNKNOWN_COMMAND`.
+
+Response: `CANCELLED\r\n`, `NOT_FOUND\r\n`, or `BAD_FORMAT\r\n`
+
 ### release \<id\> \<pri\> \<delay\>\r\n
 
 Release a reserved job back to ready (or delayed).

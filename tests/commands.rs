@@ -10,11 +10,12 @@ use common::{TestConn, TestServer, scrape};
 /// Tuber's own commands that need an argument. `put-batch` is left out, since
 /// it closes the connection when it gives no frame length, and `schedule-put`,
 /// which is answered as any is outside a sync.
-const TUBER: [&str; 18] = [
+const TUBER: [&str; 19] = [
     "reserve-mode",
     "reserve-meta",
     "reserve-batch",
     "delete-batch",
+    "cancel",
     "session",
     "flush-tube",
     "flush-buried",
@@ -103,6 +104,7 @@ const COUNTED: &[(&str, &[(&str, u64)])] = &[
         "delete-batch 2 3",
         &[("cmd-delete-batch", 1), ("cmd-delete", 2)],
     ),
+    ("cancel 1", &[("cmd-cancel", 1)]),
     ("stats", &[("cmd-stats", 1)]),
     ("stats-job 1", &[("cmd-stats-job", 1)]),
     ("stats-tube t", &[("cmd-stats-tube", 1)]),

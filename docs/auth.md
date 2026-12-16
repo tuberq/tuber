@@ -269,7 +269,7 @@ Start with two levels and grow later:
 | Level | Commands |
 |---|---|
 | authenticated | the ordinary producer/worker surface |
-| admin group | `drain`, `undrain`, `flush-tube`, `flush-buried`, `pause-tube` |
+| admin group | `drain`, `undrain`, `flush-tube`, `flush-buried`, `cancel`, `pause-tube` |
 
 Per-tube scoping (`use`, `watch` and a put's `tube:` against a pattern from the
 group claim) is the natural third level. Retrofitting a permission check into

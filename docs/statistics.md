@@ -69,7 +69,7 @@ Every command but `quit` has one, the cumulative count since server start.
 `cmd-put`, `cmd-put-batch`, `cmd-reserve`, `cmd-reserve-with-timeout`,
 `cmd-reserve-batch`, `cmd-reserve-mode`, `cmd-reserve-meta`, `cmd-session`,
 `cmd-delete`,
-`cmd-delete-batch`, `cmd-release`, `cmd-bury`, `cmd-kick`, `cmd-touch`,
+`cmd-delete-batch`, `cmd-cancel`, `cmd-release`, `cmd-bury`, `cmd-kick`, `cmd-touch`,
 `cmd-touch-all`, `cmd-use`, `cmd-watch`, `cmd-ignore`,
 `cmd-stats`, `cmd-stats-job`, `cmd-stats-tube`, `cmd-stats-group`,
 `cmd-stats-idp`, `cmd-stats-con`, `cmd-stats-rate`, `cmd-stats-schedule`,
@@ -162,7 +162,7 @@ Returns per-tube statistics in YAML format.
 | `current-using` | Connections using this tube for `put` |
 | `current-watching` | Connections watching this tube |
 | `current-waiting` | Connections waiting for jobs on this tube |
-| `cmd-delete` | Cumulative deletes on this tube |
+| `cmd-delete` | Cumulative deletes on this tube, those by `cancel` and the flush commands too |
 | `cmd-pause-tube` | Cumulative pause commands on this tube |
 | `pause` | Current pause duration in seconds |
 | `pause-time-left` | Seconds remaining in current pause |

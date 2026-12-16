@@ -1,5 +1,9 @@
 # Changes
 
+## Unreleased
+
+**Delete one job another worker has reserved: `cancel <id>`** ([#64](https://github.com/tuberq/tuber/issues/64)). `delete` from another connection is `NOT_FOUND`, and `flush-tube` takes the whole tube, so the way to get rid of one stuck job was to find its worker, kill it and wait for the TTR. That can be hours if the worker touches its job on a timer, or kept it in a session, and other jobs wait behind its `con:` and `idp:` keys meanwhile. `cancel` deletes a job in any state. It starts no `idp:` cooldown, since the work wasn't finished, and `stats` counts it in `cmd-cancel`. It doesn't stop the worker, which finds out when it next touches or deletes the job, so another job with the same `con:` key can start beside it. Older tubers answer `UNKNOWN_COMMAND`. [More](docs/protocol.md#cancel-idrn).
+
 ## v0.33.0
 
 **Upgrading from 0.32.0: check puts with both `idp:` and `grp:`.** A duplicate now adds its group to the job (below), so:
