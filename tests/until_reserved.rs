@@ -140,6 +140,36 @@ async fn a_put_kicks_a_buried_job_only_if_none_is_waiting() {
     assert_eq!(field(&c.stats("stats-job 1").await, "state"), "buried");
 }
 
+/// A duplicate's `grp:` goes to the job that will do its work, so an `aft:`
+/// job on the group waits for that one.
+#[tokio::test]
+async fn a_puts_group_gets_the_job_still_to_run() {
+    let srv = TestServer::start().await;
+    let mut c = srv.connect().await;
+    assert_eq!(put(&mut c, "a", TAG).await, "INSERTED 1");
+    assert_eq!(c.reserve_now().await, Some(1));
+
+    // Job 1 may be too late for this one, so job 2 is the group's.
+    let in_group = |g: &str| format!("{TAG} grp:{g}");
+    assert_eq!(put(&mut c, "a", &in_group("one")).await, "INSERTED 2");
+    assert_eq!(put(&mut c, "a", "aft:one").await, "INSERTED 3");
+    c.ck("release 1 0 600", "RELEASED").await;
+    assert_eq!(c.reserve_now().await, Some(2));
+    c.ck("bury 2 0", "BURIED").await;
+
+    // With job 2 buried, job 1 is to run, so it joins, and job 2 doesn't.
+    let reply = put(&mut c, "a", &in_group("two")).await;
+    assert_eq!(reply, "INSERTED 1 DELAYED");
+    let two = c.stats("stats-group two").await;
+    assert_eq!((field(&two, "delayed"), field(&two, "buried")), ("1", "0"));
+
+    // Job 3 is after job 2 alone.
+    c.ck("delete 1", "DELETED").await;
+    assert_eq!(c.reserve_now().await, None);
+    c.ck("delete 2", "DELETED").await;
+    assert_eq!(c.reserve_now().await, Some(3));
+}
+
 #[tokio::test]
 async fn the_other_holds_are_as_they_were() {
     let srv = TestServer::start().await;
