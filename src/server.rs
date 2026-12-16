@@ -602,12 +602,11 @@ impl GroupWaits {
     }
 }
 
-/// Whether `aft:` job `id` may still be held by its group: it is delayed and
-/// has never been reserved (`ServerState::held_by_group`, less the group's
-/// own state). One that has left that state never returns to it.
+/// Whether `aft:` job `id` may still be held by its group: it hasn't been
+/// released (`ServerState::held_by_group`, less the group's own state). One
+/// that has left that state never returns to it.
 fn still_waits(jobs: &HashMap<u64, Box<Job>>, id: u64) -> bool {
-    jobs.get(&id)
-        .is_some_and(|j| j.state == JobState::Delayed && j.reserve_ct == 0)
+    jobs.get(&id).is_some_and(|j| j.never_ready())
 }
 
 // How many times a tube was searched for a ready job, so tests can tell
@@ -1379,12 +1378,10 @@ impl ServerState {
     ///
     /// The group is checked once. A job is released when it first becomes
     /// ready, and members that join the group later don't hold it again,
-    /// across a restart too (`wal_write_group_release`). So only a delayed
-    /// job that has never been reserved can be unreleased: a release with a
-    /// delay puts a released job back in the delay heap.
+    /// across a restart too (`wal_write_group_release`). So only a job that
+    /// has never been ready can be unreleased.
     fn held_by_group(&self, job: &Job) -> bool {
-        job.state == JobState::Delayed
-            && job.reserve_ct == 0
+        job.never_ready()
             && job
                 .after_group()
                 .and_then(|ag| self.groups.get(ag))
