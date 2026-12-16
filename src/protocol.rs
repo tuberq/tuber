@@ -3,7 +3,7 @@ use std::time::Duration;
 use jiff::Timestamp;
 
 use crate::con::{self, ConSet, Expect, Setting};
-use crate::job::{JobExt, MAX_TUBE_NAME_LEN};
+use crate::job::{HeldUntil, JobExt, MAX_TUBE_NAME_LEN};
 use crate::rate::RateSet;
 use crate::schedule::spec::Spec;
 use crate::schedule::{Catchup, Line, SyncCounts};
@@ -671,20 +671,24 @@ fn once<T>(slot: &mut Option<T>, v: T) -> Result<(), Response> {
 /// is refused rather than quietly dropped.
 fn parse_tag(tags: &mut JobExt, part: &str) -> Result<bool, Response> {
     if let Some(val) = part.strip_prefix("idp:") {
-        // Parse idp:key or idp:key:N
+        // Parse idp:key, idp:key:N or idp:key:until-reserved
         if let Some(colon_pos) = val.rfind(':') {
             let key_part = &val[..colon_pos];
             let ttl_part = &val[colon_pos + 1..];
             if !is_valid_key(key_part) {
                 return Err(Response::BadFormat);
             }
-            let ttl: u32 = ttl_part.parse().map_err(|_| Response::BadFormat)?;
-            once(&mut tags.idempotency_key, (key_part.to_string(), ttl))?;
+            let until = match ttl_part {
+                HeldUntil::UNTIL_RESERVED => HeldUntil::Reserved,
+                ttl => HeldUntil::Deleted(ttl.parse().map_err(|_| Response::BadFormat)?),
+            };
+            once(&mut tags.idempotency_key, (key_part.to_string(), until))?;
         } else {
             if !is_valid_key(val) {
                 return Err(Response::BadFormat);
             }
-            once(&mut tags.idempotency_key, (val.to_string(), 0))?;
+            let until = HeldUntil::Deleted(0);
+            once(&mut tags.idempotency_key, (val.to_string(), until))?;
         }
     } else if let Some(val) = part.strip_prefix("grp:") {
         if !is_valid_key(val) {
@@ -1473,7 +1477,7 @@ mod tests {
                 bytes: 5,
                 tube: None,
                 ext: JobExt {
-                    idempotency_key: Some(("abc123".into(), 0)),
+                    idempotency_key: Some(("abc123".into(), HeldUntil::Deleted(0))),
                     ..Default::default()
                 },
             }
@@ -1491,7 +1495,7 @@ mod tests {
                 bytes: 5,
                 tube: None,
                 ext: JobExt {
-                    idempotency_key: Some(("k1".into(), 0)),
+                    idempotency_key: Some(("k1".into(), HeldUntil::Deleted(0))),
                     group: Some("g1".into()),
                     after_group: Some("g0".into()),
                     concurrency_key: Some(("c1".into(), 1)),
@@ -1512,7 +1516,7 @@ mod tests {
                 bytes: 5,
                 tube: None,
                 ext: JobExt {
-                    idempotency_key: Some(("k1".into(), 0)),
+                    idempotency_key: Some(("k1".into(), HeldUntil::Deleted(0))),
                     concurrency_key: Some(("c1".into(), 1)),
                     ..Default::default()
                 },
@@ -2047,7 +2051,7 @@ mod tests {
                 bytes: 5,
                 tube: None,
                 ext: JobExt {
-                    idempotency_key: Some(("key".into(), 60)),
+                    idempotency_key: Some(("key".into(), HeldUntil::Deleted(60))),
                     ..Default::default()
                 },
             }
@@ -2065,7 +2069,7 @@ mod tests {
                 bytes: 5,
                 tube: None,
                 ext: JobExt {
-                    idempotency_key: Some(("key".into(), 0)),
+                    idempotency_key: Some(("key".into(), HeldUntil::Deleted(0))),
                     ..Default::default()
                 },
             }
@@ -2160,7 +2164,7 @@ mod tests {
             bytes: 5,
             tube: tube.map(Into::into),
             ext: JobExt {
-                idempotency_key: idp.map(|k| (k.into(), 0)),
+                idempotency_key: idp.map(|k| (k.into(), HeldUntil::Deleted(0))),
                 ..Default::default()
             },
         };
@@ -2396,7 +2400,10 @@ mod tests {
         assert_eq!(line.name, "rollup");
         assert_eq!(line.tube, "splat.maint");
         assert_eq!((line.pri, line.delay, line.ttr), (1024, 0, 120));
-        assert_eq!(line.tags.idempotency_key, Some(("rollup".to_string(), 0)));
+        assert_eq!(
+            line.tags.idempotency_key,
+            Some(("rollup".to_string(), HeldUntil::Deleted(0)))
+        );
         assert_eq!(line.tags.concurrency_key, Some(("1".to_string(), 1)));
         assert_eq!(line.tags.to_string(), "idp:rollup con:1");
         assert_eq!(line.catchup, Catchup::Within(300));
@@ -2551,7 +2558,10 @@ mod tests {
         assert_eq!(jobs[0].ext, JobExt::default());
         assert_eq!((jobs[1].pri, jobs[1].delay, jobs[1].ttr), (2, 3, 10));
         assert!(jobs[1].body.is_empty());
-        assert_eq!(jobs[1].ext.idempotency_key, Some(("k".into(), 0)));
+        assert_eq!(
+            jobs[1].ext.idempotency_key,
+            Some(("k".into(), HeldUntil::Deleted(0)))
+        );
         assert_eq!(jobs[1].ext.group.as_deref(), Some("g"));
 
         // A body may hold anything, a CRLF and a command included.

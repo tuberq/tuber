@@ -198,7 +198,7 @@ a priority, delay and TTR just like a put.
 
 | Tag | Use it to |
 |---|---|
-| `idp:<key>` | **Skip a fire while the previous fire's job is still in the tube.** Recommended for most recurring jobs: a slow run or a worker outage doesn't pile up copies. |
+| `idp:<key>` | **Skip a fire while the previous fire's job is still in the tube.** Recommended for most recurring jobs: a slow run or a worker outage doesn't pile up copies. `idp:<key>:until-reserved` skips a fire only while the last one's job waits for a worker, so one that comes due during a slow run queues the next. |
 | `con:<key>` | Run them one at a time. The value is a key, not a number: every job with `con:maintenance` shares one slot, so entries that share it run one after another. `con:<key>:<n>` allows `n` at once. (`con:1` is a key named `1`, shared with every other `con:1` job.) |
 | `catchup:<secs>` | Bound catch-up after downtime (below). `catchup:0` never catches up. |
 | `grp:`, `aft:` | As on `put` |

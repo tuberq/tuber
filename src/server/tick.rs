@@ -415,7 +415,7 @@ impl ServerState {
             let deadline_at = job.deadline_at;
             let delay = job.delay;
             let buried_at = job.bury.as_ref().map_or(0, |b| b.at);
-            let idempotency_key = job.idempotency_key().cloned();
+            let held_idp_key = job.held_idp_key().map(str::to_owned);
             let group = job.group().cloned();
             let waits_on = job
                 .after_group()
@@ -480,10 +480,10 @@ impl ServerState {
             }
 
             // Register idempotency key in tube index
-            if let Some(ref key_tuple) = idempotency_key
+            if let Some(key) = &held_idp_key
                 && let Some(tube) = self.tubes.get_mut(&*tube_name)
             {
-                tube.idempotency_keys.insert(key_tuple.0.clone(), id);
+                tube.hold_idp_key(key, id);
             }
 
             // Rebuild group state

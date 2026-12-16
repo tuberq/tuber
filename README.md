@@ -315,6 +315,35 @@ After the cooldown expires, the key is freed and a new job will be created. `idp
 
 Deleting a buried job, or clearing it with `flush-buried`, starts no cooldown. A buried job failed, and deleting it gives up on it rather than finishing it, so a `put` that sends it again queues a new job. A buried job that is kicked and then deleted after running starts one as usual.
 
+#### Until a Worker Reserves the Job
+
+A key is held while its job runs, so a `put` then adds nothing. That's right for "don't do this twice", but not for "make sure this runs after the latest change", as the running job may have read its data before the change. With `idp:key:until-reserved` the key is held only while the job waits for a worker:
+
+```text
+put 0 0 30 5 idp:product-7:until-reserved
+<body>
+→ INSERTED 1
+
+(reserve → job 1 starts)
+
+put 0 0 30 5 idp:product-7:until-reserved
+<body>
+→ INSERTED 2             (product 7 changed while job 1 ran)
+
+put 0 0 30 5 idp:product-7:until-reserved
+<body>
+→ INSERTED 2 READY       (dedup hit — job 2 hasn't started, so it will see this change too)
+```
+
+However many changes come while job 1 runs, there's one job 2.
+
+- **The two can run at once,** and job 1 could finish last and save the older answer. If that matters, run them one at a time with a `con:` key: `idp:product-7:until-reserved con:product-7`.
+- **A job that comes back takes its key back,** whether it was released, lost or buried, so a `put` finds it as before. If job 2 was queued meanwhile, both run. The key is then held until neither is waiting, so jobs that are released again and again don't pile up.
+- **There's no cooldown,** which would drop the late changes this is for.
+- **Each job's own tag says how long it holds the key.** While a job put with plain `idp:key` runs, a `put` with `until-reserved` is still a duplicate of it.
+
+Tuber 0.31.0 and older answer `BAD_FORMAT` and put nothing.
+
 ### Job Groups (Fan-out / Fan-in)
 
 Group related jobs together with `grp:` and chain dependent work with `aft:`. After-jobs are held until every job in the group they depend on has been deleted:
@@ -1087,7 +1116,7 @@ All commands are `\r\n`-terminated. `<id>` is a 64-bit job ID, `<pri>` is a 32-b
 
 | Tag | Effect |
 |---|---|
-| `idp:<key>` or `idp:<key>:<ttl>` | Idempotency — deduplicates jobs by key within the tube. Optional TTL (seconds) keeps deduplicating after deletion. See [Unique Jobs](#unique-jobs-idempotency). |
+| `idp:<key>`, `idp:<key>:<ttl>` or `idp:<key>:until-reserved` | Idempotency — deduplicates jobs by key within the tube. Optional TTL (seconds) keeps deduplicating after deletion; `until-reserved` stops when a worker reserves the job. See [Unique Jobs](#unique-jobs-idempotency). |
 | `grp:<name>` | Assigns the job to a group for fan-out/fan-in. See [Job Groups](#job-groups-fan-out--fan-in). |
 | `aft:<name>` | Holds the job until all jobs in the named group are deleted. See [Job Groups](#job-groups-fan-out--fan-in). |
 | `con:<key>` or `con:<key>:<limit>` | Concurrency key — limits how many jobs per key can be reserved at once (default 1). See [Concurrency Keys](#concurrency-keys). |

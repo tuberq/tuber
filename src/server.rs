@@ -17,7 +17,7 @@ pub use self::status::{Report, Status};
 use crate::body_store::BodyStore;
 use crate::con::ConKeys;
 use crate::conn::{ConnState, ReserveMode, WatchedTube};
-use crate::job::{BodyId, BodyRef, Bury, Job, JobExt, JobState, URGENT_THRESHOLD};
+use crate::job::{BodyId, BodyRef, Bury, HeldUntil, Job, JobExt, JobState, URGENT_THRESHOLD};
 use crate::net::{self, Conn, Listener};
 use crate::protocol::{
     self, BatchJob, Command, MAX_DELETE_BATCH, MAX_LIST_JOBS, ReservedJob, Response,
@@ -514,7 +514,7 @@ struct Detached {
     tube_name: Arc<str>,
     state_since: Instant,
     created_at: Instant,
-    idempotency_key: Option<(String, u32)>,
+    idempotency_key: Option<(String, HeldUntil)>,
     group: Option<String>,
     has_concurrency_key: bool,
 }
@@ -2194,7 +2194,7 @@ impl ServerState {
         let tombstone_cost = ext
             .idempotency_key
             .as_ref()
-            .filter(|(_, ttl)| *ttl > 0)
+            .filter(|(_, until)| until.cooldown() > 0)
             .map(|(k, _)| k.len() as u64 + TOMBSTONE_OVERHEAD_BYTES)
             .unwrap_or(0);
         let body_in_ram = if self.body_store.is_some() {
@@ -2301,10 +2301,11 @@ impl ServerState {
         job.set_ext(ext);
 
         // Register idempotency key in tube index
-        if let Some(key_tuple) = job.idempotency_key()
-            && let Some(tube) = self.tubes.get_mut(tube_name) {
-                tube.idempotency_keys.insert(key_tuple.0.clone(), id);
-            }
+        if let Some(key) = job.held_idp_key()
+            && let Some(tube) = self.tubes.get_mut(tube_name)
+        {
+            tube.hold_idp_key(key, id);
+        }
 
         // Track group membership
         if let Some(grp) = job.group() {
@@ -2605,6 +2606,13 @@ impl ServerState {
                 if let Some(key) = job.rate_key() {
                     self.rates.start(key, now);
                 }
+                // From here a put with the key may be about something this
+                // worker has already passed, so it queues another job.
+                if let Some((key, HeldUntil::Reserved)) = job.idempotency_key()
+                    && let Some(tube) = self.tubes.get_mut(&*tube_name)
+                {
+                    tube.drop_idp_key(key, job_id);
+                }
                 (tube_name, job.created_at, waited, job.ttr)
             }
             None => return Response::NotFound,
@@ -2747,18 +2755,16 @@ impl ServerState {
         }
         self.stats.total_delete_ct += 1;
 
-        // Remove idempotency key from tube index (with optional cooldown).
-        // A buried job failed, and deleting it gives up on it rather than
-        // finishing it, so a put sending it again should queue it.
-        if let Some((key, ttl)) = &d.idempotency_key {
-            if let Some(tube) = self.tubes.get_mut(&*d.tube_name) {
-                tube.idempotency_keys.remove(key);
-            }
-            if *ttl > 0 && d.state != JobState::Buried {
-                let expires_at = SystemTime::now() + Duration::from_secs(*ttl as u64);
-                let key = key.as_str().into();
-                self.record_tombstone("write_tombstone", &d.tube_name, key, id, expires_at);
-            }
+        // Start the idempotency key's cooldown, if it has one. A buried job
+        // failed, and deleting it gives up on it rather than finishing it, so
+        // a put sending it again should queue it.
+        if let Some((key, until)) = &d.idempotency_key
+            && until.cooldown() > 0
+            && d.state != JobState::Buried
+        {
+            let expires_at = SystemTime::now() + Duration::from_secs(until.cooldown() as u64);
+            let key = key.as_str().into();
+            self.record_tombstone("write_tombstone", &d.tube_name, key, id, expires_at);
         }
 
         // WAL: write delete state change. A cooldown has its own record.
@@ -2768,10 +2774,10 @@ impl ServerState {
         Response::Deleted
     }
 
-    /// Take job `id` out of its queue, its reserver's hold and its groups'
-    /// counts, ahead of removing it: the part a delete and an `unput` share.
-    /// `None` if there's no such job, or, given the connection asking (`by`),
-    /// if another connection has it reserved.
+    /// Take job `id` out of its queue, its reserver's hold, its tube's `idp:`
+    /// keys and its groups' counts, ahead of removing it: the part a delete
+    /// and an `unput` share. `None` if there's no such job, or, given the
+    /// connection asking (`by`), if another connection has it reserved.
     fn detach_job(&mut self, id: u64, by: Option<u64>) -> Option<Detached> {
         let job = self.jobs.get(&id)?;
         if let Some(conn_id) = by
@@ -2831,6 +2837,11 @@ impl ServerState {
             }
         }
 
+        if let Some((key, _)) = &d.idempotency_key
+            && let Some(tube) = self.tubes.get_mut(&*d.tube_name)
+        {
+            tube.drop_idp_key(key, id);
+        }
         if let Some(grp) = &d.group
             && let Some(gs) = self.groups.get_mut(grp)
         {
@@ -2907,9 +2918,9 @@ impl ServerState {
         // must be swept explicitly. A missed held job survives the flush and is
         // later promoted straight back into this "flushed" tube on group
         // completion. Sweeping them here (plus reserved) also means every job
-        // state is now flushed, which is what makes the blanket
-        // `idempotency_keys.clear()` below correct — no live job is left behind
-        // to have its idempotency key wrongly discarded.
+        // state is now flushed, which is what makes the blanket clearing of
+        // `idempotency_keys` and `idempotency_behind` below correct — no live
+        // job is left behind to have its idempotency key wrongly discarded.
         let mut reserved_ids: Vec<u64> = Vec::new();
         let mut held_ids: Vec<u64> = Vec::new();
         for j in self.jobs.values() {
@@ -2971,6 +2982,7 @@ impl ServerState {
         tube.delay.clear();
         tube.buried.clear();
         tube.idempotency_keys.clear();
+        tube.idempotency_behind.clear();
 
         // Update tube stats
         tube.stat.total_delete_ct += count as u64;
@@ -3078,7 +3090,7 @@ impl ServerState {
             if let Some(ref key_tuple) = idempotency_key
                 && let Some(tube) = self.tubes.get_mut(tube_name)
             {
-                tube.idempotency_keys.remove(&key_tuple.0);
+                tube.drop_idp_key(&key_tuple.0, id);
             }
 
             // Group tracking (mirror cmd_delete:1467-1479).
@@ -3211,6 +3223,9 @@ impl ServerState {
         job.reserver_id = None;
         job.session = None;
         job.deadline_at = None;
+        if let Some(key) = job.held_idp_key() {
+            tube.hold_idp_key(key, job_id);
+        }
         let pri = job.priority;
         if delay.is_zero() {
             tube.ready.insert(job);
@@ -3254,6 +3269,9 @@ impl ServerState {
 
         if let Some(tube) = self.tubes.get_mut(&*job.tube_name) {
             tube.buried.push_back(job_id);
+            if let Some(key) = job.held_idp_key() {
+                tube.hold_idp_key(key, job_id);
+            }
             tube.stat.buried_ct += 1;
             tube.stat.total_bury_ct += 1;
             if let Some(held) = held {
@@ -3678,6 +3696,7 @@ impl ServerState {
              kicks: {}\n\
              idempotency-key: {}\n\
              idempotency-ttl: {}\n\
+             idempotency-until: {}\n\
              group: {}\n\
              after-group: {}\n\
              concurrency-key: {}\n\
@@ -3709,8 +3728,11 @@ impl ServerState {
             job.kick_ct,
             Quoted(job.idempotency_key().map(|(k, _)| k.as_str()).unwrap_or("")),
             job.idempotency_key()
-                .map(|(_, ttl)| *ttl)
-                .unwrap_or(0),
+                .map_or(0, |(_, until)| until.cooldown()),
+            Quoted(
+                job.idempotency_key()
+                    .map_or("", |(_, until)| until.as_str())
+            ),
             Quoted(job.group().map(|s| s.as_str()).unwrap_or("")),
             Quoted(job.after_group().map(|s| s.as_str()).unwrap_or("")),
             Quoted(job.concurrency_key().map(|(k, _)| k.as_str()).unwrap_or("")),
@@ -3936,17 +3958,19 @@ impl ServerState {
         let Some(tube) = self.tubes.get(tube_name) else {
             return Response::NotFound;
         };
-        let (id, state, cooldown_left) = if let Some(id) = tube.idempotency_keys.get(key)
+        let (id, state, until, cooldown_left) = if let Some(id) = tube.idempotency_keys.get(key)
             && let Some(job) = self.jobs.get(id)
+            && let Some((_, until)) = job.idempotency_key()
         {
-            (*id, job.state.as_str(), 0)
+            (*id, job.state.as_str(), *until, 0)
         } else if let Some(cooldown) = tube.idempotency_cooldowns.get(key)
             && let Ok(left) = cooldown.expires_at.duration_since(SystemTime::now())
             && !left.is_zero()
         {
             // Rounded up, so that only an ended cooldown shows 0.
             let secs = left.as_secs() + u64::from(left.subsec_nanos() > 0);
-            (cooldown.job_id, "deleted", secs)
+            let until = HeldUntil::Deleted(0);
+            (cooldown.job_id, "deleted", until, secs)
         } else {
             return Response::NotFound;
         };
@@ -3956,11 +3980,13 @@ impl ServerState {
              key: {}\n\
              id: {}\n\
              state: {}\n\
+             idempotency-until: {}\n\
              cooldown-left: {}\n",
             Quoted(tube_name),
             Quoted(key),
             id,
             state,
+            Quoted(until.as_str()),
             cooldown_left,
         );
         Response::Ok(yaml.into_bytes())
@@ -4870,11 +4896,6 @@ impl ServerState {
         self.stats.total_jobs_ct = self.stats.total_jobs_ct.saturating_sub(1);
         if let Some(tube) = self.tubes.get_mut(&*d.tube_name) {
             tube.stat.total_jobs_ct = tube.stat.total_jobs_ct.saturating_sub(1);
-            if let Some((key, _)) = &d.idempotency_key
-                && tube.idempotency_keys.get(key) == Some(&id)
-            {
-                tube.idempotency_keys.remove(key);
-            }
         }
         self.remove_detached(id, &d);
     }

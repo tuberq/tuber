@@ -604,7 +604,7 @@ fn test_stats_job_with_extensions() {
         bytes: 5,
         tube: None,
         ext: JobExt {
-            idempotency_key: Some(("12345".into(), 0)),
+            idempotency_key: Some(("12345".into(), HeldUntil::Deleted(0))),
             group: Some("yes".into()),
             after_group: Some("2026-12-09".into()),
             concurrency_key: Some(("0123".into(), 1)),
@@ -1205,7 +1205,8 @@ fn test_find_best_unblocked_matches_brute_force_under_random_ops() {
                     s.handle_command(c, Command::Use { tube: tube.into() }, None);
                     let concurrency_key = (next(10) < 7)
                         .then(|| (KEYS[next(4) as usize].to_string(), 1 + next(3) as u32));
-                    let idempotency_key = (next(10) == 0).then(|| (format!("i{}", next(3)), 0));
+                    let idempotency_key =
+                        (next(10) == 0).then(|| (format!("i{}", next(3)), HeldUntil::Deleted(0)));
                     let (group, after_group) = match next(20) {
                         0 => (Some("g".to_string()), None),
                         1 => (None, Some("g".to_string())),
@@ -1448,7 +1449,7 @@ fn test_idempotency_ttl_cooldown() {
         bytes: 5,
         tube: None,
         ext: JobExt {
-            idempotency_key: Some(("mykey".into(), 5)),
+            idempotency_key: Some(("mykey".into(), HeldUntil::Deleted(5))),
             ..Default::default()
         },
     };
@@ -1469,7 +1470,7 @@ fn test_idempotency_ttl_cooldown() {
         bytes: 5,
         tube: None,
         ext: JobExt {
-            idempotency_key: Some(("mykey".into(), 5)),
+            idempotency_key: Some(("mykey".into(), HeldUntil::Deleted(5))),
             ..Default::default()
         },
     };
@@ -1490,7 +1491,7 @@ fn test_idempotency_no_ttl_no_cooldown() {
         bytes: 5,
         tube: None,
         ext: JobExt {
-            idempotency_key: Some(("mykey".into(), 0)),
+            idempotency_key: Some(("mykey".into(), HeldUntil::Deleted(0))),
             ..Default::default()
         },
     };
@@ -1511,7 +1512,7 @@ fn test_idempotency_no_ttl_no_cooldown() {
         bytes: 5,
         tube: None,
         ext: JobExt {
-            idempotency_key: Some(("mykey".into(), 0)),
+            idempotency_key: Some(("mykey".into(), HeldUntil::Deleted(0))),
             ..Default::default()
         },
     };
@@ -1532,7 +1533,7 @@ fn test_idempotency_ttl_flush_clears_cooldowns() {
         bytes: 5,
         tube: None,
         ext: JobExt {
-            idempotency_key: Some(("mykey".into(), 60)),
+            idempotency_key: Some(("mykey".into(), HeldUntil::Deleted(60))),
             ..Default::default()
         },
     };
@@ -1563,7 +1564,7 @@ fn test_idempotency_ttl_flush_clears_cooldowns() {
         bytes: 5,
         tube: None,
         ext: JobExt {
-            idempotency_key: Some(("mykey".into(), 60)),
+            idempotency_key: Some(("mykey".into(), HeldUntil::Deleted(60))),
             ..Default::default()
         },
     };
@@ -1584,7 +1585,7 @@ fn start_cooldown(s: &mut ServerState, c: u64, tube: &str, key: &str, ttl: u32) 
             bytes: 1,
             tube: None,
             ext: JobExt {
-                idempotency_key: Some((key.into(), ttl)),
+                idempotency_key: Some((key.into(), HeldUntil::Deleted(ttl))),
                 ..Default::default()
             },
         },
@@ -1659,7 +1660,7 @@ fn stats_idp_finds_a_live_job_in_its_tube() {
         bytes: 1,
         tube: None,
         ext: JobExt {
-            idempotency_key: Some(("k".into(), 60)),
+            idempotency_key: Some(("k".into(), HeldUntil::Deleted(60))),
             ..Default::default()
         },
     };
@@ -1667,7 +1668,8 @@ fn stats_idp_finds_a_live_job_in_its_tube() {
     assert_eq!(resp, Response::Inserted(1));
     let want = |state: &str| {
         Some(format!(
-            "---\ntube: \"default\"\nkey: \"k\"\nid: 1\nstate: {state}\ncooldown-left: 0\n"
+            "---\ntube: \"default\"\nkey: \"k\"\nid: 1\nstate: {state}\n\
+             idempotency-until: \"deleted\"\ncooldown-left: 0\n"
         ))
     };
     assert_eq!(stats_idp(&mut s, c, "default", "k"), want("ready"));
@@ -1794,7 +1796,7 @@ fn put_idp(s: &mut ServerState, c: u64, key: &str, ttl: u32) -> Response {
             bytes: 1,
             tube: None,
             ext: JobExt {
-                idempotency_key: Some((key.into(), ttl)),
+                idempotency_key: Some((key.into(), HeldUntil::Deleted(ttl))),
                 ..Default::default()
             },
         },
@@ -1854,7 +1856,7 @@ fn put_idp_body(s: &mut ServerState, c: u64, key: &str, delay: u32, body: &[u8])
         bytes: body.len() as u32,
         tube: None,
         ext: JobExt {
-            idempotency_key: Some((key.into(), 3600)),
+            idempotency_key: Some((key.into(), HeldUntil::Deleted(3600))),
             ..Default::default()
         },
     };
@@ -1915,7 +1917,7 @@ fn a_put_that_kicks_a_job_wakes_a_parked_worker() {
         ttr: 10,
         tube: None,
         ext: JobExt {
-            idempotency_key: Some((key.into(), 3600)),
+            idempotency_key: Some((key.into(), HeldUntil::Deleted(3600))),
             ..Default::default()
         },
         body: b"x".to_vec(),
@@ -2029,7 +2031,7 @@ fn a_put_that_kicks_a_job_leaves_its_group_waiting_for_it() {
         bytes: 1,
         tube: None,
         ext: JobExt {
-            idempotency_key: Some(("k".into(), 0)),
+            idempotency_key: Some(("k".into(), HeldUntil::Deleted(0))),
             group: Some("g".into()),
             ..Default::default()
         },
@@ -2067,6 +2069,192 @@ fn a_buried_job_kicked_and_finished_starts_a_cooldown() {
     );
 }
 
+/// Each tube's `idp:` keys name the newest of the jobs that hold them, with
+/// the others behind it, whatever order they came in.
+pub(super) fn assert_idp_keys_name_their_jobs(s: &ServerState) {
+    for (name, tube) in &s.tubes {
+        let mut holders: HashMap<String, BTreeSet<u64>> = HashMap::new();
+        for job in s.jobs.values().filter(|j| *j.tube_name == **name) {
+            if let Some(key) = job.held_idp_key() {
+                holders.entry(key.into()).or_default().insert(job.id);
+            }
+        }
+        let newest = holders
+            .iter_mut()
+            .map(|(k, ids)| (k.clone(), ids.pop_last().unwrap()));
+        assert_eq!(tube.idempotency_keys, newest.collect(), "{name}");
+        holders.retain(|_, ids| !ids.is_empty());
+        assert_eq!(tube.idempotency_behind, holders, "{name}");
+    }
+}
+
+#[test]
+fn idp_keys_name_their_jobs_under_random_ops() {
+    const HOLDS: [HeldUntil; 3] = [
+        HeldUntil::Reserved,
+        HeldUntil::Reserved,
+        HeldUntil::Deleted(0),
+    ];
+    let mut s = make_state();
+    let mut conns: Vec<u64> = (0..3).map(|_| register(&mut s)).collect();
+    let mut seed = 42u64;
+    let mut rand = |n: u64| {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 33) % n
+    };
+    let (mut queued, mut dropped, mut most_behind) = (0, 0, 0);
+    for step in 0..10_000 {
+        let which = rand(3) as usize;
+        let c = conns[which];
+        let live: Vec<u64> = s.jobs.keys().copied().collect();
+        let id = live
+            .get(rand(live.len().max(1) as u64) as usize)
+            .copied()
+            .unwrap_or(1);
+        let delay = if rand(3) == 0 { 60 } else { 0 };
+        let cmd = match rand(17) {
+            0..=5 => {
+                let key = format!("k{}", rand(4));
+                let held = s.tubes["default"].idempotency_keys.contains_key(&key);
+                let ext = JobExt {
+                    idempotency_key: Some((key, HOLDS[rand(3) as usize])),
+                    ..Default::default()
+                };
+                let put = Command::Put {
+                    pri: 0,
+                    delay,
+                    ttr: 60,
+                    bytes: 1,
+                    tube: None,
+                    ext,
+                };
+                let resp = s.handle_command(c, put, Some(b"x".to_vec()));
+                // A put adds a job only when none is waiting with its key.
+                assert_eq!(
+                    matches!(resp, Response::InsertedDup(..)),
+                    held,
+                    "step {step}"
+                );
+                *if held { &mut dropped } else { &mut queued } += 1;
+                assert_idp_keys_name_their_jobs(&s);
+                continue;
+            }
+            6 | 7 => Command::ReserveWithTimeout { timeout: 0 },
+            8 | 9 => Command::ReserveJob { id },
+            10 => Command::Release { id, pri: 0, delay },
+            11 => Command::Bury {
+                id,
+                pri: 0,
+                reason: None,
+            },
+            12 => Command::KickJob { id },
+            13 => Command::Delete { id },
+            14 if rand(10) == 0 => {
+                s.unregister_conn(c);
+                conns[which] = register(&mut s);
+                Command::Stats
+            }
+            15 if rand(20) == 0 => Command::FlushBuried {
+                tube: "default".into(),
+            },
+            15 if rand(100) == 0 => Command::FlushTube {
+                tube: "default".into(),
+            },
+            _ => {
+                if s.jobs
+                    .get(&id)
+                    .is_some_and(|j| j.state != JobState::Reserved)
+                {
+                    lose(&mut s, id, StateChangeReason::Timeout);
+                }
+                Command::Stats
+            }
+        };
+        s.handle_command(c, cmd, None);
+        assert_idp_keys_name_their_jobs(&s);
+        let behind = s.tubes["default"]
+            .idempotency_behind
+            .values()
+            .map(|ids| ids.len());
+        most_behind = most_behind.max(behind.max().unwrap_or(0));
+    }
+    assert!(
+        queued > 200 && dropped > 200,
+        "{queued} queued, {dropped} dropped"
+    );
+    assert!(most_behind > 1, "never more than {most_behind} behind");
+}
+
+/// A put of `idp:k:until-reserved`.
+fn put_until_reserved(s: &mut ServerState, c: u64) -> Response {
+    let ext = JobExt {
+        idempotency_key: Some(("k".into(), HeldUntil::Reserved)),
+        ..Default::default()
+    };
+    let put = Command::Put {
+        pri: 0,
+        delay: 0,
+        ttr: 60,
+        bytes: 1,
+        tube: None,
+        ext,
+    };
+    s.handle_command(c, put, Some(b"x".to_vec()))
+}
+
+#[test]
+fn a_restart_gives_a_key_to_the_newer_of_two_waiting_jobs() {
+    // Job 1's reserve ends with its worker's connection, so both are waiting
+    // after a restart, as they would be had it been released.
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = make_wal_state(dir.path(), Duration::ZERO);
+    let c = register(&mut s);
+    assert_eq!(put_until_reserved(&mut s, c), Response::Inserted(1));
+    assert_eq!(reserve_now(&mut s, c), Some(1));
+    assert_eq!(put_until_reserved(&mut s, c), Response::Inserted(2));
+    s.wal.as_mut().unwrap().sync().unwrap();
+    drop(s);
+
+    let mut s = reopen(dir.path());
+    assert_idp_keys_name_their_jobs(&s);
+    let c = register(&mut s);
+    let dup = |id| Response::InsertedDup(id, "READY", None);
+    assert_eq!(put_until_reserved(&mut s, c), dup(2));
+    s.handle_command(c, Command::ReserveJob { id: 2 }, None);
+    assert_eq!(put_until_reserved(&mut s, c), dup(1));
+}
+
+#[test]
+fn a_job_kept_reserved_over_a_restart_has_still_let_go_of_its_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = make_wal_state(dir.path(), Duration::ZERO);
+    let c = register(&mut s);
+    let session = crate::protocol::parse_command("session s1").unwrap();
+    s.handle_command(c, session, None);
+    assert_eq!(put_until_reserved(&mut s, c), Response::Inserted(1));
+    assert_eq!(reserve_now(&mut s, c), Some(1));
+    s.wal.as_mut().unwrap().sync().unwrap();
+    drop(s);
+
+    let mut s = reopen(dir.path());
+    assert_eq!(s.jobs[&1].state, JobState::Reserved);
+    let c = register(&mut s);
+    assert_eq!(put_until_reserved(&mut s, c), Response::Inserted(2));
+}
+
+#[test]
+fn a_put_taken_back_gives_its_key_back() {
+    // As for any other hold: the job is gone, so it can't keep the key.
+    let mut s = make_state();
+    let c = register(&mut s);
+    assert_eq!(put_until_reserved(&mut s, c), Response::Inserted(1));
+    s.unput(1);
+    assert_idp_keys_name_their_jobs(&s);
+    assert_eq!(put_until_reserved(&mut s, c), Response::Inserted(2));
+}
+
 #[test]
 fn the_cooldown_index_matches_the_cooldowns_under_random_ops() {
     // Puts that start, dedup against or replace cooldowns, flushes, expiry
@@ -2102,7 +2290,7 @@ fn the_cooldown_index_matches_the_cooldowns_under_random_ops() {
                             bytes: 1,
                             tube: None,
                             ext: JobExt {
-                                idempotency_key: Some((key, ttl)),
+                                idempotency_key: Some((key, HeldUntil::Deleted(ttl))),
                                 ..Default::default()
                             },
                         },
@@ -2146,7 +2334,7 @@ fn test_idempotency_dedup_returns_ready_state() {
         bytes: 5,
         tube: None,
         ext: JobExt {
-            idempotency_key: Some(("mykey".into(), 0)),
+            idempotency_key: Some(("mykey".into(), HeldUntil::Deleted(0))),
             ..Default::default()
         },
     };
@@ -2170,7 +2358,7 @@ fn test_idempotency_dedup_returns_reserved_state() {
         bytes: 5,
         tube: None,
         ext: JobExt {
-            idempotency_key: Some(("mykey".into(), 0)),
+            idempotency_key: Some(("mykey".into(), HeldUntil::Deleted(0))),
             ..Default::default()
         },
     };
@@ -2196,7 +2384,7 @@ fn test_idempotency_dedup_kicks_a_buried_job() {
         bytes: 5,
         tube: None,
         ext: JobExt {
-            idempotency_key: Some(("mykey".into(), 0)),
+            idempotency_key: Some(("mykey".into(), HeldUntil::Deleted(0))),
             ..Default::default()
         },
     };
@@ -2224,7 +2412,7 @@ fn test_idempotency_dedup_returns_delayed_state() {
         bytes: 5,
         tube: None,
         ext: JobExt {
-            idempotency_key: Some(("mykey".into(), 0)),
+            idempotency_key: Some(("mykey".into(), HeldUntil::Deleted(0))),
             ..Default::default()
         },
     };
@@ -2247,7 +2435,7 @@ fn test_idempotency_cooldown_dedup_returns_deleted_state() {
         bytes: 5,
         tube: None,
         ext: JobExt {
-            idempotency_key: Some(("mykey".into(), 60)),
+            idempotency_key: Some(("mykey".into(), HeldUntil::Deleted(60))),
             ..Default::default()
         },
     };
@@ -2265,7 +2453,7 @@ fn test_idempotency_cooldown_dedup_returns_deleted_state() {
         bytes: 5,
         tube: None,
         ext: JobExt {
-            idempotency_key: Some(("mykey".into(), 60)),
+            idempotency_key: Some(("mykey".into(), HeldUntil::Deleted(60))),
             ..Default::default()
         },
     };
@@ -2286,7 +2474,7 @@ fn test_idempotency_priority_upgrade_ready() {
         bytes: 5,
         tube: None,
         ext: JobExt {
-            idempotency_key: Some(("mykey".into(), 0)),
+            idempotency_key: Some(("mykey".into(), HeldUntil::Deleted(0))),
             ..Default::default()
         },
     };
@@ -2313,7 +2501,7 @@ fn test_idempotency_priority_upgrade_ready() {
         bytes: 5,
         tube: None,
         ext: JobExt {
-            idempotency_key: Some(("mykey".into(), 0)),
+            idempotency_key: Some(("mykey".into(), HeldUntil::Deleted(0))),
             ..Default::default()
         },
     };
@@ -2342,7 +2530,7 @@ fn test_idempotency_priority_upgrade_no_downgrade() {
         bytes: 5,
         tube: None,
         ext: JobExt {
-            idempotency_key: Some(("mykey".into(), 0)),
+            idempotency_key: Some(("mykey".into(), HeldUntil::Deleted(0))),
             ..Default::default()
         },
     };
@@ -2357,7 +2545,7 @@ fn test_idempotency_priority_upgrade_no_downgrade() {
         bytes: 5,
         tube: None,
         ext: JobExt {
-            idempotency_key: Some(("mykey".into(), 0)),
+            idempotency_key: Some(("mykey".into(), HeldUntil::Deleted(0))),
             ..Default::default()
         },
     };
@@ -2381,7 +2569,7 @@ fn test_idempotency_priority_upgrade_reserved() {
         bytes: 5,
         tube: None,
         ext: JobExt {
-            idempotency_key: Some(("mykey".into(), 0)),
+            idempotency_key: Some(("mykey".into(), HeldUntil::Deleted(0))),
             ..Default::default()
         },
     };
@@ -2397,7 +2585,7 @@ fn test_idempotency_priority_upgrade_reserved() {
         bytes: 5,
         tube: None,
         ext: JobExt {
-            idempotency_key: Some(("mykey".into(), 0)),
+            idempotency_key: Some(("mykey".into(), HeldUntil::Deleted(0))),
             ..Default::default()
         },
     };
@@ -2424,7 +2612,7 @@ fn test_idempotency_priority_upgrade_buried() {
         bytes: 5,
         tube: None,
         ext: JobExt {
-            idempotency_key: Some(("mykey".into(), 0)),
+            idempotency_key: Some(("mykey".into(), HeldUntil::Deleted(0))),
             ..Default::default()
         },
     };
@@ -2442,7 +2630,7 @@ fn test_idempotency_priority_upgrade_buried() {
         bytes: 5,
         tube: None,
         ext: JobExt {
-            idempotency_key: Some(("mykey".into(), 0)),
+            idempotency_key: Some(("mykey".into(), HeldUntil::Deleted(0))),
             ..Default::default()
         },
     };
@@ -2466,7 +2654,7 @@ fn test_idempotency_priority_upgrade_delayed() {
         bytes: 5,
         tube: None,
         ext: JobExt {
-            idempotency_key: Some(("mykey".into(), 0)),
+            idempotency_key: Some(("mykey".into(), HeldUntil::Deleted(0))),
             ..Default::default()
         },
     };
@@ -2481,7 +2669,7 @@ fn test_idempotency_priority_upgrade_delayed() {
         bytes: 5,
         tube: None,
         ext: JobExt {
-            idempotency_key: Some(("mykey".into(), 0)),
+            idempotency_key: Some(("mykey".into(), HeldUntil::Deleted(0))),
             ..Default::default()
         },
     };
@@ -2508,7 +2696,7 @@ fn a_priority_upgrade_keeps_a_delayed_jobs_countdown_across_a_restart() {
         bytes: 1,
         tube: None,
         ext: JobExt {
-            idempotency_key: Some(("k".into(), 0)),
+            idempotency_key: Some(("k".into(), HeldUntil::Deleted(0))),
             ..Default::default()
         },
     };
@@ -2552,7 +2740,7 @@ fn test_idempotency_priority_upgrade_urgent_stats() {
         bytes: 5,
         tube: None,
         ext: JobExt {
-            idempotency_key: Some(("mykey".into(), 0)),
+            idempotency_key: Some(("mykey".into(), HeldUntil::Deleted(0))),
             ..Default::default()
         },
     };
@@ -2567,7 +2755,7 @@ fn test_idempotency_priority_upgrade_urgent_stats() {
         bytes: 5,
         tube: None,
         ext: JobExt {
-            idempotency_key: Some(("mykey".into(), 0)),
+            idempotency_key: Some(("mykey".into(), HeldUntil::Deleted(0))),
             ..Default::default()
         },
     };
@@ -2864,7 +3052,7 @@ fn test_stats_job_idempotency_ttl() {
         bytes: 5,
         tube: None,
         ext: JobExt {
-            idempotency_key: Some(("mykey".into(), 30)),
+            idempotency_key: Some(("mykey".into(), HeldUntil::Deleted(30))),
             ..Default::default()
         },
     };
@@ -3126,7 +3314,7 @@ fn test_memory_limit_put_with_idp_accounts_for_tombstone() {
         bytes: 5,
         tube: None,
         ext: JobExt {
-            idempotency_key: Some(("k1".to_string(), 30)), // TTL > 0 → tombstone cost
+            idempotency_key: Some(("k1".to_string(), HeldUntil::Deleted(30))), // TTL > 0 → tombstone cost
             ..Default::default()
         },
     };
@@ -3140,7 +3328,7 @@ fn test_memory_limit_put_with_idp_accounts_for_tombstone() {
         bytes: 5,
         tube: None,
         ext: JobExt {
-            idempotency_key: Some(("k2".to_string(), 30)),
+            idempotency_key: Some(("k2".to_string(), HeldUntil::Deleted(30))),
             ..Default::default()
         },
     };
@@ -3403,7 +3591,7 @@ fn test_memory_accounting_flush_tube_drains_tombstones() {
         bytes: 5,
         tube: None,
         ext: JobExt {
-            idempotency_key: Some(("k1".to_string(), 30)),
+            idempotency_key: Some(("k1".to_string(), HeldUntil::Deleted(30))),
             ..Default::default()
         },
     };
@@ -4812,7 +5000,7 @@ fn a_put_taken_back_leaves_no_trace() {
                 bytes: 1,
                 tube: None,
                 ext: JobExt {
-                    idempotency_key: Some(("k".into(), 60)),
+                    idempotency_key: Some(("k".into(), HeldUntil::Deleted(60))),
                     group: Some("g".into()),
                     concurrency_key: Some(("c".into(), 2)),
                     ..Default::default()
@@ -5841,7 +6029,7 @@ fn a_burst_of_jobs_does_not_leave_its_bookkeeping_behind() {
         bytes: body.len() as u32,
         tube: None,
         ext: JobExt {
-            idempotency_key: key.map(|k| (k, 0)),
+            idempotency_key: key.map(|k| (k, HeldUntil::Deleted(0))),
             ..Default::default()
         },
     };
@@ -6506,7 +6694,7 @@ fn put_batch(jobs: Vec<BatchJob>) -> Command {
 
 fn tagged(idp: Option<&str>, grp: Option<&str>, aft: Option<&str>) -> JobExt {
     JobExt {
-        idempotency_key: idp.map(|k| (k.to_string(), 0)),
+        idempotency_key: idp.map(|k| (k.to_string(), HeldUntil::Deleted(0))),
         group: grp.map(Into::into),
         after_group: aft.map(Into::into),
         ..JobExt::default()
@@ -6910,7 +7098,7 @@ fn reserve_meta_adds_the_tags_the_job_was_put_with() {
         bytes: 1,
         tube: None,
         ext: JobExt {
-            idempotency_key: Some(("isbn-978".into(), 60)),
+            idempotency_key: Some(("isbn-978".into(), HeldUntil::Deleted(60))),
             group: Some("import".into()),
             after_group: Some("fetch".into()),
             concurrency_key: Some(("api".into(), 5)),
@@ -6924,9 +7112,9 @@ fn reserve_meta_adds_the_tags_the_job_was_put_with() {
     let meta = meta_of(s.handle_command(c, Command::Reserve, None)).unwrap();
     assert!(
         meta.ends_with(
-            " kicks=0 idempotency-key=isbn-978 idempotency-ttl=60 group=import \
-             after-group=fetch concurrency-key=api concurrency-limit=5 \
-             concurrency-interval=0"
+            " kicks=0 idempotency-key=isbn-978 idempotency-ttl=60 \
+             idempotency-until=deleted group=import after-group=fetch \
+             concurrency-key=api concurrency-limit=5 concurrency-interval=0"
         ),
         "meta: {meta}"
     );
@@ -7503,7 +7691,10 @@ fn longest_time_ready_sees_past_the_front_of_the_queue() {
         ttr: 60,
         bytes: 1,
         tube: None,
-        ext: JobExt { idempotency_key: Some(("k".into(), 0)), ..Default::default() },
+        ext: JobExt {
+            idempotency_key: Some(("k".into(), HeldUntil::Deleted(0))),
+            ..Default::default()
+        },
     };
     s.handle_command(c, idp(90), Some(b"z".to_vec()));
     backdate(&mut s, 3, 70);
@@ -7632,7 +7823,8 @@ fn state_times_keep_in_step_with_the_jobs() {
         match rand(16) {
             0..=3 => {
                 let ext = JobExt {
-                    idempotency_key: (rand(3) == 0).then(|| (format!("i{}", rand(5)), 0)),
+                    idempotency_key: (rand(3) == 0)
+                        .then(|| (format!("i{}", rand(5)), HeldUntil::Deleted(0))),
                     group: (rand(6) == 0).then(|| "g".to_string()),
                     after_group: (rand(6) == 0).then(|| "h".to_string()),
                     concurrency_key: (rand(4) == 0).then(|| ("c".to_string(), 2)),

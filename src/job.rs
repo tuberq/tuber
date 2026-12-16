@@ -178,12 +178,44 @@ impl JobState {
     }
 }
 
+/// How long a job holds its `idp:` key, so that a put with the key adds no
+/// job: what the tag has after the key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeldUntil {
+    /// Until the job is deleted, and for this many seconds after (0 if the
+    /// tag doesn't say).
+    Deleted(u32),
+    /// Until a worker reserves the job (#63), and again if it comes back.
+    Reserved,
+}
+
+impl HeldUntil {
+    /// The tag's word for [`HeldUntil::Reserved`].
+    pub const UNTIL_RESERVED: &str = "until-reserved";
+
+    /// What ends the hold, as stats show it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HeldUntil::Deleted(_) => "deleted",
+            HeldUntil::Reserved => "reserved",
+        }
+    }
+
+    /// How many seconds the key is still taken for once the job is deleted.
+    pub fn cooldown(self) -> u32 {
+        match self {
+            HeldUntil::Deleted(secs) => secs,
+            HeldUntil::Reserved => 0,
+        }
+    }
+}
+
 /// Extension keys carried by `idp:`/`grp:`/`aft:`/`con:`/`rate:` put tags. Most
 /// jobs have none, so `Job` holds these behind `Option<Box<JobExt>>` —
 /// see the field comment there. Allocate only when a tag is present.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct JobExt {
-    pub idempotency_key: Option<(String, u32)>,
+    pub idempotency_key: Option<(String, HeldUntil)>,
     pub group: Option<String>,
     pub after_group: Option<String>,
     pub concurrency_key: Option<(String, u32)>,
@@ -201,8 +233,11 @@ impl std::fmt::Display for JobExt {
             r
         };
         match &self.idempotency_key {
-            Some((key, 0)) => tag(f, format_args!("idp:{key}"))?,
-            Some((key, ttl)) => tag(f, format_args!("idp:{key}:{ttl}"))?,
+            Some((key, HeldUntil::Deleted(0))) => tag(f, format_args!("idp:{key}"))?,
+            Some((key, HeldUntil::Deleted(ttl))) => tag(f, format_args!("idp:{key}:{ttl}"))?,
+            Some((key, HeldUntil::Reserved)) => {
+                tag(f, format_args!("idp:{key}:{}", HeldUntil::UNTIL_RESERVED))?;
+            }
             None => {}
         }
         if let Some(group) = &self.group {
@@ -447,8 +482,13 @@ impl Job {
             self.bury_ct,
             self.kick_ct,
         );
-        if let Some((key, ttl)) = self.idempotency_key() {
-            let _ = write!(meta, " idempotency-key={key} idempotency-ttl={ttl}");
+        if let Some((key, until)) = self.idempotency_key() {
+            let _ = write!(
+                meta,
+                " idempotency-key={key} idempotency-ttl={} idempotency-until={}",
+                until.cooldown(),
+                until.as_str(),
+            );
         }
         if let Some(group) = self.group() {
             let _ = write!(meta, " group={group}");
@@ -495,8 +535,15 @@ impl Job {
 
     // --- extension-key accessors (see the `ext` field comment) ---
 
-    pub fn idempotency_key(&self) -> Option<&(String, u32)> {
+    pub fn idempotency_key(&self) -> Option<&(String, HeldUntil)> {
         self.ext.as_ref().and_then(|e| e.idempotency_key.as_ref())
+    }
+
+    /// The job's `idp:` key, if the job holds it in the state it's in: one
+    /// with `until-reserved` doesn't while it's reserved.
+    pub fn held_idp_key(&self) -> Option<&str> {
+        let (key, until) = self.idempotency_key()?;
+        (*until != HeldUntil::Reserved || self.state != JobState::Reserved).then_some(key)
     }
 
     pub fn group(&self) -> Option<&String> {

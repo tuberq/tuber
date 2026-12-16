@@ -13,6 +13,10 @@ The WAL and TOAST formats are unchanged.
 
 `total-deduped-buried`, `buried-streak` and their metrics count what they did, the puts and fires that found the job buried, so an alert on them now says the job keeps failing rather than that it isn't running. `tuber put` still warns on stderr, and says it kicked the job.
 
+**A put can queue another job while the last one runs: `idp:<key>:until-reserved`** ([#63](https://github.com/tuberq/tuber/issues/63)). A job holds its `idp:` key until it's deleted, so a change made while it runs was dropped as a duplicate, though the job may have read its data already. With `until-reserved`, where a cooldown would go, it holds the key only until a worker reserves it. A put after that queues another job, and more puts are duplicates of that one. A job that's released, lost or buried takes its key back. `tuber put --idp <key>:until-reserved` and schedules take it too. [More](README.md#until-a-worker-reserves-the-job).
+
+`stats-job`, `stats-idp`, `list-jobs`, `list-reserved` and `reserve-meta` have a new field, `idempotency-until`: `deleted` or `reserved`. Tuber 0.31.0 answers the tag `BAD_FORMAT`. Started on this one's WAL, it holds such a key until the job is deleted, and drops any schedule with the tag, with an error in its log, until the app syncs it without.
+
 **A put can name its tube: `put 0 0 60 5 tube:emails`.** The tube came only from the last `use` on the connection, so threads sharing one could send each other's jobs to the wrong tube, with nothing in the reply to show it. `tube:` is for that job alone and doesn't change the tube in `use`. Each line of a `put-batch` can have its own, so one batch can go into several tubes. Tuber 0.31.0 answers it `BAD_FORMAT` and puts nothing, and beanstalkd would read the body as commands, so a client should know its server first. [More](docs/protocol.md#naming-the-tube-on-the-put).
 
 With `--max-job-size` over 16 MiB, `max-put-batch-bytes` is 256 bytes larger, to fit the longer line.

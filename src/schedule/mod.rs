@@ -447,7 +447,7 @@ mod tests {
         assert_eq!(s.commit(st, t0).0, counts(0, 1, 0, 0));
 
         let mut tagged = line("a", "@hourly");
-        tagged.tags.idempotency_key = Some(("a".into(), 0));
+        tagged.tags.idempotency_key = Some(("a".into(), crate::job::HeldUntil::Deleted(0)));
         let mut st = staging("splat", vec![]);
         st.entries
             .insert("a".into(), (tagged.clone(), b"other".to_vec()));

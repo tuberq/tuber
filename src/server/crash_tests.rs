@@ -83,7 +83,7 @@ pub(super) fn view(s: &ServerState) -> View {
             Item::Job(*id),
             format!(
                 "{} {state} pri={} body={body:?} reserves={} losses={} releases={} buries={} kicks={} \
-                 reason={:?}",
+                 reason={:?} idp={:?}",
                 job.tube_name,
                 job.priority,
                 job.reserve_ct,
@@ -92,6 +92,7 @@ pub(super) fn view(s: &ServerState) -> View {
                 job.bury_ct,
                 job.kick_ct,
                 job.bury_reason(),
+                job.idempotency_key(),
             ),
         );
     }
@@ -443,8 +444,8 @@ fn body(n: usize, len: usize) -> Vec<u8> {
 }
 
 /// A mix of what a server sees, drawn from `rng`: puts with small bodies
-/// (in the WAL) and large ones (in TOAST), `idp:` keys with cooldowns,
-/// delays, `con:` keys and batches; reserves, releases, buries, kicks and
+/// (in the WAL) and large ones (in TOAST), `idp:` keys with cooldowns and
+/// ones held `until-reserved`, delays, `con:` keys and batches; reserves, releases, buries, kicks and
 /// deletes; schedule fires, settings, ticks, and passes of TOAST
 /// compaction. In strict mode commands are answered in group commits of one
 /// to three; in relaxed mode the timed fsync comes every few steps. The
@@ -482,7 +483,10 @@ pub(super) fn workload(d: &mut Driver, rng: &mut Rng, steps: usize) {
                 d.put(rng.below(3) as u32, 0, "", &body(n, 300 + rng.below(700)));
             }
             30..=36 => {
-                let key = format!("idp:key{}:3600", rng.below(6));
+                let key = match rng.below(9) {
+                    n @ 0..=5 => format!("idp:key{n}:3600"),
+                    n => format!("idp:key{n}:until-reserved"),
+                };
                 let len = if rng.below(2) == 0 { 40 } else { 400 };
                 d.put(0, 0, &key, &body(n, len));
             }
@@ -615,6 +619,7 @@ fn recover(image: &Image, strict: bool) -> Result<Recovered, Failure> {
         lost: changes.iter().filter(|c| c.lost).map(|c| c.to_string()).collect(),
     };
     super::sessions::assert_reservations_agree(&s);
+    super::tests::assert_idp_keys_name_their_jobs(&s);
     drop(s);
     let again =
         open(dir.path(), strict).map_err(|e| ("a restart after it was refused", e.to_string()))?;

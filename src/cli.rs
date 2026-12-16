@@ -329,7 +329,9 @@ enum Commands {
         #[arg(long, default_value_t = 120)]
         ttr: u32,
 
-        /// Idempotency key (prevents duplicate jobs)
+        /// Idempotency key (prevents duplicate jobs). `<key>:<secs>` goes on
+        /// doing so for that long after the job is deleted;
+        /// `<key>:until-reserved` stops when a worker reserves the job
         #[arg(short = 'i', long)]
         idp: Option<String>,
 

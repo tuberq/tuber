@@ -410,6 +410,9 @@ The two record types number their fields separately. A FullJob's:
 | `4` | loss streak | timeouts and disconnects in a row, if not 0: u32 LE    |
 | `5` | bury reason | why the job was buried, if it still is and has one: UTF-8 |
 | `6` | session     | while the job is reserved in one, its ID: 1 to 36 bytes of ASCII |
+| `8` | `idp:` key held until reserved | there for `idp:<key>:until-reserved`, and empty. The fixed layout's TTL is 0, so a reader that skips this holds the key until the job is deleted |
+
+(`7` is set aside for work that isn't in yet.)
 
 A StateChange's:
 
