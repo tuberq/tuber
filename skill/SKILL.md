@@ -174,7 +174,7 @@ server.
 
 ### Tuber extensions
 
-Tuber adds five optional tags to `put`, at most one of each:
+Tuber adds six optional tags to `put`, at most one of each:
 
 | Tag | `tuber-cli put` | `tuber put` | Effect |
 | --- | --- | --- | --- |
@@ -183,6 +183,7 @@ Tuber adds five optional tags to `put`, at most one of each:
 | `aft:<name>` | `--after <name>` | `--aft <name>` | Hold the job until every job in the group is deleted (fan-in); checked once, see below |
 | `con:<key>[:<n>]` | `--concurrency <key>[:<n>]` | `-c <key>[:<n>]` | At most `n` (default 1) jobs with this key reserved at once; mixed limits take the smallest, and a limit set on the key (`con-set`) overrides them all, see below |
 | `rate:<key>` | (none yet) | `--rate <key>` | Start this key's jobs at least its `rate-set` interval apart, see below |
+| `tube:<name>` | (use `--tube`) | (use `-t`) | Put this one job in that tube, whatever the connection's `use` tube is, see below |
 
 ```bash
 # Idempotent put -- drops the put if a job with this key exists in the tube
@@ -223,6 +224,14 @@ least time between starts of its jobs across every tube and worker, so
 `interval=500` is 2 a second. Until it has one, the key holds nothing back. A
 job can have both: `con:order-9 rate:shopify`. With `-b` the interval is kept
 over a restart.
+
+**`tube:` is for clients that put into several tubes on one connection** (tuber
+0.32.0), above all one that threads share: if another thread's `use` gets in
+before a put, the job goes to the wrong tube without an error. With the tag the
+put names its own tube, as can each job of a `put-batch`, and the `use` tube
+stays as it was. Check `stats` first: `version` must be `tuber 0.32.0` or later.
+An older tuber answers `BAD_FORMAT` and puts nothing, but beanstalkd (a bare
+`1.13`) refuses the put and then runs the body as commands.
 
 **An `aft:` job checks its group once**, when it is put (or when its delay is
 up). If the group has no pending jobs then, the job is released, and it stays
@@ -428,11 +437,12 @@ Specs: 5-field cron (`5 * * * *`, names like `MON-FRI`), optionally followed
 by an IANA zone (`0 2 * * * Australia/Melbourne`; default UTC) or prefixed
 `CRON_TZ=<zone>`; `@hourly`, `@daily`, `@weekly`, `@monthly`, `@yearly`; or
 `every 30s|10m|1h|1d [offset 5m]`, aligned to the epoch (`every 10m` fires at
-:00, :10, :20). Tags are `put`'s (`idp:`, `con:`, `grp:`, `aft:`, `rate:`), plus
-`catchup:<secs>`: after downtime, missed ticks fire **once** by default;
-`catchup:300` fires that one only if it's under 5 minutes stale, `catchup:0`
-never. Give recurring entries an `idp:` key so a fire is skipped while the last
-one's job is still waiting; a fire that finds it buried kicks it, as above.
+:00, :10, :20). Tags are `put`'s (`idp:`, `con:`, `grp:`, `aft:`, `rate:`; not
+`tube:`, as the entry names its tube), plus `catchup:<secs>`: after downtime,
+missed ticks fire **once** by default; `catchup:300` fires that one only if it's
+under 5 minutes stale, `catchup:0` never. Give recurring entries an `idp:` key
+so a fire is skipped while the last one's job is still waiting; a fire that
+finds it buried kicks it, as above.
 
 ---
 
@@ -533,6 +543,7 @@ printf 'put 0 0 60 5 idp:unique-key\r\nhello\r\n' | nc -w 2 localhost 11300
 printf 'put 0 0 60 5 grp:batch-1\r\nhello\r\n' | nc -w 2 localhost 11300
 printf 'put 0 0 60 7 aft:batch-1\r\ncleanup\r\n' | nc -w 2 localhost 11300
 printf 'put 0 0 60 5 con:user-42:3\r\nhello\r\n' | nc -w 2 localhost 11300
+printf 'put 0 0 60 5 tube:emails\r\nhello\r\nput 0 0 60 5 tube:thumbs\r\nhello\r\n' | nc -w 2 localhost 11300
 
 # Without tuber-cli, its stats-*, list-* and kick-buried are the same names here,
 # and options are name=value. Replies are YAML, with hyphenated names
