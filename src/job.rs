@@ -339,6 +339,15 @@ impl Job {
         }
     }
 
+    /// Whether the job is still in the delay it was put with. A released job
+    /// can be delayed again, by a release or a loss, which takes a reserve
+    /// first, or by a put that kicks it once it's buried (#62), which counts
+    /// as a kick. One buried because its body couldn't be read may never have
+    /// been reserved.
+    pub fn never_ready(&self) -> bool {
+        self.state == JobState::Delayed && (self.reserve_ct, self.kick_ct) == (0, 0)
+    }
+
     pub fn new(
         id: u64,
         priority: u32,
