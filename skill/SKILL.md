@@ -179,7 +179,8 @@ Tuber adds six optional tags to `put`, at most one of each:
 | Tag | `tuber-cli put` | `tuber put` | Effect |
 | --- | --- | --- | --- |
 | `idp:<key>[:<ttl>]` | `--idempotent <key>` `[--idempotent-ttl <n>]` | `-i <key>[:<ttl>]` | Drop the put if a job with this key is already in the tube |
-| `grp:<name>` | `--group <name>` | `-g <name>` | Add the job to a group (fan-out) |
+| `idp:<key>:until-reserved` | (none yet) | `-i <key>:until-reserved` | The same, but only until a worker reserves that job, see below |
+| `grp:<name>` | `--group <name>` | `-g <name>` | Add the job to a group (fan-out). A duplicate put adds its group to the job already there |
 | `aft:<name>` | `--after <name>` | `--aft <name>` | Hold the job until every job in the group is deleted (fan-in); checked once, see below |
 | `con:<key>[:<n>]` | `--concurrency <key>[:<n>]` | `-c <key>[:<n>]` | At most `n` (default 1) jobs with this key reserved at once; mixed limits take the smallest, and a limit set on the key (`con-set`) overrides them all, see below |
 | `rate:<key>` | (none yet) | `--rate <key>` | Start this key's jobs at least its `rate-set` interval apart, see below |
@@ -203,8 +204,26 @@ tuber-cli put --tube work --concurrency user-42 "resize avatar"
 tuber-cli put --tube work --concurrency user-42:3 "resize avatar"
 ```
 
-Without a TTL the idempotency key is freed the moment its job is deleted. A
-`con:` key's other jobs stay ready but are hidden from `reserve` until a
+Without a TTL the idempotency key is freed the moment its job is deleted.
+
+**`until-reserved` is for "run this after the latest change"** (tuber 0.33.0; an
+older one answers the put `BAD_FORMAT`). With a plain `idp:` key, a put while
+the job runs adds nothing, though that run may have read its data before the
+change. With `idp:product-7:until-reserved` it queues one more job, and puts
+after that are duplicates of the waiting one. The two can run at once: add
+`con:product-7` if they mustn't. A job that goes back to the queue or is buried
+holds its key again. It's the waiting job's own tag that counts, not the new
+put's.
+
+**A duplicate put joins its `grp:`** (tuber 0.33.0). The job it matched is added
+to that group as well as its own, so an `aft:` job on either waits for it. Its
+other tags are dropped, as the first put decides how the job runs. Before
+0.33.0 the group was dropped too, with the same reply, so an `aft:` job on it
+could run too early. A put that can't join is refused (`BAD_FORMAT CYCLE`,
+`OUT_OF_MEMORY`) and changes nothing. A key in its cooldown joins nothing: that
+work is done.
+
+A `con:` key's other jobs stay ready but are hidden from `reserve` until a
 reservation ends (delete, release, bury, TTR timeout, or disconnect). When jobs
 sharing a key declare different limits, the key's limit is the smallest among
 its ready and reserved jobs; a delayed or buried job doesn't tighten it until
@@ -261,7 +280,7 @@ job sits — `READY`, `RESERVED`, `DELAYED`, `KICKED`, `BURIED`, or `DELETED`
 during an `--idempotent-ttl` cooldown. A fresh insert returns just
 `{ "id": 7 }`, so branch on the `duplicate` key.
 
-`KICKED` (tuber after 0.31.0) means the job was buried, and this put kicked it:
+`KICKED` (tuber 0.32.0) means the job was buried, and this put kicked it:
 it runs again, with its own body and not the one just put. To run a fixed body,
 delete the buried job first, then put. `BURIED` means nothing was queued, and
 nothing runs until that job is kicked or deleted: an older tuber leaves any
@@ -276,11 +295,11 @@ reports the new priority as `"raised_pri"`.
 
 > **Colons in keys are a trap.** Keys and group names allow letters, digits
 > and `- + / ; . $ _ ( )` — no colon. In `idp:` and `con:` the **last** colon
-> separates the key from its number, so `idp:series:123` means key `series`
-> with TTL 123, *not* key `series:123`. `tuber-cli` refuses a colon in
-> `--idempotent` (exit 2; give a TTL with `--idempotent-ttl`) and reads
-> `--concurrency key:N` as key and limit, but `tuber put -i series:123` and raw
-> `put` lines still misread it. Prefer dashes or dots: `series-123`.
+> separates the key from its number (or `until-reserved`), so `idp:series:123`
+> means key `series` with TTL 123, *not* key `series:123`. `tuber-cli` refuses
+> a colon in `--idempotent` (exit 2; give a TTL with `--idempotent-ttl`) and
+> reads `--concurrency key:N` as key and limit, but `tuber put -i series:123`
+> and raw `put` lines still misread it. Prefer dashes or dots: `series-123`.
 
 ## Managing jobs
 
@@ -302,6 +321,7 @@ tuber-cli kick-job 42
 # defaults to 1). With --reason, only those buried for exactly that. Never put
 # reason= on a raw `kick`: beanstalkd ignores it and kicks any jobs.
 tuber-cli kick-buried emails 1000 --reason Net::ReadTimeout
+# To kick a lot of jobs a few at a time, use the raw command with before=, below.
 
 # Reserve -- see the trap below: these hand the job straight back on exit
 tuber-cli reserve --tube emails --timeout 5      # exits 4 with TIMED_OUT if empty
@@ -496,12 +516,14 @@ process, and the job goes **straight back to the queue** the moment `tuber-cli`
 exits (its `reserves` count still went up). Do that to one job five times in a
 row and it's buried: see **TTR matters** below. To look at a job, `peek`. The
 same holds for an `nc` session — when `nc` exits, everything it reserved goes
-back too. Commands that only make sense inside one live session:
+back too, unless it sent [`session`](#connection-scoped-commands) first, which
+`tuber-cli` never does. Commands that only make sense inside one live session:
 
 | Command | Why it can't be a one-shot |
 | --- | --- |
 | `bury`, `release`, `touch` | Require the job reserved *by this connection* — from a fresh one they can only answer `NOT_FOUND` |
 | `touch-all` | Heartbeats this connection's reserved set — a fresh one holds nothing, so it always answers `TOUCHED_ALL 0` |
+| `session` | Keeps this connection's reservations if it drops |
 | `watch` / `ignore` | Mutate this connection's watch list |
 | `reserve-mode` | Sets `fifo`/`weighted`/`weighted-fair` for this connection |
 | `reserve-meta` | Puts the job's stats on this connection's `RESERVED` lines |
@@ -550,6 +572,11 @@ printf 'put 0 0 60 5 tube:emails\r\nhello\r\nput 0 0 60 5 tube:thumbs\r\nhello\r
 printf 'stats-idp emails welcome-user-42\r\n' | nc -w 1 localhost 11300
 printf 'list-jobs emails buried limit=20 reason=Net::ReadTimeout\r\n' | nc -w 1 localhost 11300
 printf 'kick-buried emails 100 reason=Net::ReadTimeout\r\n' | nc -w 1 localhost 11300
+
+# Kick in batches: give each the same before=, the time you started, until one
+# answers KICKED 0. Without it, jobs that fail again are kicked again, for ever.
+# (tuber 0.32.0; tuber-cli has no --before. RFC 3339, with a zone)
+printf 'kick-buried emails 100 before=2026-12-16T14:00:00Z\r\n' | nc -w 1 localhost 11300
 ```
 
 ### Connection-scoped commands
@@ -557,6 +584,13 @@ printf 'kick-buried emails 100 reason=Net::ReadTimeout\r\n' | nc -w 1 localhost 
 These have no working `tuber-cli` equivalent by design (see the trap above):
 
 ```bash
+# Keep this connection's jobs if it drops, or tuber restarts (with -b): they stay
+# reserved until their TTR runs out, for the next connection to send the same id
+# (tuber 0.31.0). Once, before the first reserve. Make the id random (1-36
+# characters): two workers with one id take each other's jobs.
+session <id>\r\n                      # SESSION new | SESSION resumed (list-reserved shows its jobs)
+                                      # `quit` ends it, and its jobs go back at once
+
 # Bury a job this connection reserved
 bury <id> <pri> [reason=<name>]\r\n   # BURIED | NOT_FOUND. reason (tuber 0.31.0) is one word,
                                       # e.g. Net::ReadTimeout; on BAD_FORMAT, send it without
