@@ -99,11 +99,14 @@ const EXT_DISCONNECTS: u8 = 3;
 const EXT_LOSS_STREAK: u8 = 4;
 const EXT_BURY_REASON: u8 = 5;
 const EXT_SESSION: u8 = 6;
+/// One for each group after the job's first.
+const EXT_JOINED_GROUP: u8 = 7;
 
 // And a StateChange's, numbered separately
 const STATE_CHANGE_EXT_BURIED_AT: u8 = 1;
 const STATE_CHANGE_EXT_BURY_REASON: u8 = 2;
 const STATE_CHANGE_EXT_SESSION: u8 = 3;
+const STATE_CHANGE_EXT_JOINED_GROUP: u8 = 4;
 
 /// Size of an id-mark record: type(1) + high_water(8) + payload_len(4) + crc(4).
 #[cfg(test)]
@@ -536,6 +539,9 @@ pub struct StateChange {
     /// For a change to reserved, the session it's reserved in (v10+), if any:
     /// a replay keeps such a job reserved, and puts back any other.
     pub session: Option<SessionId>,
+    /// The group a duplicate put added the job to (v10+), if that's what
+    /// changed it or came with it ([`JobExt::join`]).
+    pub joined_group: Option<Box<str>>,
 }
 
 #[derive(Debug)]
@@ -917,7 +923,7 @@ pub fn serialize_full_job(job: &Job) -> Vec<u8> {
 
     // group, after_group
     write_option_string(payload, job.group().map(String::as_str));
-    write_option_string(payload, job.after_group().map(String::as_str));
+    write_option_string(payload, job.after_group());
 
     // concurrency_key + limit
     write_option_string(payload, job.concurrency_key().map(|(k, _)| k.as_str()));
@@ -973,6 +979,9 @@ pub fn serialize_full_job(job: &Job) -> Vec<u8> {
     {
         p.ext_field(EXT_SESSION, session.as_bytes());
     }
+    for group in job.joined_groups() {
+        p.ext_field(EXT_JOINED_GROUP, group.as_bytes());
+    }
 
     p.frame(RECORD_TYPE_FULL_JOB, job.id)
 }
@@ -999,6 +1008,9 @@ pub fn serialize_state_change(change: &StateChange) -> Vec<u8> {
     }
     if let Some(session) = &change.session {
         p.ext_field(STATE_CHANGE_EXT_SESSION, session.as_bytes());
+    }
+    if let Some(group) = &change.joined_group {
+        p.ext_field(STATE_CHANGE_EXT_JOINED_GROUP, group.as_bytes());
     }
     p.frame(RECORD_TYPE_STATE_CHANGE, change.job_id)
 }
@@ -1289,10 +1301,11 @@ pub fn estimate_full_job_size_raw(
     let variable = tube_name.len()
         + tags.idempotency_key.as_ref().map_or(0, |(key, _)| key.len())
         + tags.group.as_ref().map_or(0, String::len)
-        + tags.after_group.as_ref().map_or(0, String::len)
+        + tags.after_group.as_ref().map_or(0, |group| group.len())
         + tags.concurrency_key.as_ref().map_or(0, |(key, _)| key.len())
         // an extension field: id(1) + len(2) + key
-        + tags.rate_key.as_ref().map_or(0, |key| 3 + key.len());
+        + tags.rate_key.as_ref().map_or(0, |key| 3 + key.len())
+        + tags.joined_groups().map(|group| 3 + group.len()).sum::<usize>();
     fixed + variable + body_section_bytes(body_len, body_external)
 }
 
@@ -1582,6 +1595,7 @@ fn deserialize_full_job(data: &[u8], version: u32) -> Result<(WalRecord, usize),
     let mut disconnect_ct = 0;
     let mut loss_streak = 0;
     let mut session = None;
+    let mut joined: Vec<&str> = Vec::new();
     if version >= WAL_VERSION_EXT_FIELDS {
         let mut ext = PayloadReader(&payload[off..]);
         while let Some((id, value)) = ext.ext_field()? {
@@ -1592,6 +1606,9 @@ fn deserialize_full_job(data: &[u8], version: u32) -> Result<(WalRecord, usize),
                 EXT_DISCONNECTS => disconnect_ct = u32::from_le_bytes(ext_bytes(value)?),
                 EXT_LOSS_STREAK => loss_streak = u32::from_le_bytes(ext_bytes(value)?),
                 EXT_SESSION => session = Some(ext_session(value)?),
+                EXT_JOINED_GROUP => {
+                    joined.push(std::str::from_utf8(value).map_err(|_| WalError::InvalidData)?);
+                }
                 _ => {}
             }
         }
@@ -1665,10 +1682,14 @@ fn deserialize_full_job(data: &[u8], version: u32) -> Result<(WalRecord, usize),
     job.set_ext(crate::job::JobExt {
         idempotency_key,
         group,
-        after_group,
+        after_group: after_group.map(Into::into),
         concurrency_key,
         rate_key,
+        joined: None,
     });
+    for group in joined {
+        job.ext_mut().join(group);
+    }
     job.reserver_id = None;
     // The record doesn't say when the job became ready. One never delayed,
     // held or reserved has been since its put. Any other counts from now.
@@ -1734,11 +1755,13 @@ fn deserialize_state_change(data: &[u8], version: u32) -> Result<(WalRecord, usi
     let mut buried_at = 0;
     let mut bury_reason = None;
     let mut session = None;
+    let mut joined_group = None;
     while let Some((id, value)) = r.ext_field()? {
         match id {
             STATE_CHANGE_EXT_BURIED_AT => buried_at = u64::from_le_bytes(ext_bytes(value)?),
             STATE_CHANGE_EXT_BURY_REASON => bury_reason = Some(ext_str(value)?),
             STATE_CHANGE_EXT_SESSION => session = Some(ext_session(value)?),
+            STATE_CHANGE_EXT_JOINED_GROUP => joined_group = Some(ext_str(value)?),
             // As in a `FullJob`, one it doesn't know is skipped.
             _ => {}
         }
@@ -1756,6 +1779,7 @@ fn deserialize_state_change(data: &[u8], version: u32) -> Result<(WalRecord, usi
             buried_at,
             bury_reason,
             session,
+            joined_group,
         }),
         total_len,
     ))
@@ -2703,32 +2727,38 @@ impl Wal {
         expiry_epoch_secs: u64,
         reason: StateChangeReason,
     ) -> io::Result<()> {
-        // Stamp the wall-clock instant of this change so a delayed replay can
-        // subtract the elapsed time (v7). For a release/kick-to-delayed, this
-        // is when the delay started; for other changes it is simply unused.
-        let change_epoch_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let bury = match new_state {
-            Some(JobState::Buried) => job.bury.as_deref(),
-            _ => None,
-        };
-        let session = match new_state {
-            Some(JobState::Reserved) => job.session.as_deref().copied(),
-            _ => None,
-        };
         let change = StateChange {
-            job_id: job.id,
             new_state,
             new_priority,
             new_delay_nanos: new_delay.as_nanos().min(u64::MAX as u128) as u64,
             expiry_epoch_secs,
             reason,
-            change_epoch_secs,
-            buried_at: bury.map_or(0, |b| b.at),
-            bury_reason: bury.and_then(|b| b.reason.clone()),
-            session,
+            ..StateChange::default()
+        };
+        self.write_change(job, change)
+    }
+
+    /// Journal `change` to `job`, whose id, time, bury and session are
+    /// filled in here.
+    pub fn write_change(&mut self, job: &mut Job, mut change: StateChange) -> io::Result<()> {
+        // Stamp the wall-clock instant of this change so a delayed replay can
+        // subtract the elapsed time (v7). For a release/kick-to-delayed, this
+        // is when the delay started; for other changes it is simply unused.
+        change.change_epoch_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let new_state = change.new_state;
+        let bury = match new_state {
+            Some(JobState::Buried) => job.bury.as_deref(),
+            _ => None,
+        };
+        change.job_id = job.id;
+        change.buried_at = bury.map_or(0, |b| b.at);
+        change.bury_reason = bury.and_then(|b| b.reason.clone());
+        change.session = match new_state {
+            Some(JobState::Reserved) => job.session.as_deref().copied(),
+            _ => None,
         };
         self.append(
             &serialize_state_change(&change),
@@ -3370,6 +3400,7 @@ impl Wal {
                                 buried_at: saved_buried_at,
                                 bury_reason,
                                 session,
+                                joined_group,
                             }) => {
                                 if job_id > max_id {
                                     max_id = job_id;
@@ -3476,6 +3507,9 @@ impl Wal {
                                                 job.deadline_at = None;
                                             }
                                             job.reserver_id = None;
+                                            if let Some(group) = &joined_group {
+                                                job.ext_mut().join(group);
+                                            }
 
                                             job.count_change(replay_state, reason);
                                             // An upgrade mustn't bury a job for
@@ -3808,6 +3842,12 @@ impl Wal {
     #[cfg(test)]
     pub fn inject_io_failure(&mut self) {
         self.inject_io_failure_after(0);
+    }
+
+    /// Test-only: how many records this has written.
+    #[cfg(test)]
+    pub fn ops_written(&self) -> u64 {
+        self.ops_written
     }
 
     /// Test-only: let `ops` more writes and syncs through (those that do
@@ -4221,6 +4261,7 @@ mod tests {
             buried_at,
             bury_reason,
             session,
+            joined_group,
         }) = rec
         {
             assert_eq!(session, None);
@@ -4233,8 +4274,41 @@ mod tests {
             assert_eq!(change_epoch_secs, 1_700_000_000);
             assert_eq!(buried_at, 1_700_000_000_123_456_789);
             assert_eq!(bury_reason.as_deref(), Some("Net::ReadTimeout"));
+            assert_eq!(joined_group, None);
         } else {
             panic!("expected StateChange");
+        }
+    }
+
+    /// The groups a job joined, in both records that say so. Their fields'
+    /// numbers are for good.
+    #[test]
+    fn a_job_is_read_back_with_the_groups_it_joined() {
+        let change = StateChange {
+            job_id: 99,
+            new_state: Some(JobState::Ready),
+            joined_group: Some("batch-2".into()),
+            ..StateChange::default()
+        };
+        let record = serialize_state_change(&change);
+        assert_eq!(record.len(), STATE_CHANGE_RECORD_SIZE + 3 + 7);
+        assert_eq!(record[STATE_CHANGE_RECORD_SIZE - 4], 4);
+        match deserialize_record(&record, WAL_VERSION).unwrap().0 {
+            WalRecord::StateChange(read) => assert_eq!(read, change),
+            other => panic!("expected a StateChange, got {other:?}"),
+        }
+
+        let mut job = make_test_job(9, b"x");
+        job.ext_mut().join("batch-1");
+        let plain = serialize_full_job(&job);
+        job.ext_mut().join("batch-2");
+        job.ext_mut().join("batch-3");
+        let record = serialize_full_job(&job);
+        let fields = [&[7, 7, 0][..], b"batch-2", &[7, 7, 0], b"batch-3"].concat();
+        assert!(record[plain.len() - 4..].starts_with(&fields));
+        match deserialize_record(&record, WAL_VERSION).unwrap().0 {
+            WalRecord::FullJob(read) => assert_eq!(read.ext, job.ext),
+            other => panic!("expected a FullJob, got {other:?}"),
         }
     }
 
@@ -4380,7 +4454,11 @@ mod tests {
             after_group: Some("batch-6".into()),
             concurrency_key: Some(("customer-42".into(), 2)),
             rate_key: Some("shopify".into()),
+            joined: None,
         });
+        assert_eq!(estimate_full_job_size(&job), serialize_full_job(&job).len());
+        job.ext_mut().join("batch-8");
+        job.ext_mut().join("batch-19");
         assert_eq!(estimate_full_job_size(&job), serialize_full_job(&job).len());
     }
 
