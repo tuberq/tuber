@@ -1936,6 +1936,8 @@ impl ServerState {
                     Some(deadline) if state == JobState::Delayed => {
                         deadline.saturating_duration_since(Instant::now())
                     }
+                    // Its delay is up, and only its `aft:` group holds it.
+                    None if state == JobState::Delayed => Duration::ZERO,
                     _ => existing_job.delay,
                 };
                 existing_job.priority = pri;

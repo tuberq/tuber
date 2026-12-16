@@ -2608,6 +2608,33 @@ fn the_groups_a_job_joined_survive_a_restart_and_a_compaction() {
 }
 
 #[test]
+fn a_restart_doesnt_delay_a_held_job_again_for_its_duplicate() {
+    for duplicate in [
+        "put 5 0 60 1 idp:k grp:g2",
+        // One that only raises the priority.
+        "put 4 0 60 1 idp:k grp:g1",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = reopen(dir.path());
+        let c = register(&mut s);
+        let first = put_new(&mut s, c, "put 5 0 60 1 grp:x");
+        let id = put_new(&mut s, c, "put 5 600 60 1 idp:k grp:g1 aft:x");
+        make_ready(&mut s, id);
+        assert_eq!(s.jobs[&id].deadline_at, None, "its group holds it");
+        say(&mut s, c, duplicate);
+        assert!(s.sync_wal());
+        drop(s);
+
+        let mut s = reopen(dir.path());
+        let c = register(&mut s);
+        s.tick();
+        assert_eq!(s.jobs[&id].deadline_at, None, "{duplicate}");
+        say(&mut s, c, &format!("delete {first}"));
+        assert_eq!(s.jobs[&id].state, JobState::Ready, "{duplicate}");
+    }
+}
+
+#[test]
 fn only_a_duplicate_with_a_new_group_is_journalled() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = reopen(dir.path());
