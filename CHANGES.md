@@ -4,6 +4,8 @@
 
 **Delete one job another worker has reserved: `cancel <id>`** ([#64](https://github.com/tuberq/tuber/issues/64)). `delete` from another connection is `NOT_FOUND`, and `flush-tube` takes the whole tube, so the way to get rid of one stuck job was to find its worker, kill it and wait for the TTR. That can be hours if the worker touches its job on a timer, or kept it in a session, and other jobs wait behind its `con:` and `idp:` keys meanwhile. `cancel` deletes a job in any state. It starts no `idp:` cooldown, since the work wasn't finished, and `stats` counts it in `cmd-cancel`. It doesn't stop the worker, which finds out when it next touches or deletes the job, so another job with the same `con:` key can start beside it. Older tubers answer `UNKNOWN_COMMAND`. [More](docs/protocol.md#cancel-idrn).
 
+**A kicked job gets its retries back: `releases-since-kick`** ([#56](https://github.com/tuberq/tuber/issues/56)). A worker that buries a job after so many tries counts them with `releases`, which a kick doesn't reset. So a job buried for using up its tries, then kicked once the bug was fixed, was buried again the first time it failed. The new count goes back to 0 at each kick, of a delayed job too. It's in `stats-job`, `list-jobs`, `list-reserved` and, with `reserve-meta on`, on `RESERVED` lines; `releases` is unchanged. Tuber doesn't bury a job for it. With `-b` a restart keeps it, and the WAL format is still v10: 0.33.0 started on this one's WAL loses no jobs, but can forget a kicked job's count, which then starts from 0. [More](docs/protocol.md#giving-up-on-a-job).
+
 ## v0.33.0
 
 **Upgrading from 0.32.0: check puts with both `idp:` and `grp:`.** A duplicate now adds its group to the job (below), so:

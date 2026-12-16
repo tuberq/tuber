@@ -604,7 +604,7 @@ async fn test_reserve_meta() {
     c.mustsend("reserve\r\n").await;
     c.ckresp(
         "RESERVED 1 5 tube=fetch pri=100 delay=0 ttr=120 age=0 time-ready=0 reserves=1 timeouts=0 \
-         disconnects=0 loss-streak=0 releases=0 buries=0 kicks=0 group=import\r\n",
+         disconnects=0 loss-streak=0 releases=0 buries=0 kicks=0 releases-since-kick=0 group=import\r\n",
     )
     .await;
     c.ckresp("hello\r\n").await;
@@ -630,7 +630,7 @@ async fn test_reserve_meta_on_reserve_batch() {
     for (id, body) in [(1, "a"), (2, "b")] {
         c.ckresp(&format!(
             "RESERVED {id} 1 tube=default pri=0 delay=0 ttr=60 age=0 time-ready=0 reserves=1 timeouts=0 \
-             disconnects=0 loss-streak=0 releases=0 buries=0 kicks=0\r\n"
+             disconnects=0 loss-streak=0 releases=0 buries=0 kicks=0 releases-since-kick=0\r\n"
         ))
         .await;
         c.ckresp(&format!("{body}\r\n")).await;

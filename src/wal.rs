@@ -102,6 +102,7 @@ const EXT_SESSION: u8 = 6;
 /// One for each group after the job's first.
 const EXT_JOINED_GROUP: u8 = 7;
 const EXT_IDP_UNTIL_RESERVED: u8 = 8;
+const EXT_RELEASES_SINCE_KICK: u8 = 9;
 
 // And a StateChange's, numbered separately
 const STATE_CHANGE_EXT_BURIED_AT: u8 = 1;
@@ -986,8 +987,20 @@ pub fn serialize_full_job(job: &Job) -> Vec<u8> {
     if let Some((_, HeldUntil::Reserved)) = job.idempotency_key() {
         p.ext_field(EXT_IDP_UNTIL_RESERVED, &[]);
     }
+    if job.releases_since_kick != unsaid_releases_since_kick(job.release_ct, job.kick_ct) {
+        let count = job.releases_since_kick.to_le_bytes();
+        p.ext_field(EXT_RELEASES_SINCE_KICK, &count);
+    }
 
     p.frame(RECORD_TYPE_FULL_JOB, job.id)
+}
+
+/// What a FullJob without the field has for `Job::releases_since_kick`: every
+/// release, if the job was never kicked, and otherwise none. A tuber up to
+/// 0.33.0 writes no field for a kicked job that was released since, as it
+/// doesn't count them, so that job gets its tries again.
+fn unsaid_releases_since_kick(releases: u32, kicks: u32) -> u32 {
+    if kicks == 0 { releases } else { 0 }
 }
 
 pub fn serialize_state_change(change: &StateChange) -> Vec<u8> {
@@ -1602,6 +1615,7 @@ fn deserialize_full_job(data: &[u8], version: u32) -> Result<(WalRecord, usize),
     let mut bury_reason = None;
     let mut disconnect_ct = 0;
     let mut loss_streak = 0;
+    let mut releases_since_kick = unsaid_releases_since_kick(release_ct, kick_ct);
     let mut session = None;
     let mut joined: Vec<&str> = Vec::new();
     if version >= WAL_VERSION_EXT_FIELDS {
@@ -1613,6 +1627,9 @@ fn deserialize_full_job(data: &[u8], version: u32) -> Result<(WalRecord, usize),
                 EXT_BURIED_AT => buried_at = u64::from_le_bytes(ext_bytes(value)?),
                 EXT_DISCONNECTS => disconnect_ct = u32::from_le_bytes(ext_bytes(value)?),
                 EXT_LOSS_STREAK => loss_streak = u32::from_le_bytes(ext_bytes(value)?),
+                EXT_RELEASES_SINCE_KICK => {
+                    releases_since_kick = u32::from_le_bytes(ext_bytes(value)?);
+                }
                 EXT_SESSION => session = Some(ext_session(value)?),
                 EXT_IDP_UNTIL_RESERVED => {
                     if let Some((_, until)) = &mut idempotency_key {
@@ -1690,6 +1707,7 @@ fn deserialize_full_job(data: &[u8], version: u32) -> Result<(WalRecord, usize),
     job.release_ct = release_ct;
     job.bury_ct = bury_ct;
     job.kick_ct = kick_ct;
+    job.releases_since_kick = releases_since_kick;
     // set_ext skips the allocation when every key is None — the common
     // case, and the one that matters at replay scale.
     job.set_ext(crate::job::JobExt {
@@ -4533,6 +4551,29 @@ mod tests {
             WalRecord::FullJob(read) => assert_eq!(read.ext, job.ext),
             other => panic!("expected a FullJob, got {other:?}"),
         }
+    }
+
+    /// The field is written only where a reader would have it wrong without:
+    /// for a job released since a kick. Its number is for good.
+    #[test]
+    fn releases_since_a_kick_are_written_only_if_they_must_be() {
+        let mut job = make_test_job(9, b"x");
+        let read = |record: &[u8]| match deserialize_record(record, WAL_VERSION).unwrap().0 {
+            WalRecord::FullJob(job) => job.releases_since_kick,
+            other => panic!("expected a FullJob, got {other:?}"),
+        };
+        (job.release_ct, job.kick_ct) = (5, 1);
+        let plain = serialize_full_job(&job);
+        assert_eq!(read(&plain), 0);
+        job.releases_since_kick = 3;
+        let record = serialize_full_job(&job);
+        assert_eq!(record, with_fields(&plain, &[9, 4, 0, 3, 0, 0, 0]));
+        assert_eq!(read(&record), 3);
+
+        (job.kick_ct, job.releases_since_kick) = (0, 5);
+        let record = serialize_full_job(&job);
+        assert_eq!(record.len(), plain.len());
+        assert_eq!(read(&record), 5);
     }
 
     fn a_state_change() -> Vec<u8> {

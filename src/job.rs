@@ -367,6 +367,11 @@ pub struct Job {
     /// job, or it was kicked. Enough of them bury it (`LossPolicy`).
     pub loss_streak: u32,
     pub release_ct: u32,
+    /// Releases since the job's last kick, or since its put without one. A
+    /// worker that buries a job after so many releases goes by this one, so
+    /// that a kick gives the job its tries again (#56). Tuber doesn't act on
+    /// it: a release can also mean "not now".
+    pub releases_since_kick: u32,
     pub bury_ct: u32,
     pub kick_ct: u32,
 
@@ -393,9 +398,15 @@ impl Job {
         match reason {
             StateChangeReason::None => {}
             StateChangeReason::Reserve => self.reserve_ct += 1,
-            StateChangeReason::Release => self.release_ct += 1,
+            StateChangeReason::Release => {
+                self.release_ct += 1;
+                self.releases_since_kick += 1;
+            }
             StateChangeReason::Bury => self.bury_ct += 1,
-            StateChangeReason::Kick => self.kick_ct += 1,
+            StateChangeReason::Kick => {
+                self.kick_ct += 1;
+                self.releases_since_kick = 0;
+            }
             StateChangeReason::Timeout => self.timeout_ct += 1,
             StateChangeReason::Disconnect => self.disconnect_ct += 1,
         }
@@ -457,6 +468,7 @@ impl Job {
             disconnect_ct: 0,
             loss_streak: 0,
             release_ct: 0,
+            releases_since_kick: 0,
             bury_ct: 0,
             kick_ct: 0,
             wal_file_seq: None,
@@ -517,7 +529,7 @@ impl Job {
         let _ = write!(
             meta,
             "tube={} pri={} delay={} ttr={} age={} {times} reserves={} timeouts={} disconnects={} \
-             loss-streak={} releases={} buries={} kicks={}",
+             loss-streak={} releases={} buries={} kicks={} releases-since-kick={}",
             self.tube_name,
             self.priority,
             self.delay.as_secs(),
@@ -530,6 +542,7 @@ impl Job {
             self.release_ct,
             self.bury_ct,
             self.kick_ct,
+            self.releases_since_kick,
         );
         if let Some((key, until)) = self.idempotency_key() {
             let _ = write!(

@@ -83,7 +83,7 @@ pub(super) fn view(s: &ServerState) -> View {
             Item::Job(*id),
             format!(
                 "{} {state} pri={} body={body:?} reserves={} losses={} releases={} buries={} kicks={} \
-                 reason={:?} idp={:?} groups={:?}",
+                 since-kick={} reason={:?} idp={:?} groups={:?}",
                 job.tube_name,
                 job.priority,
                 job.reserve_ct,
@@ -91,6 +91,7 @@ pub(super) fn view(s: &ServerState) -> View {
                 job.release_ct,
                 job.bury_ct,
                 job.kick_ct,
+                job.releases_since_kick,
                 job.bury_reason(),
                 job.idempotency_key(),
                 job.groups().collect::<Vec<_>>(),

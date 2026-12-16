@@ -3857,6 +3857,7 @@ impl ServerState {
              releases: {}\n\
              buries: {}\n\
              kicks: {}\n\
+             releases-since-kick: {}\n\
              idempotency-key: {}\n\
              idempotency-ttl: {}\n\
              idempotency-until: {}\n\
@@ -3891,6 +3892,7 @@ impl ServerState {
             job.release_ct,
             job.bury_ct,
             job.kick_ct,
+            job.releases_since_kick,
             Quoted(job.idempotency_key().map(|(k, _)| k.as_str()).unwrap_or("")),
             job.idempotency_key()
                 .map_or(0, |(_, until)| until.cooldown()),
