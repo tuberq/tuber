@@ -1,6 +1,6 @@
 # Changes
 
-## Unreleased
+## v0.32.0
 
 **Upgrading from 0.31.0: a buried job with an `idp:` key is now tried again by the next put of that key** (below). Check for:
 
@@ -18,6 +18,8 @@ The WAL and TOAST formats are unchanged.
 With `--max-job-size` over 16 MiB, `max-put-batch-bytes` is 256 bytes larger, to fit the longer line.
 
 **Kick a lot of buried jobs a few at a time: `kick-buried <tube> <count> before=<time>`.** A job that fails again is buried again behind the rest, so kicking 100 at a time, over and over, came round to the same jobs and never ran out. With `before=`, set to when you started, only the jobs that were buried by then are kicked, and `KICKED 0` means they've all been tried. It takes the times `list-jobs` does, and goes with `reason=`. Tuber 0.31.0 answers it `BAD_FORMAT` and kicks nothing. [More](docs/protocol.md#kick-buried-tube-count-beforetime-reasonnamern).
+
+**A start makes sure the names of its WAL and TOAST files are on disk, not only their contents.** If tuber was killed just after creating one, then started again, a power cut could take the whole file, and with it jobs it had answered `INSERTED`. It was found in a simulated crash, not on a real disk: ext4, XFS and btrfs normally save a new file's name with its first fsync.
 
 ## v0.31.0
 
