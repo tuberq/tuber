@@ -264,7 +264,6 @@ The response state tells you exactly what happened to the original job:
 | `INSERTED <id> DELAYED <pri>` | Dedup hit — priority ratcheted (applies when ready) |
 | `INSERTED <id> KICKED` | Dedup hit — original job was buried, and this put kicked it (see below) |
 | `INSERTED <id> KICKED <pri>` | Dedup hit — kicked, and priority ratcheted to `<pri>` |
-| `INSERTED <id> BURIED` | Dedup hit — original job is buried and stays so, as its body can't be read |
 | `INSERTED <id> DELETED` | Dedup hit during TTL cooldown (see below) |
 
 The state suffix only appears on dedup hits — a `put` without `idp:` always returns plain `INSERTED <id>`, keeping the response fully backwards-compatible with standard beanstalkd clients.
@@ -291,9 +290,9 @@ It's what `kick-job` does, and there is still only the one job, so work that fai
 
 - **The job's own body runs, not the new put's**, as for any duplicate, and its own TTR and tags apply (the put's `grp:` is [added to them](#a-duplicate-joins-its-group)). If the body was what was wrong, delete the job before putting the fixed one.
 - **The put's delay counts**, as nothing else says when to run the job: `put 0 60 ...` kicks it to run in 60 seconds. (Any other duplicate's delay is ignored.)
-- **A job whose body tuber can't read** (`bury-reason` is `unreadable-body`) stays buried, answered `BURIED`, since no worker could be given it. Delete it, and the next `put` queues a new one.
+- **A job whose body tuber can't read** (`bury-reason` is `unreadable-body`) takes the new put's, since there's nothing else to run it with. It's the same job otherwise, with its ID, groups, TTR and tags. This is the one put of a buried job's key that can be refused for its body, with `OUT_OF_STORAGE` for one: then the job is as it was.
 
-Up to 0.31.0 the job stayed buried, the reply was `INSERTED <id> BURIED`, and nothing was queued.
+Older tubers answer `INSERTED <id> BURIED`, leave the job buried and queue nothing: up to 0.31.0 for any buried job, and up to 0.33.0 for one whose body can't be read.
 
 #### A Duplicate Joins Its Group
 

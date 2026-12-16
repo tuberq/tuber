@@ -1998,9 +1998,11 @@ fn a_put_kicks_a_job_buried_for_its_losses_and_they_start_again() {
     assert_eq!(put_idp(&mut s, c, "k", 0), Response::InsertedDup(id, "DELAYED", None));
 }
 
+/// Kicked as it was, it would only fail a worker's reserve and be buried
+/// again. Left buried, as it was up to 0.33.0, it had every put of the key
+/// dropped until someone deleted it.
 #[test]
-fn a_put_leaves_a_buried_job_whose_body_is_gone() {
-    // Kicked, it would only fail a worker's reserve and be buried again.
+fn a_put_gives_its_body_to_a_buried_job_whose_own_is_gone() {
     let mut s = make_state();
     let c = register(&mut s);
     let Response::Inserted(id) = put_idp(&mut s, c, "k", 0) else {
@@ -2012,13 +2014,153 @@ fn a_put_leaves_a_buried_job_whose_body_is_gone() {
     assert_eq!(s.handle_command(c, reserve, None), Response::InternalError);
     assert_eq!(s.jobs[&id].bury_reason(), Some("unreadable-body"));
 
-    assert_eq!(put_idp(&mut s, c, "k", 0), Response::InsertedDup(id, "BURIED", None));
-    assert_eq!((s.jobs[&id].state, s.stats.buried_ct), (JobState::Buried, 1));
+    let kicked = Response::InsertedDup(id, "KICKED", None);
+    assert_eq!(put_idp_body(&mut s, c, "k", 0, b"new"), kicked);
+    assert_eq!((s.jobs.len(), s.stats.buried_ct, s.ready_ct), (1, 0, 1));
     assert_eq!(s.tubes["default"].stat.idp_dedups.buried, 1);
+    assert_groups_agree(&s);
+    let reserve = Command::ReserveWithTimeout { timeout: 0 };
+    match s.handle_command(c, reserve, None) {
+        Response::Reserved { body, .. } => assert_eq!(body, b"new"),
+        other => panic!("{other:?}"),
+    }
 
-    // It's the body that decides. A worker can give that reason too.
-    s.jobs.get_mut(&id).unwrap().body = body;
-    assert_eq!(put_idp(&mut s, c, "k", 0), Response::InsertedDup(id, "KICKED", None));
+    // It's the body that decides. A worker can give that reason too, and the
+    // job keeps a body that can be read.
+    set_body(&mut s, id, body.clone());
+    say(&mut s, c, &format!("bury {id} 0 reason=unreadable-body"));
+    assert_eq!(put_idp_body(&mut s, c, "k", 0, b"newer"), kicked);
+    assert_eq!(s.jobs[&id].body.as_inline_bytes(), body.as_inline_bytes());
+}
+
+/// Put `body` with `tags` into the default tube.
+fn put_with(s: &mut ServerState, c: u64, tags: &str, body: &[u8]) -> Response {
+    let line = format!("put 0 0 60 {} {tags}", body.len());
+    let cmd = protocol::parse_line(line.as_bytes()).unwrap();
+    s.handle_command(c, cmd, Some(body.to_vec()))
+}
+
+/// Put a job with `tags` whose body goes to TOAST, damage it there, and have
+/// a reserve find out and bury the job. It must be the only one ready.
+fn bury_unreadable(s: &mut ServerState, dir: &std::path::Path, c: u64, tags: &str) -> u64 {
+    let body = [b'a'; 300];
+    let Response::Inserted(id) = put_with(s, c, tags, &body) else {
+        panic!("not inserted")
+    };
+    assert!(s.sync_wal());
+    let mut damaged = false;
+    for segment in std::fs::read_dir(dir.join("toast")).unwrap() {
+        let path = segment.unwrap().path();
+        let mut bytes = std::fs::read(&path).unwrap();
+        if let Some(at) = bytes.windows(body.len()).position(|w| w == body) {
+            bytes[at] = b'!';
+            // In place, as the store holds the file open.
+            let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            std::io::Write::write_all(&mut file, &bytes).unwrap();
+            damaged = true;
+        }
+    }
+    assert!(damaged, "the body isn't in TOAST");
+    let reserve = Command::ReserveWithTimeout { timeout: 0 };
+    assert_eq!(s.handle_command(c, reserve, None), Response::InternalError);
+    assert_eq!(s.jobs[&id].bury_reason(), Some("unreadable-body"));
+    id
+}
+
+/// The whole of it on a real store, with bodies small enough to stay with the
+/// job and large enough not to: the new one is there after a restart, and the
+/// old one's room is given back.
+#[test]
+fn a_body_a_put_replaced_survives_a_restart() {
+    for body in [&b"small"[..], &[b'b'; 400]] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = reopen(dir.path());
+        let c = register(&mut s);
+        let id = bury_unreadable(&mut s, dir.path(), c, "idp:k grp:one");
+        let old = toast_body(&s, id);
+
+        let kicked = Response::InsertedDup(id, "KICKED", None);
+        assert_eq!(put_with(&mut s, c, "idp:k grp:two", body), kicked);
+        assert_groups_agree(&s);
+        let bs = Arc::clone(s.body_store.as_ref().unwrap());
+        assert!(bs.contains_body(old), "freed before the new one was synced");
+        assert!(s.sync_wal());
+        assert!(!bs.contains_body(old));
+        drop((s, bs));
+
+        let mut s = reopen(dir.path());
+        assert_groups_agree(&s);
+        assert_eq!(s.stats.recovered_missing_bodies, 0);
+        assert_eq!(groups_of(&s, id), ["one", "two"]);
+        let c = register(&mut s);
+        match s.handle_command(c, Command::ReserveWithTimeout { timeout: 0 }, None) {
+            Response::Reserved {
+                id: got,
+                body: read,
+                ..
+            } => assert_eq!((got, &read[..]), (id, body)),
+            other => panic!("{other:?}"),
+        }
+        let running = Response::InsertedDup(id, "RESERVED", None);
+        assert_eq!(put_with(&mut s, c, "idp:k", b"x"), running);
+    }
+}
+
+/// The body and the kick are two records. With only the first, the job is
+/// still buried, and the next put finds a body it can kick it with.
+#[test]
+fn a_crash_between_a_new_body_and_its_kick_loses_neither_job_nor_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = reopen(dir.path());
+    let c = register(&mut s);
+    let id = bury_unreadable(&mut s, dir.path(), c, "idp:k grp:g");
+    assert_eq!(s.replace_body(id, Some(vec![b'b'; 400]), None), None);
+    drop(s);
+
+    let mut s = reopen(dir.path());
+    assert_eq!((s.jobs.len(), s.jobs[&id].state), (1, JobState::Buried));
+    assert_eq!(group_counts(&s, "g"), (1, 1));
+    let c = register(&mut s);
+    let kicked = Response::InsertedDup(id, "KICKED", None);
+    assert_eq!(put_with(&mut s, c, "idp:k", b"x"), kicked);
+    assert_eq!(s.fetch_body(&s.jobs[&id]).unwrap(), [b'b'; 400]);
+}
+
+/// A put whose body can't be taken is refused as a new job's is, and the job
+/// stays as it was, in no more groups.
+#[test]
+fn a_put_that_cant_replace_a_body_changes_nothing() {
+    for why in ["storage", "toast", "wal"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = reopen(dir.path());
+        let c = register(&mut s);
+        let id = bury_unreadable(&mut s, dir.path(), c, "idp:k grp:one");
+        let old = toast_body(&s, id);
+        let refusal = match why {
+            "storage" => {
+                s.max_storage_bytes = Some(1);
+                Response::OutOfStorage
+            }
+            "toast" => {
+                let bs = s.body_store.as_ref().unwrap();
+                bs.inject_faults(crate::body_store::Faults {
+                    writes: true,
+                    ..Default::default()
+                });
+                Response::InternalError
+            }
+            _ => {
+                s.wal_failed = true;
+                Response::InternalError
+            }
+        };
+        let resp = put_with(&mut s, c, "idp:k grp:two", &[b'b'; 400]);
+        assert_eq!(resp, refusal, "{why}");
+        assert_eq!(s.jobs[&id].state, JobState::Buried, "{why}");
+        assert_eq!(toast_body(&s, id), old, "{why}");
+        assert_eq!(groups_of(&s, id), ["one"], "{why}");
+        assert_groups_agree(&s);
+    }
 }
 
 #[test]
@@ -2199,8 +2341,9 @@ fn a_job_is_joined_whatever_its_state() {
 }
 
 #[test]
-fn a_buried_job_that_cant_be_kicked_holds_the_group_it_joins() {
-    // Its body can't be read, so the put leaves it buried (#66).
+fn a_job_given_a_puts_body_is_waited_for_by_both_groups() {
+    // Its own can't be read (#66). Had the put added a job of its own and
+    // deleted this one, g1 would have been done without its work.
     let mut s = make_state();
     let c = register(&mut s);
     let id = put_new(&mut s, c, "put 5 0 60 1 idp:k grp:g1");
@@ -2211,14 +2354,18 @@ fn a_buried_job_that_cant_be_kicked_holds_the_group_it_joins() {
     s.insert_job(id, job);
     assert_eq!(
         say(&mut s, c, "put 5 0 60 1 idp:k grp:g2"),
-        Response::InsertedDup(id, "BURIED", None)
+        Response::InsertedDup(id, "KICKED", None)
     );
-    assert_eq!(group_counts(&s, "g2"), (1, 1));
     assert_groups_agree(&s);
-    let after = put_new(&mut s, c, "put 9 0 60 1 aft:g2");
-    assert_eq!(s.jobs[&after].state, JobState::Delayed);
-    say(&mut s, c, "flush-buried default");
-    assert_eq!(s.jobs[&after].state, JobState::Ready);
+    let after = ["g1", "g2"].map(|g| put_new(&mut s, c, &format!("put 9 0 60 1 aft:{g}")));
+    for id in after {
+        assert_eq!(s.jobs[&id].state, JobState::Delayed);
+    }
+    assert_eq!(reserve_now(&mut s, c), Some(id));
+    say(&mut s, c, &format!("delete {id}"));
+    for id in after {
+        assert_eq!(s.jobs[&id].state, JobState::Ready);
+    }
     assert_groups_agree(&s);
 }
 
@@ -2308,7 +2455,7 @@ fn a_released_aft_job_that_is_kicked_with_a_delay_can_join_what_its_group_waits_
         (s.jobs[&id].state, s.jobs[&id].reserve_ct),
         (JobState::Buried, 0)
     );
-    s.jobs.get_mut(&id).unwrap().body = body;
+    set_body(&mut s, id, body);
 
     let in_w = put_new(&mut s, c, "put 5 0 60 1 grp:w");
     let in_a = put_new(&mut s, c, "put 5 0 60 1 grp:a aft:w");
@@ -2849,17 +2996,18 @@ fn a_put_kicks_an_older_buried_job_if_the_newest_has_no_body() {
     poison_body(&mut s, 2);
     let reserve = Command::ReserveWithTimeout { timeout: 0 };
     assert_eq!(s.handle_command(c, reserve, None), Response::InternalError);
-    // A put of the key now has only a job no worker can be given.
-    let dup = |id, state| Response::InsertedDup(id, state, None);
-    assert_eq!(put_until_reserved(&mut s, c), dup(2, "BURIED"));
-
     let bury = Command::Bury {
         id: 1,
         pri: 0,
         reason: None,
     };
     assert_eq!(s.handle_command(c, bury, None), Response::Buried);
-    assert_eq!(put_until_reserved(&mut s, c), dup(1, "KICKED"));
+    // It has a body, so it needn't take the put's, as the newest would.
+    let kicked = |id| Response::InsertedDup(id, "KICKED", None);
+    assert_eq!(put_until_reserved(&mut s, c), kicked(1));
+    assert_eq!(s.jobs[&2].state, JobState::Buried);
+    s.handle_command(c, Command::Delete { id: 1 }, None);
+    assert_eq!(put_until_reserved(&mut s, c), kicked(2));
 }
 
 #[test]
@@ -4423,7 +4571,7 @@ fn a_released_aft_job_is_not_held_again_by_the_delay_of_a_put_that_kicks_it() {
     );
 
     // The disk reads again, and group a has a job by now.
-    s.jobs.get_mut(&id).unwrap().body = body;
+    set_body(&mut s, id, body);
     let member = put_tagged(&mut s, c, Some("a"), None);
     assert_eq!(
         put(&mut s, 60, Some("k"), "b", "a"),
@@ -4683,7 +4831,15 @@ fn test_waiting_ct_disconnect_clears() {
 // body_store, so fetch_body returns None and do_reserve yields INTERNAL_ERROR —
 // simulating a TOAST read failure without a real on-disk store.
 fn poison_body(s: &mut ServerState, id: u64) {
-    s.jobs.get_mut(&id).unwrap().body = BodyRef::External(BodyId(9999), None);
+    set_body(s, id, BodyRef::External(BodyId(9999), None));
+}
+
+/// Swap job `id`'s body, keeping the memory accounting right.
+fn set_body(s: &mut ServerState, id: u64, body: BodyRef) {
+    let job = s.jobs.get_mut(&id).unwrap();
+    let cost = ServerState::job_memory_cost(job);
+    job.body = body;
+    s.total_job_bytes = s.total_job_bytes - cost + ServerState::job_memory_cost(job);
 }
 
 /// A `reserve-batch` counts once as a batch, and each job it hands over
@@ -6047,7 +6203,7 @@ fn schedule_fire_records_dedups_and_buried_streak() {
     assert_eq!(st.last_result.as_deref(), Some("INSERTED 1 KICKED"));
     assert_eq!(s.tubes["jobs"].stat.idp_dedups.buried, 2, "counted on the tube too");
 
-    // One whose body is gone stays buried, which is the same failure.
+    // One whose body is gone takes the entry's, and is the same failure.
     poison_body(&mut s, 1);
     s.handle_command(c, Command::Watch { tube: "jobs".into(), weight: 1 }, None);
     let reserve = Command::ReserveWithTimeout { timeout: 0 };
@@ -6055,10 +6211,10 @@ fn schedule_fire_records_dedups_and_buried_streak() {
     s.fire_due_schedules(t + mins(4));
     let st = &s.schedules.get("app", "rollup").unwrap().stats;
     assert_eq!((st.deduped.buried, st.buried_streak), (3, 3));
-    assert_eq!(st.last_result.as_deref(), Some("INSERTED 1 BURIED"));
+    assert_eq!(st.last_result.as_deref(), Some("INSERTED 1 KICKED"));
+    assert!(s.fetch_body(&s.jobs[&1]).is_some());
 
     // Any other result ends the run.
-    s.handle_command(c, Command::KickJob { id: 1 }, None);
     s.fire_due_schedules(t + mins(5));
     let st = &s.schedules.get("app", "rollup").unwrap().stats;
     assert_eq!((st.deduped.ready, st.buried_streak), (2, 0));

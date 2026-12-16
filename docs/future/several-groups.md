@@ -52,7 +52,7 @@ as now: the first put decides how the job runs, and it may already be running.
 |---|---|
 | ready, delayed or reserved | joins it |
 | buried | kicks it, as any duplicate does (#62), and joins it |
-| buried, with a body tuber can't read | joins it. The group waits until the job is deleted, or replaced (#66), and then the new job needs all the old one's groups |
+| buried, with a body tuber can't read | joins it, and the job takes the put's body and is kicked (#66), so it's still one job in all its groups |
 | deleted, in cooldown | has nothing to join. The work is done |
 
 - **A job already in the group** is left as it is, so a plain retry costs what

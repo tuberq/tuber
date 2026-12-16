@@ -6,6 +6,8 @@
 
 **A kicked job gets its retries back: `releases-since-kick`** ([#56](https://github.com/tuberq/tuber/issues/56)). A worker that buries a job after so many tries counts them with `releases`, which a kick doesn't reset. So a job buried for using up its tries, then kicked once the bug was fixed, was buried again the first time it failed. The new count goes back to 0 at each kick, of a delayed job too. It's in `stats-job`, `list-jobs`, `list-reserved` and, with `reserve-meta on`, on `RESERVED` lines; `releases` is unchanged. Tuber doesn't bury a job for it. With `-b` a restart keeps it, and the WAL format is still v10: 0.33.0 started on this one's WAL loses no jobs, but can forget a kicked job's count, which then starts from 0. [More](docs/protocol.md#giving-up-on-a-job).
 
+**A put replaces a buried job's body if tuber can't read it** ([#66](https://github.com/tuberq/tuber/issues/66)). When the disk damages a job's body, tuber buries the job. A put of its `idp:` key couldn't kick it, as there was nothing to run, so it was answered `INSERTED <id> BURIED` and its own body was dropped, every time, until someone deleted the job. Now the job takes the put's body, and is kicked and answered `INSERTED <id> KICKED`, as any other buried job is. It keeps its ID, TTR, groups and other tags, so an `aft:` job waiting for it still waits. If the body can't be stored the put is refused, with `OUT_OF_STORAGE` for one, and the job stays as it was. Schedules do the same. No put is answered `BURIED` any more. [More](README.md#a-put-kicks-a-buried-job).
+
 ## v0.33.0
 
 **Upgrading from 0.32.0: check puts with both `idp:` and `grp:`.** A duplicate now adds its group to the job (below), so:

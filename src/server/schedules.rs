@@ -463,25 +463,9 @@ impl ServerState {
                     "schedule fire found its idempotency key's job buried, and kicked it",
                 );
             }
-            Response::InsertedDup(id, state, _) => {
-                let state = JobState::from_protocol_str(state);
-                s.deduped.count(state);
-                if state == Some(JobState::Buried) {
-                    s.buried_streak += 1;
-                    // Its body can't be read, so it can't be kicked
-                    // (`ServerState::retryable`). The 09-09 failure: the put
-                    // "succeeded", queued nothing, and will keep doing so
-                    // until that job is deleted.
-                    tracing::warn!(
-                        owner,
-                        name,
-                        job = id,
-                        streak = s.buried_streak,
-                        "schedule fire matched a buried job's idempotency key; nothing was queued",
-                    );
-                } else {
-                    s.buried_streak = 0;
-                }
+            Response::InsertedDup(_, state, _) => {
+                s.deduped.count(JobState::from_protocol_str(state));
+                s.buried_streak = 0;
             }
             _ => {
                 s.rejected += 1;

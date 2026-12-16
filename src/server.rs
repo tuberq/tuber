@@ -1918,9 +1918,10 @@ impl ServerState {
     /// The answer to a put whose `idp:` key names a job in `tube_name`, live
     /// or in cooldown: `INSERTED <id> <state>`, raising a live job's priority
     /// to `pri` if that's more urgent. A buried one is kicked, for when the
-    /// put's `delay` is up. A live one is added to the put's `group` (#68),
-    /// or if it can't be the put is refused and changes nothing. `None` if it
-    /// names none.
+    /// put's `delay` is up, and takes the put's `body` if its own can't be
+    /// read (#66). A live one is added to the put's `group` (#68). If it can't
+    /// do what it's asked the put is refused and changes nothing. `None` if
+    /// it names none.
     fn idempotent_retry(
         &mut self,
         tube_name: &str,
@@ -1928,11 +1929,11 @@ impl ServerState {
         pri: u32,
         delay: u32,
         group: Option<&str>,
+        body: &mut Option<Vec<u8>>,
     ) -> Option<Response> {
         // Idempotency dedup: if key already exists for a live job, return original ID + state.
         // If the new put has a higher priority (lower number), upgrade the existing job's priority.
         if let Some(existing_id) = self.job_for_idp_key(tube_name, key) {
-            let kick = self.retryable(existing_id);
             // A retry asks to join a group the job is in already.
             let joins = group.filter(|group| {
                 (self.jobs.get(&existing_id)).is_some_and(|j| j.groups().all(|g| g != *group))
@@ -1942,9 +1943,14 @@ impl ServerState {
             {
                 return Some(refused);
             }
-            if kick {
+            if (self.jobs.get(&existing_id)).is_some_and(|j| j.state == JobState::Buried) {
+                let replace = !self.retryable(existing_id);
+                if replace && let Some(refused) = self.replace_body(existing_id, body.take(), joins)
+                {
+                    return Some(refused);
+                }
                 let resp = self.retry_buried(existing_id, pri, delay, joins);
-                return Some(self.unless_unwritten(joins, resp));
+                return Some(self.unless_unwritten(replace || joins.is_some(), resp));
             }
             let upgraded_pri = if let Some(existing_job) = self.jobs.get_mut(&existing_id)
                 && (pri < existing_job.priority || joins.is_some())
@@ -2010,7 +2016,7 @@ impl ServerState {
                 tube.stat.idp_dedups.count(Some(state));
             }
             let resp = Response::InsertedDup(existing_id, state.as_protocol_str(), upgraded_pri);
-            return Some(self.unless_unwritten(joins, resp));
+            return Some(self.unless_unwritten(joins.is_some(), resp));
         }
 
         // Idempotency cooldown dedup: if key is in cooldown period, return original ID (job is deleted)
@@ -2035,10 +2041,10 @@ impl ServerState {
         None
     }
 
-    /// Whether a put naming job `id` by its `idp:` key should kick it: it's
-    /// buried, and a worker could be given it. One buried because its body
-    /// couldn't be read would only fail a worker's reserve and be buried
-    /// again. A worker can give that reason too, so it's the body that says.
+    /// Whether job `id` could be kicked as it is: it's buried, and a worker
+    /// could be given it. One buried because its body couldn't be read would
+    /// only fail a worker's reserve and be buried again. A worker can give
+    /// that reason too, so it's the body that says.
     fn retryable(&self, id: u64) -> bool {
         let Some(job) = self.jobs.get(&id) else {
             return false;
@@ -2129,13 +2135,98 @@ impl ServerState {
         }
     }
 
-    /// `resp`, unless the put it answers asked its job to join a group and
-    /// that couldn't be journalled: then it's as for a new job.
-    fn unless_unwritten(&self, joins: Option<&str>, resp: Response) -> Response {
-        if joins.is_some() && self.wal_failed {
+    /// `resp`, unless the put it answers gave its job something of its own
+    /// (`gave`: a group, or its body) and that couldn't be journalled: then
+    /// it's as for a new job.
+    fn unless_unwritten(&self, gave: bool, resp: Response) -> Response {
+        if gave && self.wal_failed {
             return Response::InternalError;
         }
         resp
+    }
+
+    /// Give buried job `id`, whose own body can't be read, the `body` of a put
+    /// that named it by its `idp:` key (#66), for the put to kick it. It keeps
+    /// its id, key, groups and other tags, so what waits for it goes on
+    /// waiting, and there's still one job for the key. The put's answer if it
+    /// can't: nothing is changed then, unless it's this write that fails the
+    /// WAL, which ends the server.
+    ///
+    /// The kick has a record of its own, after this one: a crash that keeps
+    /// only this leaves the job buried with a body, and the next put kicks it.
+    fn replace_body(
+        &mut self,
+        id: u64,
+        body: Option<Vec<u8>>,
+        joins: Option<&str>,
+    ) -> Option<Response> {
+        // The refusals a new job's body gets, in `add_job`'s order. Not for
+        // memory: with a body store, which an unreadable body was in, a put's
+        // body isn't counted there either.
+        if self.wal_failed {
+            return Some(Response::InternalError);
+        }
+        let Some(body) = body else {
+            return Some(Response::InternalError);
+        };
+        if self.storage_limit_exceeded(body.len() as u64) {
+            self.stats.refused_storage_ct += 1;
+            self.recent_refusals.add(self.uptime_minutes());
+            return Some(Response::OutOfStorage);
+        }
+        if let (Some(wal), Some(job)) = (&self.wal, self.jobs.get(&id)) {
+            let size = crate::wal::estimate_full_job_size_raw(
+                &job.tube_name,
+                job.ext.as_deref().unwrap_or(&JobExt::default()),
+                body.len(),
+                crate::job::should_externalize(body.len(), self.body_store.is_some()),
+            );
+            if !wal.reserve_put(size + joins.map_or(0, |group| 3 + group.len())) {
+                return Some(Response::JobTooBig);
+            }
+        }
+        let body = match self.store_body(body) {
+            Ok(body) => body,
+            Err(refused) => return Some(refused),
+        };
+
+        let job = self.jobs.get_mut(&id)?;
+        let cost = Self::job_memory_cost(job);
+        let unreadable = std::mem::replace(&mut job.body, body);
+        self.total_job_bytes = self
+            .total_job_bytes
+            .saturating_sub(cost)
+            .saturating_add(Self::job_memory_cost(job));
+        tracing::warn!(
+            "job {id} in tube '{}' has the body of a put with its idp: key, as its own can't be read",
+            job.tube_name,
+        );
+        self.wal_write_put(id);
+        if let BodyRef::External(body_id, _) = unreadable {
+            self.free_body(body_id);
+        }
+        self.wal_failed.then_some(Response::InternalError)
+    }
+
+    /// Where a job is to keep `body`: in TOAST if it's large enough to be
+    /// worth it, and there is one, and otherwise with the job. The put's
+    /// answer if TOAST can't take it.
+    fn store_body(&self, body: Vec<u8>) -> Result<BodyRef, Response> {
+        // External path is taken only for bodies too large to amortise
+        // the body-store's per-body overhead — avoids the body-store
+        // mutex hop and TOAST compaction churn for small bodies.
+        match self.body_store.as_ref() {
+            Some(bs) if crate::job::should_externalize(body.len(), true) => {
+                match bs.write_body_with_crc(&body) {
+                    Ok((body_id, crc)) => Ok(BodyRef::External(body_id, Some(crc))),
+                    Err(e) => {
+                        tracing::error!("body store write failed: {}", e);
+                        Err(Response::InternalError)
+                    }
+                }
+            }
+            _ => Ok(BodyRef::new_inline(body)),
+        }
     }
 
     /// Kick buried job `id` for a put that named it by its `idp:` key (#62).
@@ -2286,15 +2377,16 @@ impl ServerState {
         pri: u32,
         delay: u32,
         ttr: u32,
-        body: Option<Vec<u8>>,
+        mut body: Option<Vec<u8>>,
         ext: JobExt,
     ) -> Response {
         // A retry is answered before anything that refuses a new job: it
         // adds none, and a refusal would say its job wasn't queued. One that
-        // asks the job to join another group can be refused that.
+        // asks the job to join another group can be refused that, and one
+        // whose body the job needs can be refused for it.
         if let Some(key) = ext.idempotency_key.as_ref().map(|(k, _)| k.as_str())
             && let Some(dup) =
-                self.idempotent_retry(tube_name, key, pri, delay, ext.group.as_deref())
+                self.idempotent_retry(tube_name, key, pri, delay, ext.group.as_deref(), &mut body)
         {
             if let Some(conn) = producer.and_then(|id| self.conns.get_mut(&id)) {
                 conn.set_producer();
@@ -2410,20 +2502,9 @@ impl ServerState {
         let id = self.next_job_id;
         self.next_job_id += 1;
 
-        // External path is taken only for bodies too large to amortise
-        // the body-store's per-body overhead — avoids the body-store
-        // mutex hop and TOAST compaction churn for small bodies.
-        let body_ref = match self.body_store.as_ref() {
-            Some(bs) if crate::job::should_externalize(body.len(), true) => {
-                match bs.write_body_with_crc(&body) {
-                    Ok((body_id, crc)) => BodyRef::External(body_id, Some(crc)),
-                    Err(e) => {
-                        tracing::error!("body store write failed: {}", e);
-                        return Response::InternalError;
-                    }
-                }
-            }
-            _ => BodyRef::new_inline(body),
+        let body_ref = match self.store_body(body) {
+            Ok(body_ref) => body_ref,
+            Err(refused) => return refused,
         };
 
         // Share the tube's name allocation with the job — one Arc per
