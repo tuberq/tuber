@@ -193,6 +193,25 @@ $ tuber job-history 48213
 - **A cheaper first step** is an INFO line for each such event, giving job id, tube, event and connection address. Today a TTR timeout is only counted (`src/server/tick.rs`). These events are rare enough to log, the lines survive restarts in the log pipeline, and they can be grepped.
 - **The reply** is a YAML list like `list-tubes`. tuber-tui could show it beside a buried job.
 
+### `tuber cron-preview`
+
+Prints a schedule spec's next fires without a server (#15, closed when this was parked). Today you sync the spec to a server and read `stats-schedule`, which shows the next three. The cases worth seeing, such as a daylight-saving gap or repeat, an `every` with an offset, or day-of-month with day-of-week, are months away or need a clock set to a date. `Spec::parse` and `Spec::next_after` (`src/schedule/spec.rs`) are already pure functions of the spec and a time, so the work is the CLI and the output.
+
+```
+$ tuber cron-preview "0 2 * * * Australia/Melbourne" --from 2026-10-03T00:00:00Z --count 3
+2026-10-04T03:00:00+11:00
+2026-10-05T02:00:00+11:00
+2026-10-06T02:00:00+11:00
+```
+
+- **`--from`** is an RFC 3339 time, now by default. **`--count`** is how many fires, 5 by default.
+- **One fire per line**, in the spec's zone with its offset, so a gap or repeat shows. Perhaps UTC beside it.
+- **A bad spec** prints `schedule-put`'s `BAD_SCHEDULE` reason and exits non-zero.
+- **`docs/scheduler.md`**'s DST section (decision 2) would gain the command for each case.
+- **To decide:** a top-level command or `tuber schedules preview <spec>`, and whether to take a whole `schedule-put` line, to check its tags too.
+
+Parked, 2026-12-17, because nothing needs it yet: the schedules in use are `every` intervals and daily times well clear of 2 am, `tuber schedules` and `stats-schedule` show the next fires of a synced one, and a test tuber refuses a bad spec. The unit tests in `spec.rs` cover the daylight-saving rules. Worth building when someone writes a schedule near a daylight-saving change, or when more apps than our own use schedules.
+
 ### `rate:` keys
 
 Done, for the WAL v10 release. `con:` did two jobs in 0.22.0: how many run at once, and how often they start. This splits them, so a job can have a lock of its own and a shared pace: `con:order-9 rate:shopify`, with `rate-set shopify interval=500` on the server. Left to do by 1.0: take `interval` out of `con-set`. The design, and why not several `con:` keys or one general `tag:`, are in [`docs/future/rate-keys.md`](future/rate-keys.md).
