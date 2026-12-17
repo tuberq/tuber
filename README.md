@@ -1025,6 +1025,19 @@ body no shell can be given is buried too: one with a NUL byte, or longer than
 the system allows an argument (128 KiB on Linux). The job's `bury-reason` says
 which: `exit-1` and the like, `signal-9` if a signal killed the shell (a shell
 whose own child was killed exits 137, so that's `exit-137`), or `cannot-run`.
+
+The command is told which job it's running, in its environment:
+
+| Variable | |
+|---|---|
+| `TUBER_JOB_ID` | The job's id |
+| `TUBER_TUBE` | Its tube |
+| `TUBER_TTR` | Its TTR, in seconds. The worker touches the job every half of it while the command runs |
+| `TUBER_RESERVES` | How many times it has been reserved, this one included: 1 on its first try |
+
+They come on the job's `RESERVED` line ([`reserve-meta`](docs/protocol.md#reserve-meta-onoffrn)).
+From beanstalkd, or a tuber older than 0.20.0, the worker asks `stats-job` for
+each job instead. If that fails, only `TUBER_JOB_ID` is set.
 Jobs inherit the worker's stdout, so don't pipe it into something that exits early (`| head`):
 once the reader is gone, a job that prints fails on the closed pipe and is
 buried. The worker's own log lines go to stderr and are safe to pipe.

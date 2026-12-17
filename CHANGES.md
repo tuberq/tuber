@@ -8,6 +8,8 @@
 
 **A put replaces a buried job's body if tuber can't read it** ([#66](https://github.com/tuberq/tuber/issues/66)). When the disk damages a job's body, tuber buries the job. A put of its `idp:` key couldn't kick it, as there was nothing to run, so it was answered `INSERTED <id> BURIED` and its own body was dropped, every time, until someone deleted the job. Now the job takes the put's body, and is kicked and answered `INSERTED <id> KICKED`, as any other buried job is. It keeps its ID, TTR, groups and other tags, so an `aft:` job waiting for it still waits. If the body can't be stored the put is refused, with `OUT_OF_STORAGE` for one, and the job stays as it was. Schedules do the same. No put is answered `BURIED` any more. [More](README.md#a-put-kicks-a-buried-job).
 
+**`tuber work` tells the command which job it's running** ([#16](https://github.com/tuberq/tuber/issues/16)). The command was given only the job's body, so it couldn't log the job's id, or tell a first try from a retry. It now gets `TUBER_JOB_ID`, `TUBER_TUBE`, `TUBER_TTR` and `TUBER_RESERVES`, which counts this try, so it's 1 on the first. The worker also takes the TTR from the `RESERVED` line now, with `reserve-meta`, rather than sending `stats-job` for every job. It still does that against beanstalkd, or a tuber older than 0.20.0. [More](README.md#work).
+
 ## v0.33.0
 
 **Upgrading from 0.32.0: check puts with both `idp:` and `grp:`.** A duplicate now adds its group to the job (below), so:

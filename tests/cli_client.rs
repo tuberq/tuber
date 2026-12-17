@@ -131,6 +131,16 @@ impl Server {
             .unwrap()
     }
 
+    /// One field of the server's `stats`.
+    fn stat(&self, field: &str) -> u64 {
+        let body = self.stats("stats").unwrap();
+        body.lines()
+            .find_map(|l| l.strip_prefix(field)?.strip_prefix(": "))
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
     /// A stats command's reply, `None` for `NOT_FOUND`.
     fn stats(&self, cmd: &str) -> Option<String> {
         let mut conn = TcpStream::connect(self.addr()).unwrap();
@@ -683,4 +693,155 @@ fn work_keeps_working_when_its_log_pipe_closes() {
 
     assert_eq!(deleted, 1, "the worker never finished the job");
     assert_eq!(status.code(), Some(0), "101 means it panicked");
+}
+
+/// A job body that writes what `tuber work` told it about its job into `out`.
+fn tell(out: &std::path::Path) -> String {
+    format!(
+        "echo \"$TUBER_JOB_ID $TUBER_TUBE $TUBER_TTR $TUBER_RESERVES\" > '{}'",
+        out.display()
+    )
+}
+
+/// What a [`tell`] job wrote, once it has.
+fn told(out: &std::path::Path) -> String {
+    for _ in 0..100 {
+        let written = std::fs::read_to_string(out).unwrap();
+        if let Some(line) = written.strip_suffix('\n') {
+            return line.to_string();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("the job never ran");
+}
+
+#[test]
+fn work_takes_the_ttr_from_reserve_meta_and_touches_in_time() {
+    // The TTR comes on the RESERVED line, with no `stats-job` for it, and
+    // the job, which runs past it, is touched in time.
+    let server = Server::start(&[]);
+    let put = ["put", "-a", &server.addr(), "-t", "w", "--ttr", "2"];
+    run(&[&put[..], &["sleep 3"]].concat(), &[], None);
+    let mut worker = spawn(
+        &["work", "-a", &server.addr(), "-t", "w"],
+        &[],
+        None,
+        Stdio::null(),
+        Stdio::null(),
+    );
+    let finished = (0..200).any(|_| {
+        std::thread::sleep(Duration::from_millis(50));
+        server.stat("cmd-delete") == 1
+    });
+    worker.kill().unwrap();
+    worker.wait().unwrap();
+
+    assert!(finished, "the worker never finished the job");
+    assert_eq!(server.stat("job-timeouts"), 0, "it wasn't touched in time");
+    assert_eq!(server.stat("cmd-stats-job"), 0);
+}
+
+#[test]
+fn work_tells_the_command_which_job_it_runs() {
+    let server = Server::start(&[]);
+    let out = tempfile::NamedTempFile::new().unwrap();
+    let put = ["put", "-a", &server.addr(), "-t", "w", "--ttr", "30"];
+    run(&[&put[..], &[&tell(out.path())]].concat(), &[], None);
+    // Reserved and released once already, so the worker's is the second try.
+    let mut conn = TcpStream::connect(server.addr()).unwrap();
+    conn.write_all(b"watch w\r\nreserve\r\nrelease 1 0 0\r\n")
+        .unwrap();
+    let released = BufReader::new(conn)
+        .lines()
+        .map_while(Result::ok)
+        .any(|line| line == "RELEASED");
+    assert!(released);
+
+    let mut worker = spawn(
+        &["work", "-a", &server.addr(), "-t", "w"],
+        &[],
+        None,
+        Stdio::null(),
+        Stdio::null(),
+    );
+    let told = told(out.path());
+    worker.kill().unwrap();
+    worker.wait().unwrap();
+    assert_eq!(told, "1 w 30 2");
+}
+
+/// A server without `reserve-meta`, which answers it with `refusal` and
+/// `stats-job 7` with `stats_job`. It hands `tuber work` job 7, whose body
+/// is `body`, then nothing more. Returns its address and the commands it has
+/// been sent so far.
+fn without_reserve_meta(
+    refusal: &'static str,
+    stats_job: String,
+    body: String,
+) -> (String, std::sync::Arc<Mutex<Vec<String>>>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let sent = std::sync::Arc::clone(&seen);
+    std::thread::spawn(move || {
+        let (conn, _) = listener.accept().unwrap();
+        let mut out = conn.try_clone().unwrap();
+        let mut handed = false;
+        for line in BufReader::new(conn).lines().map_while(Result::ok) {
+            sent.lock().unwrap().push(line.clone());
+            let reply = match line.split(' ').next().unwrap() {
+                "watch" => "WATCHING 2".to_string(),
+                "ignore" => "WATCHING 1".to_string(),
+                "reserve-meta" => refusal.to_string(),
+                "reserve-with-timeout" if handed => continue,
+                "reserve-with-timeout" => {
+                    handed = true;
+                    format!("RESERVED 7 {}\r\n{body}", body.len())
+                }
+                "stats-job" => format!("OK {}\r\n{stats_job}", stats_job.len()),
+                "touch" => "TOUCHED".to_string(),
+                "delete" => "DELETED".to_string(),
+                _ => "UNKNOWN_COMMAND".to_string(),
+            };
+            if out.write_all(format!("{reply}\r\n").as_bytes()).is_err() {
+                break;
+            }
+        }
+    });
+    (addr, seen)
+}
+
+#[test]
+fn work_asks_stats_job_where_reserve_meta_is_refused() {
+    // An older tuber answers `UNKNOWN_COMMAND` and quotes the tube's name;
+    // beanstalkd answers `BAD_FORMAT` and doesn't.
+    for (refusal, tube) in [("UNKNOWN_COMMAND", "\"w\""), ("BAD_FORMAT", "w")] {
+        let stats_job = format!(
+            "---\nid: 7\ntube: {tube}\nstate: reserved\npri: 0\nage: 4\n\
+             delay: 0\nttr: 9\ntime-left: 8\nfile: 0\nreserves: 3\n\
+             timeouts: 0\nreleases: 2\nburies: 0\nkicks: 0\n"
+        );
+        let out = tempfile::NamedTempFile::new().unwrap();
+        let (addr, seen) = without_reserve_meta(refusal, stats_job, tell(out.path()));
+        let mut worker = spawn(
+            &["work", "-a", &addr, "-t", "w"],
+            &[],
+            None,
+            Stdio::null(),
+            Stdio::null(),
+        );
+        let told = told(out.path());
+        let deleted = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(50));
+            seen.lock().unwrap().iter().any(|c| c == "delete 7")
+        });
+        worker.kill().unwrap();
+        worker.wait().unwrap();
+
+        assert_eq!(told, "7 w 9 3", "{refusal}");
+        assert!(deleted, "{refusal}: {:?}", seen.lock().unwrap());
+        let seen = seen.lock().unwrap();
+        assert!(seen.contains(&"reserve-meta on".to_string()), "{seen:?}");
+        assert!(seen.contains(&"stats-job 7".to_string()), "{seen:?}");
+    }
 }
