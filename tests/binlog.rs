@@ -1,3 +1,5 @@
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -816,6 +818,42 @@ async fn test_binlog_put_delete_restart() {
     c2.mustsend("put 0 0 60 1\r\n").await;
     c2.mustsend("x\r\n").await;
     c2.ckresp("INSERTED 6\r\n").await;
+}
+
+/// `total-jobs-created` comes from the job-id high-water mark, which the WAL
+/// keeps: a restart keeps the count, though every job was deleted.
+#[tokio::test]
+async fn total_jobs_created_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = TestServer::start_with_wal(dir.path()).await;
+    let mut c = srv.connect().await;
+    for id in 1..=3 {
+        c.mustsend("put 0 0 60 1\r\nx\r\n").await;
+        c.ckresp(&format!("INSERTED {id}\r\n")).await;
+        c.mustsend(&format!("delete {id}\r\n")).await;
+        c.ckresp("DELETED\r\n").await;
+    }
+    c.mustsend("stats\r\n").await;
+    assert_eq!(stat(&c.read_ok_body().await, "total-jobs-created"), 3);
+    drop(c);
+    let wal_dir = srv.shutdown();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let srv = TestServer::start_with_wal(&wal_dir).await;
+    let mut c = srv.connect().await;
+    c.mustsend("stats\r\n").await;
+    let stats = c.read_ok_body().await;
+    assert_eq!(stat(&stats, "current-jobs-ready"), 0);
+    assert_eq!(stat(&stats, "total-jobs-created"), 3);
+    c.mustsend("put 0 0 60 1\r\nx\r\n").await;
+    c.ckresp("INSERTED 4\r\n").await;
+    c.mustsend("stats\r\n").await;
+    assert_eq!(stat(&c.read_ok_body().await, "total-jobs-created"), 4);
+    let metrics = common::scrape(srv.port).await;
+    assert!(
+        metrics.contains("\ntuber_jobs_created_total 4\n"),
+        "{metrics}"
+    );
 }
 
 /// Test 10: Kick survives restart

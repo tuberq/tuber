@@ -487,9 +487,16 @@ async fn gather_metrics(beanstalk_addr: &str) -> io::Result<String> {
     prom_counter(
         &mut out,
         "tuber_jobs_total",
-        "Total jobs created",
+        "Jobs put since the server started, and those it replayed",
         &stats,
         "total-jobs",
+    );
+    prom_counter(
+        &mut out,
+        "tuber_jobs_created_total",
+        "Jobs ever created; with -b a restart keeps the count",
+        &stats,
+        "total-jobs-created",
     );
     prom_counter(
         &mut out,

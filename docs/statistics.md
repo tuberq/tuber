@@ -47,7 +47,8 @@ Returns server-wide statistics in YAML format.
 | `current-jobs-held` | `aft:` jobs waiting for their group to complete. `stats-job` shows them as `delayed`, but they are in no delay queue, so `peek-delayed` and `kick` don't reach them; `stats-group` says what they wait on |
 | `current-jobs-buried` | Buried jobs |
 | `current-jobs-detached` | Reserved jobs held for a [session](protocol.md#session-idrn) with no connection, until its worker is back or their TTR runs out. Also in `current-jobs-reserved`. It jumps when a proxy or tuber restarts and falls as workers reconnect; jobs that stay in it are those of workers that died |
-| `total-jobs` | Cumulative jobs created since server start |
+| `total-jobs` | Jobs put since the server started, and the jobs it replayed from the WAL at the start |
+| `total-jobs-created` | Jobs ever created: the newest job's id, as ids go up by one and aren't reused. With `-b` the WAL keeps it, so a restart doesn't reset it, and a crash that loses the last puts forgets them too; without `-b` it counts from the start. A duplicate `idp:` put, and a put refused before its job got an id (`DRAINING`, `OUT_OF_MEMORY`, `OUT_OF_STORAGE`, `BAD_FORMAT CYCLE`), adds none. A put whose body couldn't be stored, answered `INTERNAL_ERROR`, still uses one up |
 
 ### Connections
 
@@ -515,7 +516,8 @@ how the server is.
 
 | Metric | Description |
 |---|---|
-| `tuber_jobs_total` | Total jobs created |
+| `tuber_jobs_total` | Jobs put since the server started, and those it replayed (`total-jobs`) |
+| `tuber_jobs_created_total` | Jobs ever created (`total-jobs-created`); with `-b` a restart keeps the count |
 | `tuber_puts_refused_total{limit="..."}` | Jobs refused for being out of `memory` (`--max-jobs-size`) or `storage` (`--max-storage-bytes`). Alert when it rises |
 | `tuber_job_timeouts_total` | Total TTR timeouts |
 | `tuber_job_disconnects_total` | Total jobs put back because the connection holding them closed |

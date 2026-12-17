@@ -8149,6 +8149,44 @@ fn stats_counts_reserve_meta() {
     assert!(yaml.contains("\ncmd-reserve-meta: 2\n"), "yaml:\n{yaml}");
 }
 
+/// `total-jobs-created` counts the ids handed out: one for each job a put or
+/// a batch adds, and none for a duplicate, or a put refused before its job
+/// got an id. A delete doesn't take one back.
+#[test]
+fn stats_counts_the_jobs_created() {
+    let mut s = make_state();
+    let c = register(&mut s);
+    let created = |s: &mut ServerState| -> u64 {
+        ask(s, c, "stats")
+            .lines()
+            .find_map(|l| l.strip_prefix("total-jobs-created: "))
+            .expect("no total-jobs-created")
+            .parse()
+            .unwrap()
+    };
+    assert_eq!(created(&mut s), 0);
+
+    assert_eq!(say(&mut s, c, "put 0 0 60 1"), Response::Inserted(1));
+    assert_eq!(say(&mut s, c, "put 0 0 60 1 idp:k"), Response::Inserted(2));
+    assert!(!matches!(
+        say(&mut s, c, "put 0 0 60 1 idp:k"),
+        Response::Inserted(_)
+    ));
+    let batch = vec![
+        batch_job(0, b"a", JobExt::default()),
+        batch_job(0, b"b", JobExt::default()),
+    ];
+    s.handle_command(c, put_batch(batch), None);
+    s.drain_mode = true;
+    assert_eq!(say(&mut s, c, "put 0 0 60 1"), Response::Draining);
+    s.drain_mode = false;
+    assert_eq!(say(&mut s, c, "delete 1"), Response::Deleted);
+    assert_eq!(created(&mut s), 4);
+
+    assert_eq!(say(&mut s, c, "put 0 0 60 1"), Response::Inserted(5));
+    assert_eq!(created(&mut s), 5);
+}
+
 fn con_set_cmd(key: &str, limit: Setting<u32>, interval: Setting<Duration>) -> Command {
     Command::ConSet(ConSet {
         key: key.into(),
