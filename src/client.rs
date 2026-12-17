@@ -14,7 +14,13 @@ pub struct TuberClient {
 }
 
 pub enum ReserveResult {
-    Reserved { id: u64, body: Vec<u8> },
+    /// `fields` are what `reserve-meta` put after the byte count, by key:
+    /// empty unless [`TuberClient::reserve_meta_on`] said it's on.
+    Reserved {
+        id: u64,
+        body: Vec<u8>,
+        fields: HashMap<String, String>,
+    },
     TimedOut,
     Error(String),
 }
@@ -246,6 +252,15 @@ impl TuberClient {
         Ok(PutBatchReply::Tried(replies))
     }
 
+    /// Asks for the job's stats on this connection's `RESERVED` lines:
+    /// whether the server said they're on. Any other answer, an older
+    /// tuber's `UNKNOWN_COMMAND` or beanstalkd's `BAD_FORMAT`, means they
+    /// carry none.
+    pub async fn reserve_meta_on(&mut self) -> io::Result<bool> {
+        self.send_line("reserve-meta on").await?;
+        Ok(self.read_line().await? == "RESERVE_META on")
+    }
+
     pub async fn reserve_with_timeout(&mut self, timeout: u32) -> io::Result<ReserveResult> {
         self.send_line(&format!("reserve-with-timeout {timeout}"))
             .await?;
@@ -263,10 +278,20 @@ impl TuberClient {
             let bytes: usize = parts[2]
                 .parse()
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            // Each field at its first `=`, as the protocol docs say.
+            let fields = parts[3..]
+                .iter()
+                .filter_map(|field| field.split_once('='))
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect();
             let mut buf = vec![0u8; bytes + 2]; // +2 for trailing \r\n
             self.reader.read_exact(&mut buf).await?;
             buf.truncate(bytes);
-            Ok(ReserveResult::Reserved { id, body: buf })
+            Ok(ReserveResult::Reserved {
+                id,
+                body: buf,
+                fields,
+            })
         } else if line.starts_with("TIMED_OUT") {
             Ok(ReserveResult::TimedOut)
         } else {

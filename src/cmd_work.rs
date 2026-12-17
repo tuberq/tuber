@@ -1,12 +1,12 @@
-use crate::client::{AnsweredInHttp, ReserveResult, TuberClient};
+use crate::client::{AnsweredInHttp, ReserveResult, TuberClient, parse_yaml_map};
 use std::io;
 use std::time::Duration;
 use tokio::process::Command;
 use tokio::signal;
 use tokio::sync::watch;
 
-/// Fallback time-to-run (seconds) used when the server's `stats-job` doesn't
-/// report a usable `ttr` for a reserved job. Matches beanstalkd's default.
+/// The time-to-run (seconds) a job is touched for when the server doesn't
+/// say its own. Matches beanstalkd's default.
 const DEFAULT_TTR_SECS: u32 = 60;
 /// Give up a worker after this many consecutive connect/session failures.
 const MAX_CONSECUTIVE_FAILURES: u32 = 10;
@@ -166,7 +166,8 @@ fn not_again(worker_id: usize, what: &str, e: io::Error) -> io::Error {
     )
 }
 
-/// Connect and establish the tube subscription, validating server responses.
+/// Connect and establish the tube subscription, validating server responses,
+/// and ask for each job's stats on its `RESERVED` line.
 async fn connect_session(addr: &str, tube: &str) -> io::Result<TuberClient> {
     let mut client = TuberClient::connect(addr).await?;
     if tube != "default" {
@@ -181,7 +182,45 @@ async fn connect_session(addr: &str, tube: &str) -> io::Result<TuberClient> {
             return Err(io::Error::other(format!("ignore default failed: {resp:?}")));
         }
     }
+    // A server that says no is asked `stats-job` for each job instead: see
+    // `worker_loop`.
+    client.reserve_meta_on().await?;
     Ok(client)
+}
+
+/// A reserved job, as its command is told of it. What the server didn't say
+/// is `None`.
+#[derive(Debug, PartialEq)]
+struct Job {
+    id: u64,
+    tube: Option<String>,
+    ttr: Option<u32>,
+    /// How many times it has been reserved, this time included.
+    reserves: Option<u32>,
+}
+
+impl Job {
+    /// From `field`, which looks a key up in a `RESERVED` line's fields or a
+    /// `stats-job` reply: they have the same keys.
+    fn new<'a>(id: u64, field: impl Fn(&str) -> Option<&'a str>) -> Job {
+        Job {
+            id,
+            tube: field("tube").map(str::to_string),
+            ttr: field("ttr").and_then(|v| v.parse().ok()),
+            reserves: field("reserves").and_then(|v| v.parse().ok()),
+        }
+    }
+
+    /// The variables its command is given: each is unset if the server
+    /// didn't say, rather than left as the worker's own environment has it.
+    fn env(&self) -> [(&'static str, Option<String>); 4] {
+        [
+            ("TUBER_JOB_ID", Some(self.id.to_string())),
+            ("TUBER_TUBE", self.tube.clone()),
+            ("TUBER_TTR", self.ttr.map(|v| v.to_string())),
+            ("TUBER_RESERVES", self.reserves.map(|v| v.to_string())),
+        ]
+    }
 }
 
 enum JobOutcome {
@@ -202,12 +241,18 @@ async fn worker_loop(
         }
 
         match client.reserve_with_timeout(5).await? {
-            ReserveResult::Reserved { id, body } => {
+            ReserveResult::Reserved { id, body, fields } => {
                 let body_str = String::from_utf8_lossy(&body).into_owned();
                 crate::errln!("worker {worker_id}: executing job {id}: {body_str}");
 
-                let ttr = job_ttr(client, id).await;
-                let outcome = run_job(client, worker_id, id, &body_str, ttr, shutdown_rx).await?;
+                // No `ttr` means `reserve-meta` isn't on: an older tuber, or
+                // beanstalkd.
+                let job = if fields.contains_key("ttr") {
+                    Job::new(id, |key| fields.get(key).map(String::as_str))
+                } else {
+                    stats_job(client, id).await
+                };
+                let outcome = run_job(client, worker_id, &job, &body_str, shutdown_rx).await?;
                 match outcome {
                     JobOutcome::Finished(status) => {
                         if status.success() {
@@ -293,22 +338,27 @@ fn failure(status: std::process::ExitStatus) -> String {
 async fn run_job(
     client: &mut TuberClient,
     worker_id: usize,
-    id: u64,
+    job: &Job,
     body: &str,
-    ttr: u32,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> io::Result<JobOutcome> {
-    let spawned = Command::new("sh")
-        .arg("-c")
-        .arg(body)
-        .kill_on_drop(true)
-        .spawn();
+    let id = job.id;
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(body).kill_on_drop(true);
+    for (name, value) in job.env() {
+        match value {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
+    let spawned = command.spawn();
     let mut child = match spawned {
         Ok(child) => child,
         Err(e) if no_shell_can_run(&e) => return Ok(JobOutcome::CantRun(e)),
         Err(e) => return Err(e),
     };
 
+    let ttr = job.ttr.unwrap_or(DEFAULT_TTR_SECS);
     let touch_period = Duration::from_secs((ttr / 2).max(1) as u64);
     let mut touch_interval = tokio::time::interval(touch_period);
     touch_interval.tick().await; // consume the immediate first tick
@@ -348,26 +398,17 @@ fn no_shell_can_run(e: &io::Error) -> bool {
     )
 }
 
-/// Best-effort lookup of a job's TTR via `stats-job`; falls back to the default
-/// if the job can't be inspected (e.g. NOT_FOUND or a parse miss).
-async fn job_ttr(client: &mut TuberClient, id: u64) -> u32 {
+/// A job as `stats-job` describes it, for a server whose `RESERVED` lines
+/// don't. Best effort: if the job can't be inspected (NOT_FOUND, say), all
+/// but its id is unknown.
+async fn stats_job(client: &mut TuberClient, id: u64) -> Job {
     match client.stats_job(id).await {
-        Ok(body) => parse_ttr(&body).unwrap_or(DEFAULT_TTR_SECS),
-        Err(_) => DEFAULT_TTR_SECS,
-    }
-}
-
-/// Parse the `ttr:` field out of a `stats-job` YAML body.
-fn parse_ttr(body: &str) -> Option<u32> {
-    for line in body.lines() {
-        let line = line.trim();
-        if let Some(rest) = line.strip_prefix("ttr:")
-            && let Ok(v) = rest.trim().parse::<u32>()
-        {
-            return Some(v);
+        Ok(body) => {
+            let stats = parse_yaml_map(&body);
+            Job::new(id, |key| stats.get(key).copied())
         }
+        Err(_) => Job::new(id, |_| None),
     }
-    None
 }
 
 #[cfg(test)]
@@ -375,14 +416,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_ttr_reads_value() {
-        let body = "id: 1\ntube: default\nstate: reserved\nttr: 120\npri: 0\n";
-        assert_eq!(parse_ttr(body), Some(120));
+    fn a_job_is_read_from_stats_job() {
+        // tuber quotes the tube's name; beanstalkd doesn't.
+        for tube in ["\"emails\"", "emails"] {
+            let body =
+                format!("---\nid: 1\ntube: {tube}\nstate: reserved\nttr: 120\nreserves: 2\n");
+            let stats = parse_yaml_map(&body);
+            let job = Job::new(1, |key| stats.get(key).copied());
+            let want = Job {
+                id: 1,
+                tube: Some("emails".to_string()),
+                ttr: Some(120),
+                reserves: Some(2),
+            };
+            assert_eq!(job, want);
+        }
     }
 
     #[test]
-    fn parse_ttr_missing_field() {
-        let body = "id: 1\ntube: default\nstate: reserved\n";
-        assert_eq!(parse_ttr(body), None);
+    fn what_the_server_didnt_say_is_left_out() {
+        let stats = parse_yaml_map("---\nid: 1\nstate: reserved\nttr: x\n");
+        let job = Job::new(1, |key| stats.get(key).copied());
+        assert_eq!(job.ttr, None);
+        let env = job.env();
+        assert_eq!(env[0], ("TUBER_JOB_ID", Some("1".to_string())));
+        assert!(env[1..].iter().all(|(_, value)| value.is_none()), "{env:?}");
     }
 }
