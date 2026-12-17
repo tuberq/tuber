@@ -282,9 +282,12 @@ during an `--idempotent-ttl` cooldown. A fresh insert returns just
 
 `KICKED` (tuber 0.32.0) means the job was buried, and this put kicked it:
 it runs again, with its own body and not the one just put. To run a fixed body,
-delete the buried job first, then put. `BURIED` means nothing was queued, and
-nothing runs until that job is kicked or deleted: an older tuber leaves any
-buried job so, and a newer one only a job whose body it can't read (delete it).
+delete the buried job first, then put. The exception is a job tuber buried
+because it can't read its body (`bury_reason` `unreadable-body`): from tuber
+0.34.0 it takes the body just put, and keeps its id, groups and tags. `BURIED`
+means nothing was queued, and nothing runs until that job is kicked or deleted:
+tuber before 0.32.0 leaves any buried job so, and 0.32.0 and 0.33.0 a job whose
+body they can't read (delete it).
 `tuber-cli put` and `tuber put` warn on stderr for both (tuber-cli up to 0.30.0
 only for `BURIED`), still exiting 0. `stats-tube` counts both as
 `total_deduped_buried`; if it keeps rising, the work fails each time it's tried.
@@ -304,7 +307,8 @@ reports the new priority as `"raised_pri"`.
 ## Managing jobs
 
 ```bash
-# Delete a job by ID (NOT_FOUND if another connection has it reserved)
+# Delete a job by ID (NOT_FOUND if another connection has it reserved; for a
+# job a hung or vanished worker holds, use the raw `cancel` below)
 tuber-cli delete 42
 
 # Delete multiple jobs by ID -- exits 3 if any were not found
@@ -486,6 +490,12 @@ timeout 300 tuber work -t thumbs  # bounded run: work for 5 minutes, then stop c
 | is still running | touched every ttr/2, so long commands keep their reservation |
 | is running when the worker gets SIGINT/SIGTERM | killed, and the job released to ready |
 
+- **The command is told which job it's running** (`tuber work` 0.34.0, against
+  any server): `TUBER_JOB_ID`, `TUBER_TUBE`, `TUBER_TTR` (seconds) and
+  `TUBER_RESERVES` (this try: 1 on the first). Single-quote the job so the
+  worker's shell expands them, not yours:
+  `tuber put -t thumbs 'echo "job $TUBER_JOB_ID, try $TUBER_RESERVES" >&2; ./thumb.sh'`.
+  If the server can't say, only `TUBER_JOB_ID` is set.
 - **It runs until signalled** — it does not exit when the tube is empty. From
   an agent, run it in the background or under `timeout`; `timeout`'s SIGTERM
   is the clean shutdown, so the in-flight job is released, not lost.
@@ -577,6 +587,12 @@ printf 'kick-buried emails 100 reason=Net::ReadTimeout\r\n' | nc -w 1 localhost 
 # answers KICKED 0. Without it, jobs that fail again are kicked again, for ever.
 # (tuber 0.32.0; tuber-cli has no --before. RFC 3339, with a zone)
 printf 'kick-buried emails 100 before=2026-12-16T14:00:00Z\r\n' | nc -w 1 localhost 11300
+
+# Delete a job in any state, whoever has it reserved: for one a hung or vanished
+# worker holds, which delete answers NOT_FOUND (tuber 0.34.0; tuber-cli has no
+# cancel yet). The worker isn't told, no idp: cooldown starts, and another job
+# with the same con: key can start beside it.
+printf 'cancel 42\r\n' | nc -w 1 localhost 11300   # CANCELLED | NOT_FOUND; older tuber: UNKNOWN_COMMAND
 ```
 
 ### Connection-scoped commands
@@ -625,6 +641,9 @@ reserve-meta on|off\r\n               # RESERVE_META on|off; any other reply mea
                                       # (older tuber: UNKNOWN_COMMAND; beanstalkd: BAD_FORMAT)
 # RESERVED 42 5 tube=fetch pri=100 delay=0 ttr=120 age=31 reserves=3 timeouts=0
 #   disconnects=0 loss-streak=0 releases=2 buries=0 kicks=0 group=import   (one line)
+# A worker that gives up after N tries should count releases-since-kick (tuber
+# 0.34.0; also in stats-job): releases since the last kick, so a job kicked
+# after a fix gets its tries back. releases never goes back to 0.
 
 # This connection's state
 peek-reserved\r\n                     # FOUND <id> <bytes> | NOT_FOUND
