@@ -171,6 +171,8 @@ pub(super) struct Driver {
     resumed: u32,
     /// How many puts of a key in use added its job to another group.
     joins: u32,
+    /// How many buried jobs were given a new body.
+    replaced: u32,
     /// The mirror: the manifests published, the segments handed over, and
     /// the directory each manifest described, with the steps then.
     dir: PathBuf,
@@ -213,6 +215,7 @@ impl Driver {
             failed: 0,
             resumed: 0,
             joins: 0,
+            replaced: 0,
             dir: dir.to_path_buf(),
             manifests,
             tap,
@@ -586,13 +589,20 @@ pub(super) fn workload(d: &mut Driver, rng: &mut Rng, steps: usize) {
             93..=95 => {
                 // A job that fails, and whose key is put again: that kicks
                 // it, at the put's priority and after its delay, and into
-                // the put's group.
+                // the put's group. Half of them get a new body first, as one
+                // whose own can't be read does from the put. That's a record
+                // of its own, so it's a step of its own here.
                 let key = format!("idp:again{n}:3600 grp:g{}", n % 5);
                 let len = if rng.below(2) == 0 { 40 } else { 400 };
                 let delay = 3600 * rng.below(2) as u32;
                 if let Response::Inserted(id) = d.put(1, 0, &key, &body(n, len)) {
                     d.cmd(&format!("reserve-job {id}"));
                     d.cmd(&format!("bury {id} 2 reason=Err::N{id}"));
+                    if n % 2 == 0 {
+                        let new = body(n + 1, if n % 4 == 0 { 50 } else { 500 });
+                        let refused = d.step(|s, _| s.replace_body(id, Some(new), None));
+                        d.replaced += refused.is_none() as u32;
+                    }
                     let again = format!("idp:again{n}:3600 grp:again");
                     let again = d.put(0, delay, &again, &body(n, len + 1));
                     assert_eq!(again, Response::InsertedDup(id, KICKED, Some(0)));
@@ -768,6 +778,7 @@ fn crash_test(strict: bool, faults: Faults) {
         failed,
         resumed,
         joins,
+        replaced,
         mirrored,
         ..
     } = d;
@@ -776,6 +787,7 @@ fn crash_test(strict: bool, faults: Faults) {
         "no TOAST operation failed"
     );
     assert!(joins > 0, "no duplicate put joined a group");
+    assert!(replaced > 0, "no job was given a new body");
     let points: Vec<CrashPoint> = rec.finish();
     drop(s);
 
@@ -879,7 +891,7 @@ fn crash_test(strict: bool, faults: Faults) {
     eprintln!(
         "crash test ({}{}): {} steps, {} points, {} images ({} distinct), {} starts that \
          changed the disk, {} images of a crash during one, {} manifests, {resumed} sessions \
-         resumed, {held} starts with a job held for one, {joins} duplicates joined a group",
+         resumed, {held} starts with a job held for one, {joins} duplicates joined a group, {replaced} jobs given a new body",
         if strict { "strict" } else { "relaxed" },
         match faults {
             Faults::None => String::new(),

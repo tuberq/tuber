@@ -192,7 +192,7 @@ A `put` whose `idp:` key matches a job already in the tube creates nothing and r
 | `total-deduped-ready` | Dedups against a ready job |
 | `total-deduped-reserved` | Dedups against a reserved job. None for a job put with `idp:<key>:until-reserved`, as it doesn't hold its key then |
 | `total-deduped-delayed` | Dedups against a delayed job |
-| `total-deduped-buried` | Dedups against a buried job, which the put kicked (or left, if its body can't be read) |
+| `total-deduped-buried` | Dedups against a buried job, which the put kicked |
 | `total-deduped-deleted` | Dedups against a cooldown tombstone (`idp:<key>:<ttl>`, job already deleted) |
 
 ### Times

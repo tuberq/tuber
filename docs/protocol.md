@@ -36,7 +36,7 @@ each: a second is refused with `BAD_FORMAT`. Before 0.23.0 the last one won.
 
 Responses:
 - `INSERTED <id>\r\n` — new job created
-- `INSERTED <id> <STATE>\r\n` — idempotency dedup hit (STATE is `READY`, `RESERVED`, `DELAYED`, `KICKED`, `BURIED`, or `DELETED`)
+- `INSERTED <id> <STATE>\r\n` — idempotency dedup hit (STATE is `READY`, `RESERVED`, `DELAYED`, `KICKED` or `DELETED`, or from older tubers `BURIED`)
 - `INSERTED <id> <STATE> <pri>\r\n` — a dedup hit that raised the existing job's priority to `<pri>` (a put can raise it, never lower it)
 - `OUT_OF_MEMORY\r\n` — the in-memory job budget (`--max-jobs-size`) is full. Nothing is stored.
 - `OUT_OF_STORAGE\r\n` — the disk budget (`--max-storage-bytes`, with `-b`) is full. Nothing is stored.
@@ -145,10 +145,17 @@ KICKED`, with `<pri>` after it if the put raised the job's priority. The job
 runs with its own body, TTR and tags, not the put's, as for any duplicate. The
 put's `<delay>` does count, here only: the job is ready once it's up.
 
-The answer is `INSERTED <id> BURIED`, and the job stays buried, if tuber buried
-it because it can't read its body, and still can't. Tuber up to 0.31.0 answers
-that for any buried job, and leaves it buried, so a client that wants the work
-tried again on those too can send `kick-job` when it sees `BURIED`.
+If tuber buried the job because it can't read its body, and still can't, the
+job takes the put's body, and is kicked as any other is: the same reply, and the
+same job, with its ID, TTR, groups and other tags. Such a put can be refused as
+a new job's is for its body: `OUT_OF_STORAGE`, `JOB_TOO_BIG`, or
+`INTERNAL_ERROR` if it can't be written. The job then stays buried.
+
+Older tubers answer `INSERTED <id> BURIED` and leave the job buried: up to
+0.31.0 any buried job, and up to 0.33.0 one whose body can't be read. A client
+that wants the work tried again there can send `kick-job` when it sees `BURIED`,
+which helps only if the body can be read. If it can't, delete the job and put
+again.
 
 #### Getting `<bytes>` wrong
 
