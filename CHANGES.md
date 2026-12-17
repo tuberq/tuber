@@ -1,6 +1,8 @@
 # Changes
 
-## Unreleased
+## v0.34.0
+
+**Upgrading from 0.33.0: nothing to change.** The WAL and TOAST formats are unchanged, and going back to 0.33.0 loses no jobs. It can forget a kicked job's `releases-since-kick` (below). A put of the `idp:` key of a job whose body tuber couldn't read, once answered `INSERTED <id> BURIED`, now gets `INSERTED <id> KICKED`.
 
 **Delete one job another worker has reserved: `cancel <id>`** ([#64](https://github.com/tuberq/tuber/issues/64)). `delete` from another connection is `NOT_FOUND`, and `flush-tube` takes the whole tube, so the way to get rid of one stuck job was to find its worker, kill it and wait for the TTR. That can be hours if the worker touches its job on a timer, or kept it in a session, and other jobs wait behind its `con:` and `idp:` keys meanwhile. `cancel` deletes a job in any state. It starts no `idp:` cooldown, since the work wasn't finished, and `stats` counts it in `cmd-cancel`. It doesn't stop the worker, which finds out when it next touches or deletes the job, so another job with the same `con:` key can start beside it. Older tubers answer `UNKNOWN_COMMAND`. [More](docs/protocol.md#cancel-idrn).
 
