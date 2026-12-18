@@ -271,6 +271,20 @@ pub struct ServerArgs {
     #[arg(long, env = "TUBER_PROMOTE", hide = true)]
     pub promote: bool,
 
+    /// Threads that serve connections and run the queue.
+    ///
+    /// One costs the least CPU a job, as no job then wakes a second. More
+    /// let a busy server use more cores: `stats` has how busy they've been
+    /// lately, in `threads-busy-percent`, and the queue's engine, which
+    /// can't use more than one, in `engine-busy-percent`.
+    #[arg(
+        long,
+        env = "TUBER_THREADS",
+        default_value_t = 1,
+        value_parser = clap::value_parser!(u16).range(1..)
+    )]
+    pub threads: u16,
+
     /// Increase verbosity (-V for info, -VV for debug)
     #[arg(short = 'V', action = clap::ArgAction::Count, env = "TUBER_VERBOSE")]
     pub verbose: u8,
@@ -457,7 +471,12 @@ where
         e.exit()
     });
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
-    tokio::runtime::Builder::new_multi_thread()
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    // The other subcommands keep tokio's default, a thread per core.
+    if let Commands::Server(args) = &cli.command {
+        runtime.worker_threads(args.threads.into());
+    }
+    runtime
         .enable_all()
         .build()
         .expect("start the tokio runtime")
@@ -515,6 +534,7 @@ fn server_config(args: ServerArgs, server: &ArgMatches) -> ServerConfig {
         migrate_wal,
         wal_skip_corrupt,
         promote,
+        threads: _,
         verbose: _,
         metrics_port,
         metrics_listen,
@@ -782,6 +802,20 @@ mod tests {
         assert_eq!(policy(&["--max-losses", "0", "--loss-delay", "0"]), (0, 0));
         command_with_a_server_flag()
             .try_get_matches_from(["tuber", "server", "--loss-delay", "301"])
+            .unwrap_err();
+    }
+
+    #[test]
+    fn one_thread_unless_told_otherwise() {
+        assert_eq!(parse_server(&["tuber", "server"]).0.threads, 1);
+        assert_eq!(
+            parse_server(&["tuber", "server", "--threads", "4"])
+                .0
+                .threads,
+            4
+        );
+        command_with_a_server_flag()
+            .try_get_matches_from(["tuber", "server", "--threads", "0"])
             .unwrap_err();
     }
 

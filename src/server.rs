@@ -778,6 +778,8 @@ struct ServerState {
     /// When the tick last looked for tubes short of workers. `None` before the
     /// first time, so that a long WAL replay isn't counted.
     short_of_workers_at: Option<Instant>,
+    /// How busy the engine and the threads have been, for `stats`.
+    busy: busy::Busy,
 }
 
 impl ServerState {
@@ -905,6 +907,7 @@ impl ServerState {
             schedule_refs: Default::default(),
             shrink_check_at: Instant::now(),
             short_of_workers_at: None,
+            busy: Default::default(),
         }
     }
 
@@ -4273,7 +4276,11 @@ impl ServerState {
     fn cmd_stats(&self) -> Response {
         let delayed_ct: usize = self.tubes.values().map(|t| t.delay.len()).sum();
         let held_ct: u64 = self.tubes.values().map(|t| t.stat.held_ct).sum();
-        let uptime = Instant::now().duration_since(self.started_at).as_secs();
+        let now = Instant::now();
+        let uptime = now.duration_since(self.started_at).as_secs();
+        let (threads, threads_busy) = busy::threads();
+        let (threads_busy_percent, engine_busy_percent) =
+            self.busy.recent_percent(now, threads, threads_busy);
 
         // rusage stats
         let (rusage_utime, rusage_stime, rusage_maxrss) = {
@@ -4389,6 +4396,11 @@ impl ServerState {
              rusage-utime: {}\n\
              rusage-stime: {}\n\
              rusage-maxrss: {}\n\
+             threads: {}\n\
+             threads-busy-percent: {}\n\
+             engine-busy-percent: {}\n\
+             threads-busy-seconds: {:.6}\n\
+             engine-busy-seconds: {:.6}\n\
              current-rss-bytes: {}\n\
              mem-allocated-bytes: {}\n\
              mem-active-bytes: {}\n\
@@ -4473,6 +4485,11 @@ impl ServerState {
             rusage_utime,
             rusage_stime,
             rusage_maxrss,
+            threads,
+            threads_busy_percent,
+            engine_busy_percent,
+            threads_busy.as_secs_f64(),
+            self.busy.engine.as_secs_f64(),
             current_rss,
             mem_allocated,
             mem_active,
@@ -6810,6 +6827,7 @@ async fn serve(
             tokio::select! {
                 msg = engine_rx.recv() => {
                     let Some(msg) = msg else { break };
+                    let woke = state.busy.timing();
 
                     // Computed once per recv arm and threaded through so
                     // dispatch_command doesn't have to re-read the WAL.
@@ -6851,6 +6869,7 @@ async fn serve(
                         // reserve record could still be lost to a crash.
                         commit_batch(&mut state, &mut pending);
                     }
+                    state.busy.add_timed(woke);
 
                     if shutdown_seen {
                         tracing::info!("engine shutting down, flushing WAL");
@@ -6861,6 +6880,7 @@ async fn serve(
                     }
                 }
                 _ = tick_interval.tick() => {
+                    let woke = Instant::now();
                     state.tick();
                     // Republish storage fd usage. Both counts move while the
                     // server runs — TOAST holds one fd per segment and gains
@@ -6885,13 +6905,16 @@ async fn serve(
                     }
                     // GC's removals, on a WAL with nothing to sync.
                     state.publish_manifest();
+                    state.busy.add(woke);
                 }
                 _ = &mut key_timer, if key_timer_at.is_some() => {
                     // A finished timer stays ready: disarm it until the loop
                     // sets the next wake.
                     key_timer_at = None;
+                    let woke = Instant::now();
                     state.key_wake();
                     send_deferred_replies(&mut state);
+                    state.busy.add(woke);
                 }
                 _ = sigusr1.recv() => {
                     tracing::info!("received SIGUSR1, entering drain mode");
@@ -7774,6 +7797,7 @@ async fn handle_connection<R, W>(
         .await;
 }
 
+mod busy;
 mod cons;
 mod lists;
 mod losses;

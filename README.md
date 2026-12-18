@@ -191,7 +191,7 @@ Most job queue systems treat performance monitoring as the application's problem
 - **Right now** — `longest-time-ready`, how long the longest-waiting job has been waiting, and `longest-time-reserved`, how long the longest-running one has been running.
 - **Bury rate** — fraction of reserves that ended in a bury, for quick failure monitoring.
 
-They're all in `stats-tube`, and most are in the Prometheus `/metrics` endpoint too. The [Statistics Reference](docs/statistics.md) starts with the few to watch and has every field. [Connection & file-descriptor lifecycle](docs/connection-lifecycle.md) covers the `fd-*` ones and what to alert on.
+They're all in `stats-tube`, and most are in the Prometheus `/metrics` endpoint too. The [Statistics Reference](docs/statistics.md) starts with the few to watch and has every field. [Performance](docs/performance.md) has what a job costs the server, and what changes it. [Connection & file-descriptor lifecycle](docs/connection-lifecycle.md) covers the `fd-*` ones and what to alert on.
 
 ### Weighted Reserve
 
@@ -721,6 +721,7 @@ tuber server [OPTIONS]
 | `--migrate-wal` | `TUBER_MIGRATE_WAL` | off | Opt in to upgrading a WAL written by an older tuber on startup. Without it the server refuses to start on one, since older versions can't read the files this one writes. Needed once: later starts find a current segment and don't ask again. |
 | `-z`, `--max-job-size` | `TUBER_MAX_JOB_SIZE` | `1m` | Max size of a single job body. **Bodies pass through RAM in full on both `put` and `reserve`** — see [Sizing `--max-job-size`](#sizing---max-job-size) before raising it. Accepts suffixes: `k`, `m`, `g`, `t` (e.g. `64k`). |
 | `--max-jobs-size` | `TUBER_MAX_JOBS_SIZE` | `1g` | Max total in-memory footprint of jobs. With persistence enabled, bodies live on disk and don't count — this caps job *metadata* (~512 B/job) plus `idp:` cooldown tombstones (256 B plus the key), so 1 GiB is roughly 2M resident jobs. Without persistence, bodies are in RAM and counted. PUT returns `OUT_OF_MEMORY` when exceeded; reserve/release/bury/kick/delete always succeed. Pass `0` for unlimited. Accepts suffixes: `k`, `m`, `g`, `t` (e.g. `2g`, `500M`). |
+| `--threads` | `TUBER_THREADS` | `1` | Threads that serve connections and run the queue. One costs the least CPU a job; more let a busy server use more cores. [When to add one](docs/statistics.md#threads) |
 | `-V` | `TUBER_VERBOSE` | warn | Verbosity (`-V` info, `-VV` debug) |
 | `--max-connections` | `TUBER_MAX_CONNECTIONS` | derived | Max concurrent client connections. Defaults to the fd soft limit (`ulimit -n`) minus the descriptors TOAST and the WAL currently hold, minus slack — so storage always keeps the descriptors it needs and the ceiling shrinks as the body store grows. Pass `0` for unlimited. See [Connection & file-descriptor lifecycle](docs/connection-lifecycle.md). |
 | `--conn-idle-timeout` | `TUBER_CONN_IDLE_TIMEOUT` | `0` (off) | Close connections idle this many seconds, so a client that opens connections and leaves them open can't hold slots against the ceiling. A worker parked in `reserve` or still running jobs it reserved is never closed, however long it stays silent. Pick a period longer than your slowest legitimate client gap. See [Connection & file-descriptor lifecycle](docs/connection-lifecycle.md). |

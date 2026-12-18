@@ -175,6 +175,7 @@ impl ServerState {
 
         // After that, a job that could start is one no worker was free for.
         self.count_short_of_workers(now);
+        self.busy.sample(now);
 
         // End expired idempotency cooldowns (with memory accounting), soonest
         // first, stopping at the first still running.
