@@ -4,6 +4,8 @@
 
 **`stats` says how many jobs a tuber has ever created: `total-jobs-created`.** `total-jobs` starts again at each restart, and counts the jobs a start replays as well as new ones, so it couldn't say. The new field is the newest job's id: ids go up by one and aren't reused, and with `-b` the WAL keeps the counter, so a restart doesn't reset it, even with every job deleted. A duplicate `idp:` put, and a put refused before its job got an id, adds none. `/metrics` has it as `tuber_jobs_created_total`. Without `-b` it counts from the start. [More](docs/statistics.md).
 
+**`stats` counts the groups a buried job holds up, and `stats-group` names the job.** An `aft:` job waits until every job in its group is deleted, so one buried job holds it until someone kicks or deletes that. Nothing said so: `stats-group` counted a group's buried jobs but didn't say which, and they can be in any tube. A job in more than one group shows only its first in `list-jobs`, so looking there could miss it. `stats` now has `current-groups-stuck`, the groups with a buried job and `aft:` jobs waiting, and `/metrics` has it as `tuber_groups_stuck`, to alert on above 0. `stats-group` has `buried-jobs`, the ids of the group's buried jobs, oldest bury first, as a YAML list: `[42, 57]`, at most 50. [More](docs/statistics.md#group-stats-stats-group-name).
+
 ## v0.34.0
 
 **Upgrading from 0.33.0: nothing to change.** The WAL and TOAST formats are unchanged, and going back to 0.33.0 loses no jobs. It can forget a kicked job's `releases-since-kick` (below). A put of the `idp:` key of a job whose body tuber couldn't read, once answered `INSERTED <id> BURIED`, now gets `INSERTED <id> KICKED`.

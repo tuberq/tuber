@@ -242,6 +242,13 @@ async fn gather_metrics(beanstalk_addr: &str) -> io::Result<String> {
     );
     prom_gauge(
         &mut out,
+        "tuber_groups_stuck",
+        "Groups with a buried job and aft: jobs waiting on them",
+        &stats,
+        "current-groups-stuck",
+    );
+    prom_gauge(
+        &mut out,
         "tuber_jobs_buried",
         "Current buried jobs",
         &stats,

@@ -8187,6 +8187,103 @@ fn stats_counts_the_jobs_created() {
     assert_eq!(created(&mut s), 5);
 }
 
+/// One field of a reply, as sent.
+fn field<'a>(reply: &'a str, key: &str) -> &'a str {
+    (reply.lines())
+        .find_map(|l| l.strip_prefix(key)?.strip_prefix(": "))
+        .unwrap_or_else(|| panic!("no {key} in:\n{reply}"))
+}
+
+fn bury(s: &mut ServerState, c: u64, id: u64) {
+    assert_eq!(
+        say(s, c, &format!("reserve-job {id}")),
+        Response::Reserved {
+            id,
+            body: b"x".to_vec(),
+            meta: None,
+        }
+    );
+    assert_eq!(say(s, c, &format!("bury {id} 0")), Response::Buried);
+}
+
+/// `stats-group` names its buried members, oldest bury first, and `stats`
+/// counts the groups whose `aft:` jobs wait on one.
+#[test]
+fn stats_group_names_its_buried_jobs() {
+    let mut s = make_state();
+    let c = register(&mut s);
+    let stuck = |s: &mut ServerState| field(&ask(s, c, "stats"), "current-groups-stuck").to_owned();
+    let listed = |s: &mut ServerState, group: &str| {
+        field(&ask(s, c, &format!("stats-group {group}")), "buried-jobs").to_owned()
+    };
+    for id in 1..=3 {
+        assert_eq!(say(&mut s, c, "put 0 0 60 1 grp:g"), Response::Inserted(id));
+    }
+    assert_eq!(say(&mut s, c, "put 0 0 60 1 aft:g"), Response::Inserted(4));
+    assert_eq!(listed(&mut s, "g"), "[]");
+    assert_eq!(stuck(&mut s), "0");
+
+    // In bury order, not by id.
+    bury(&mut s, c, 3);
+    bury(&mut s, c, 1);
+    let g = ask(&mut s, c, "stats-group g");
+    assert_eq!(field(&g, "buried"), "2");
+    assert_eq!(field(&g, "buried-jobs"), "[3, 1]");
+    assert_eq!(field(&g, "waiting-jobs"), "1");
+    assert_eq!(stuck(&mut s), "1");
+
+    // A buried member holds nothing back while no aft: job waits.
+    assert_eq!(say(&mut s, c, "put 0 0 60 1 grp:h"), Response::Inserted(5));
+    bury(&mut s, c, 5);
+    assert_eq!(listed(&mut s, "h"), "[5]");
+    assert_eq!(stuck(&mut s), "1");
+
+    // A job in two groups, buried, holds up the second, which list-jobs
+    // doesn't name.
+    assert_eq!(
+        say(&mut s, c, "put 0 0 60 1 idp:k grp:a"),
+        Response::Inserted(6)
+    );
+    assert_eq!(
+        say(&mut s, c, "put 0 0 60 1 idp:k grp:b"),
+        Response::InsertedDup(6, "READY", None)
+    );
+    assert_eq!(say(&mut s, c, "put 0 0 60 1 aft:b"), Response::Inserted(7));
+    bury(&mut s, c, 6);
+    assert_eq!(listed(&mut s, "b"), "[6]");
+    assert_eq!(stuck(&mut s), "2");
+
+    assert_eq!(say(&mut s, c, "kick-job 3"), Response::KickedOne);
+    assert_eq!(listed(&mut s, "g"), "[1]");
+    assert_eq!(stuck(&mut s), "2");
+    assert_eq!(say(&mut s, c, "kick-job 1"), Response::KickedOne);
+    let g = ask(&mut s, c, "stats-group g");
+    assert_eq!(field(&g, "buried-jobs"), "[]");
+    assert_eq!(field(&g, "waiting-jobs"), "1");
+    assert_eq!(stuck(&mut s), "1");
+    assert_eq!(say(&mut s, c, "delete 6"), Response::Deleted);
+    assert_eq!(stuck(&mut s), "0");
+}
+
+/// A group with more buried members than `buried-jobs` holds names the
+/// ones buried first, and `buried` counts them all.
+#[test]
+fn stats_group_names_the_oldest_buried_jobs() {
+    let mut s = make_state();
+    let c = register(&mut s);
+    let n = MAX_GROUP_BURIED_IDS as u64 + 2;
+    for id in 1..=n {
+        assert_eq!(say(&mut s, c, "put 0 0 60 1 grp:g"), Response::Inserted(id));
+    }
+    for id in (1..=n).rev() {
+        bury(&mut s, c, id);
+    }
+    let g = ask(&mut s, c, "stats-group g");
+    assert_eq!(field(&g, "buried"), n.to_string());
+    let oldest: Vec<String> = (3..=n).rev().map(|id| id.to_string()).collect();
+    assert_eq!(field(&g, "buried-jobs"), format!("[{}]", oldest.join(", ")));
+}
+
 fn con_set_cmd(key: &str, limit: Setting<u32>, interval: Setting<Duration>) -> Command {
     Command::ConSet(ConSet {
         key: key.into(),

@@ -410,10 +410,11 @@ ready: 1
 reserved: 0
 delayed: 0
 buried: 1
+buried-jobs: [42]
 waiting-jobs: 1
 ```
 
-A buried job blocks group completion. Kick it to let the group finish. If you don't know which group to look at, `list-groups` lists the unfinished ones.
+A buried job blocks group completion, and `buried-jobs` names it, whichever tube it's in. `stats-job 42` says why it was buried, and `kick-job 42` lets the group finish. If you don't know which group to look at, `list-groups` lists the unfinished ones, and `current-groups-stuck` in `stats` counts those a buried job holds up, so alert on that.
 
 - **Group names are global** — jobs in the same group can span multiple tubes.
 - **A job can be in several groups** if puts with its `idp:` key name them ([above](#a-duplicate-joins-its-group)). One put can name only one.

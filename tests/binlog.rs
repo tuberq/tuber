@@ -856,6 +856,42 @@ async fn total_jobs_created_survives_a_restart() {
     );
 }
 
+/// A group a buried job holds up is still stuck after a restart, and
+/// `stats-group` names its buried jobs in the order they were buried.
+#[tokio::test]
+async fn a_stuck_group_is_still_stuck_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = TestServer::start_with_wal(dir.path()).await;
+    let mut c = srv.connect().await;
+    for id in 1..=2 {
+        c.mustsend("put 0 0 60 1 grp:g\r\nx\r\n").await;
+        c.ckresp(&format!("INSERTED {id}\r\n")).await;
+    }
+    c.mustsend("put 0 0 60 1 aft:g\r\nx\r\n").await;
+    c.ckresp("INSERTED 3\r\n").await;
+    for id in [2, 1] {
+        c.mustsend(&format!("reserve-job {id}\r\n")).await;
+        c.ckresp(&format!("RESERVED {id} 1\r\n")).await;
+        c.ckresp("x\r\n").await;
+        c.mustsend(&format!("bury {id} 0\r\n")).await;
+        c.ckresp("BURIED\r\n").await;
+    }
+    drop(c);
+    let wal_dir = srv.shutdown();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let srv = TestServer::start_with_wal(&wal_dir).await;
+    let mut c = srv.connect().await;
+    c.mustsend("stats\r\n").await;
+    assert_eq!(stat(&c.read_ok_body().await, "current-groups-stuck"), 1);
+    c.mustsend("stats-group g\r\n").await;
+    let group = c.read_ok_body().await;
+    assert!(group.contains("\nburied-jobs: [2, 1]\n"), "{group}");
+    assert_eq!(stat(&group, "waiting-jobs"), 1);
+    let metrics = common::scrape(srv.port).await;
+    assert!(metrics.contains("\ntuber_groups_stuck 1\n"), "{metrics}");
+}
+
 /// Test 10: Kick survives restart
 #[tokio::test]
 async fn test_binlog_kick_restart() {
