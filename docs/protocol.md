@@ -953,14 +953,18 @@ Statistics for a job group (used with `grp:`/`aft:` features).
 
 Response: `OK <bytes>\r\n<yaml>\r\n` or `NOT_FOUND\r\n`
 
-YAML fields: `name`, `ready`, `reserved`, `delayed`, `buried`, `waiting-jobs`.
+YAML fields: `name`, `ready`, `reserved`, `delayed`, `buried`, `buried-jobs`,
+`waiting-jobs`. `buried-jobs` is a list of ids, `[42, 57]`: the buried members,
+whatever tube each is in, which hold the group's `aft:` jobs until they're
+kicked or deleted.
 
 ### list-groups\r\n
 
 The unfinished groups, one `- <name>` line each, as `list-tubes` lists tubes:
 those with jobs not yet deleted, buried ones included, or `aft:` jobs waiting.
 To find why an `aft:` job isn't running, look for a group with
-`waiting-jobs` in `stats-group`.
+`waiting-jobs` in `stats-group`. One with `buried-jobs` too is stuck, and
+`stats` counts those in `current-groups-stuck`.
 
 Response: `OK <bytes>\r\n<yaml>\r\n`
 

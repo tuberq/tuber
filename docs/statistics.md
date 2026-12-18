@@ -45,6 +45,7 @@ Returns server-wide statistics in YAML format.
 | `current-jobs-reserved` | Jobs currently reserved by workers |
 | `current-jobs-delayed` | Jobs waiting for their delay to expire |
 | `current-jobs-held` | `aft:` jobs waiting for their group to complete. `stats-job` shows them as `delayed`, but they are in no delay queue, so `peek-delayed` and `kick` don't reach them; `stats-group` says what they wait on |
+| `current-groups-stuck` | Groups with a buried job and `aft:` jobs waiting on them. Those jobs wait until the buried job is kicked or deleted, by someone or by a put of its `idp:` key, which kicks it. Alert on this above 0. `list-groups` lists the groups, and each one's `buried-jobs` in `stats-group` names the jobs. After 0.34.0 |
 | `current-jobs-buried` | Buried jobs |
 | `current-jobs-detached` | Reserved jobs held for a [session](protocol.md#session-idrn) with no connection, until its worker is back or their TTR runs out. Also in `current-jobs-reserved`. It jumps when a proxy or tuber restarts and falls as workers reconnect; jobs that stay in it are those of workers that died |
 | `total-jobs` | Jobs put since the server started, and the jobs it replayed from the WAL at the start |
@@ -410,6 +411,7 @@ moment they go idle).
 | `reserved` | Members currently reserved by a worker |
 | `delayed` | Members currently delayed |
 | `buried` | Members currently buried (block group completion) |
+| `buried-jobs` | The ids of the buried members, oldest bury first, as a YAML list: `[42, 57]`, `[]` if none. At most 50: `buried` counts them all. `stats-job` gives each one's tube and bury reason, and `kick-job` frees the group. After 0.34.0 |
 | `waiting-jobs` | `aft:` jobs held until this group completes |
 
 A job in several groups counts in each. `ready/reserved/delayed/buried` are computed by scanning live jobs at
@@ -502,6 +504,7 @@ how the server is.
 | `tuber_jobs_reserved` | Current reserved jobs |
 | `tuber_jobs_delayed` | Current delayed jobs |
 | `tuber_jobs_held` | Current `aft:` jobs waiting for their group |
+| `tuber_groups_stuck` | Groups with a buried job and `aft:` jobs waiting on them (`current-groups-stuck`) |
 | `tuber_jobs_buried` | Current buried jobs |
 | `tuber_jobs_detached` | Current reserved jobs held for a session with no connection |
 | `tuber_connections_current` | Current connections |

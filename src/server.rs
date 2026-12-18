@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::io::{self, IoSlice};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -49,6 +49,11 @@ const JOB_OVERHEAD_BYTES: u64 = 512;
 /// (`ServerState::join_group`), and a job that never finishes never leaves
 /// any, so something has to stop it.
 const MAX_JOB_GROUPS: usize = 1000;
+
+/// The most buried members `stats-group` names in `buried-jobs`. A group
+/// with more has a bigger problem than finding them, and `buried` counts
+/// them all.
+const MAX_GROUP_BURIED_IDS: usize = 50;
 
 /// What each group a job joins costs in memory beyond its name: the pointer
 /// and length, and the allocator's rounding up.
@@ -567,6 +572,12 @@ impl GroupState {
     /// Group can be cleaned up when complete and no after-jobs waiting.
     fn is_idle(&self) -> bool {
         self.is_complete() && self.waiting_jobs.is_empty()
+    }
+
+    /// A member is buried and `aft:` jobs wait on the group: they'll wait
+    /// until it's kicked or deleted.
+    fn is_stuck(&self) -> bool {
+        self.buried > 0 && !self.waiting_jobs.is_empty()
     }
 
     /// Take `id` off the waiting list; whether it was on it.
@@ -4160,6 +4171,9 @@ impl ServerState {
         };
 
         let (mut ready, mut reserved, mut delayed, mut buried) = (0u64, 0u64, 0u64, 0u64);
+        // The members buried first, by `Bury::at`: the heap's top is the
+        // newest kept, dropped when there's one too many.
+        let mut oldest = BinaryHeap::new();
         for job in self.jobs.values() {
             if job.groups().all(|g| g != group_name) {
                 continue;
@@ -4168,9 +4182,18 @@ impl ServerState {
                 JobState::Ready => ready += 1,
                 JobState::Reserved => reserved += 1,
                 JobState::Delayed => delayed += 1,
-                JobState::Buried => buried += 1,
+                JobState::Buried => {
+                    buried += 1;
+                    oldest.push((job.bury.as_ref().map_or(0, |b| b.at), job.id));
+                    if oldest.len() > MAX_GROUP_BURIED_IDS {
+                        oldest.pop();
+                    }
+                }
             }
         }
+        let buried_jobs: Vec<String> = (oldest.into_sorted_vec().into_iter())
+            .map(|(_, id)| id.to_string())
+            .collect();
 
         let yaml = format!(
             "---\n\
@@ -4179,12 +4202,14 @@ impl ServerState {
              reserved: {}\n\
              delayed: {}\n\
              buried: {}\n\
+             buried-jobs: [{}]\n\
              waiting-jobs: {}\n",
             Quoted(group_name),
             ready,
             reserved,
             delayed,
             buried,
+            buried_jobs.join(", "),
             gs.waiting_jobs.len(),
         );
         Response::Ok(yaml.into_bytes())
@@ -4333,6 +4358,7 @@ impl ServerState {
              current-jobs-reserved: {}\n\
              current-jobs-delayed: {}\n\
              current-jobs-held: {}\n\
+             current-groups-stuck: {}\n\
              current-jobs-buried: {}\n\
              current-jobs-detached: {}\n\
              {}\
@@ -4411,6 +4437,8 @@ impl ServerState {
             self.stats.reserved_ct,
             delayed_ct,
             held_ct,
+            // A group is dropped once idle, so there are few to look at.
+            self.groups.values().filter(|gs| gs.is_stuck()).count(),
             self.stats.buried_ct,
             self.detached_jobs(),
             cmd_counts,
