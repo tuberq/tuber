@@ -103,7 +103,7 @@ above with a thread per core (2 here):
 | 0.17.0 | 43,000 | |
 | 0.25.0 | 46,200 | `longest-time-*` and the `time-*` histograms in `stats-tube` |
 | 0.34.1 | 47,400 | |
-| Unreleased | 38,500 | Ids hashed without SipHash, and the ready heap writes each move once |
+| 0.35.0 | 38,500 | Ids hashed without SipHash, and the ready heap writes each move once |
 
 Clients saw no difference from 0.17.0 to 0.34.1: the kernel's share is the
 larger, and it didn't change.

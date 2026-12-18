@@ -1,8 +1,8 @@
 # Changes
 
-## Unreleased
+## v0.35.0
 
-**Upgrading from 0.34.1: a busy server may want `--threads`.** The server now runs on one thread unless `--threads` says more, where it ran one per core. In tests on a 4-core VM, one thread took about 20,000 jobs a second, each put, reserved and deleted. A server whose `threads-busy-percent` stays over 70 wants `--threads 2`.
+**Upgrading from 0.34.1: a busy server may want `--threads`.** The server now runs on one thread unless `--threads` says more, where it ran one per core. In tests on a 4-core VM, one thread took about 20,000 jobs a second, each put, reserved and deleted. A server whose `threads-busy-percent` stays over 70 wants `--threads 2`. The WAL and TOAST formats are unchanged, and going back to 0.34.1 loses nothing but the new fields below. 0.34.1 refuses a flag it doesn't know, so to keep the way back open, set `TUBER_THREADS` rather than `--threads`.
 
 **The server runs on one thread, and uses 40 to 50% less CPU a job: `--threads` for more.** It ran a thread per core, and a job woke a second thread to take a share of the work, which cost more than the share. On a 4-core VM below full load, one thread used 40 to 50% less CPU a job than a thread per core, and was as fast or faster: a put to a lightly loaded server was answered in 0.04 ms, against 0.10. At full load more threads take more: a second raised the most one server could do by a quarter, for clients that wait for each reply, and nearly doubled it for clients that pipeline. `stats` says how busy the threads have been over the last minute, in `threads-busy-percent`. The queue's engine handles every command and can't use more than one thread, so `engine-busy-percent` says how busy it has been: near 100, another thread won't help. `/metrics` has them as `tuber_threads_busy_seconds_total` and `tuber_engine_busy_seconds_total`, with `tuber_threads`. [More](docs/statistics.md#threads). The new [Performance](docs/performance.md) page has where a job's time goes, and how to measure it.
 

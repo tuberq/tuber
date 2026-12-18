@@ -133,10 +133,10 @@ give the size of a batch: `cmd-put` counts single puts as well as batched ones.
 | `platform` | Platform identifier |
 | `rusage-utime` | User CPU time (seconds.microseconds) |
 | `rusage-stime` | System CPU time (seconds.microseconds) |
-| `threads` | Threads that serve connections and run the queue (`--threads`) |
-| `threads-busy-percent` | How much of the last minute those threads spent running, averaged over them. [When to add a thread](#threads) |
-| `engine-busy-percent` | How much of the last minute the queue's engine spent on commands and ticks. It runs on one thread at a time |
-| `threads-busy-seconds`, `engine-busy-seconds` | The same, as seconds since the server started, the threads' summed over them |
+| `threads` | Threads that serve connections and run the queue (`--threads`). After 0.34.1 |
+| `threads-busy-percent` | How much of the last minute those threads spent running, averaged over them. [When to add a thread](#threads). After 0.34.1 |
+| `engine-busy-percent` | How much of the last minute the queue's engine spent on commands and ticks. It runs on one thread at a time. After 0.34.1 |
+| `threads-busy-seconds`, `engine-busy-seconds` | The same, as seconds since the server started, the threads' summed over them. After 0.34.1 |
 
 ### Threads
 
