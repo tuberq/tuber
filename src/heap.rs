@@ -1,4 +1,33 @@
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// Hashes the ids in [`IndexHeap`]'s `positions`. They're job ids, which
+/// tuber hands out itself, so no client can pick ones that collide, and the
+/// SipHash of `HashMap`'s default, made to stand up to that, buys nothing.
+/// It cost the most of anything in taking a job from a long queue, which
+/// writes the position of each entry it moves.
+#[derive(Default, Clone, Copy)]
+struct IdHasher(u64);
+
+impl Hasher for IdHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+
+    /// A folded multiply: the two halves of the 128-bit product xored, so
+    /// every bit of the id reaches both the low bits, which pick the bucket,
+    /// and the high ones, which `HashMap` keeps as each entry's tag.
+    fn write_u64(&mut self, n: u64) {
+        let p = u128::from(n ^ self.0) * 0x9e37_79b9_7f4a_7c15;
+        self.0 = (p as u64) ^ ((p >> 64) as u64);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
 
 /// A min-heap that supports O(log n) insert, pop-min, and remove-by-id.
 ///
@@ -11,14 +40,14 @@ use std::collections::HashMap;
 #[derive(Debug)]
 pub struct IndexHeap<K: Ord + Copy> {
     data: Vec<(K, u64)>,
-    positions: HashMap<u64, usize>,
+    positions: HashMap<u64, usize, BuildHasherDefault<IdHasher>>,
 }
 
 impl<K: Ord + Copy> IndexHeap<K> {
     pub fn new() -> Self {
         IndexHeap {
             data: Vec::new(),
-            positions: HashMap::new(),
+            positions: HashMap::default(),
         }
     }
 
