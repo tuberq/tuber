@@ -86,10 +86,8 @@ impl<K: Ord + Copy> IndexHeap<K> {
         if self.positions.contains_key(&id) {
             return false;
         }
-        let idx = self.data.len();
         self.data.push((key, id));
-        self.positions.insert(id, idx);
-        self.sift_down(idx);
+        self.sift_down(self.data.len() - 1);
         true
     }
 
@@ -125,59 +123,64 @@ impl<K: Ord + Copy> IndexHeap<K> {
     }
 
     fn remove_at(&mut self, idx: usize) -> (K, u64) {
-        let last = self.data.len() - 1;
-        let removed = self.data[idx];
+        let removed = self.data.swap_remove(idx);
         self.positions.remove(&removed.1);
-
-        if idx == last {
-            self.data.pop();
-        } else {
-            self.data[idx] = self.data[last];
-            self.positions.insert(self.data[idx].1, idx);
-            self.data.pop();
-            self.sift_down(idx);
-            self.sift_up(idx);
+        // The last entry has taken its place, and goes one way or the other.
+        if idx < self.data.len() {
+            if idx > 0 && self.data[idx] < self.data[(idx - 1) / 2] {
+                self.sift_down(idx);
+            } else {
+                self.sift_up(idx);
+            }
         }
         removed
     }
 
-    /// Sift element at `k` towards the root (swap with parent while smaller).
+    /// Sift element at `k` towards the root. It's held aside while each
+    /// parent larger than it moves down into the hole, so an entry that
+    /// moves has its position written once, not at both ends of a swap.
     fn sift_down(&mut self, mut k: usize) {
+        let entry = self.data[k];
         while k > 0 {
             let parent = (k - 1) / 2;
-            if self.data[parent] <= self.data[k] {
+            if self.data[parent] <= entry {
                 break;
             }
-            self.swap(k, parent);
+            self.place(k, self.data[parent]);
             k = parent;
         }
+        self.place(k, entry);
     }
 
-    /// Sift element at `k` towards the leaves (swap with smallest child).
+    /// Sift element at `k` towards the leaves, the smaller child moving up
+    /// into the hole each time, as in `sift_down`.
     fn sift_up(&mut self, mut k: usize) {
+        let entry = self.data[k];
+        let len = self.data.len();
         loop {
             let left = k * 2 + 1;
-            let right = k * 2 + 2;
-            let mut smallest = k;
-
-            if left < self.data.len() && self.data[left] < self.data[smallest] {
-                smallest = left;
-            }
-            if right < self.data.len() && self.data[right] < self.data[smallest] {
-                smallest = right;
-            }
-            if smallest == k {
+            if left >= len {
                 break;
             }
-            self.swap(k, smallest);
-            k = smallest;
+            let right = left + 1;
+            let child = if right < len && self.data[right] < self.data[left] {
+                right
+            } else {
+                left
+            };
+            if self.data[child] >= entry {
+                break;
+            }
+            self.place(k, self.data[child]);
+            k = child;
         }
+        self.place(k, entry);
     }
 
-    fn swap(&mut self, a: usize, b: usize) {
-        self.data.swap(a, b);
-        self.positions.insert(self.data[a].1, a);
-        self.positions.insert(self.data[b].1, b);
+    /// Puts `entry` at `k` and records that it's there.
+    fn place(&mut self, k: usize, entry: (K, u64)) {
+        self.data[k] = entry;
+        self.positions.insert(entry.1, k);
     }
 }
 
@@ -190,6 +193,43 @@ impl<K: Ord + Copy> Default for IndexHeap<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A position a sift leaves stale makes remove_by_id take out the wrong
+    // entry, so check every one after each of a run of random operations.
+    #[test]
+    fn test_heap_positions_follow_every_move() {
+        let mut h: IndexHeap<(u32, u64)> = IndexHeap::new();
+        let mut live = std::collections::BTreeSet::new();
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for id in 0..3000u64 {
+            match next() % 4 {
+                0 | 1 => {
+                    let key = ((next() % 50) as u32, id);
+                    assert!(h.insert(key, id));
+                    live.insert((key, id));
+                }
+                2 => assert_eq!(h.pop(), live.pop_first()),
+                _ if !live.is_empty() => {
+                    let n = next() as usize % live.len();
+                    let (key, victim) = *live.iter().nth(n).unwrap();
+                    assert_eq!(h.remove_by_id(victim), Some((key, victim)));
+                    live.remove(&(key, victim));
+                }
+                _ => assert_eq!(h.remove_by_id(u64::MAX), None),
+            }
+            assert_eq!(h.positions.len(), h.data.len());
+            for (i, &(_, id)) in h.data.iter().enumerate() {
+                assert_eq!(h.positions[&id], i);
+            }
+        }
+        assert_eq!(h.len(), live.len());
+    }
 
     // Mirrors cttest_heap_insert_one
     #[test]
