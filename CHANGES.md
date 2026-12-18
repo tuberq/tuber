@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-**Taking a job from a long queue costs less.** A tube's ready queue is a heap with a map from each job to its place in it, written for every job a reserve moves. The map hashed with SipHash, which is made to stand up to keys a client picks, and each move wrote two places. Job ids are tuber's own, so the map now hashes with a few multiplies and shifts, and a move writes once. With a backlog building, tuber's own work per reserved and deleted job falls 13%, and 15% draining 300,000 jobs. Most of a job's time is the kernel's, for the socket, which is unchanged, so jobs per second rise less: about 10% for a drain on one core, within the noise of the runs.
+**Finding a job costs less.** Tuber keeps its jobs, connections and TOAST bodies in hash maps keyed by their ids, and a tube's ready queue is a heap with a map from each job to its place in it, written for every job a reserve moves. All of them hashed with SipHash, which is made to stand up to keys a client picks, and each move in the heap wrote two places. Tuber hands these ids out itself, so they now hash with a few multiplies and shifts, and a move writes once. Tube names and other keys a client picks still use SipHash. Tuber's own work falls 19% for a job put, reserved and deleted while a backlog builds, and 8% for a put. Most of a job's time is the kernel's, for the socket, so a server short of CPU gains less: draining 300,000 jobs on one core took 6% less CPU a job, and ran about 8% faster, within the noise of the runs.
 
 ## v0.34.1
 
