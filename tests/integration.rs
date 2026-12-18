@@ -1529,6 +1529,7 @@ async fn test_stats_format_complete() {
         "job-disconnects:",
         "job-loss-buries:",
         "total-jobs:",
+        "total-jobs-created:",
         "max-job-size:",
         "current-tubes:",
         "current-connections:",

@@ -4340,6 +4340,7 @@ impl ServerState {
              job-disconnects: {}\n\
              job-loss-buries: {}\n\
              total-jobs: {}\n\
+             total-jobs-created: {}\n\
              max-job-size: {}\n\
              current-jobs-size: {}\n\
              max-jobs-size: {}\n\
@@ -4417,6 +4418,9 @@ impl ServerState {
             self.stats.disconnect_ct,
             self.stats.loss_bury_ct,
             self.stats.total_jobs_ct,
+            // Ids are handed out in order and never again, and with -b the
+            // WAL keeps the high-water mark, so this outlasts a restart.
+            self.next_job_id - 1,
             self.max_job_size,
             self.total_job_bytes,
             self.max_job_bytes.unwrap_or(0),
