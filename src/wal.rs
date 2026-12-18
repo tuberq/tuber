@@ -14,6 +14,7 @@ use jiff::Timestamp;
 
 use crate::body_store::BodyStore;
 use crate::body_store::DurablePoint;
+use crate::id_hash::IdMap;
 use crate::job::{BodyId, BodyRef, Bury, HeldUntil, Job, JobExt, JobState};
 use crate::progress::{Progress, percent};
 use crate::session::SessionId;
@@ -511,7 +512,7 @@ impl StoredSetting {
 /// What [`Wal::replay`] returns: `(jobs, next_job_id, idempotency
 /// tombstones, orphaned body ids)`.
 pub type ReplayOutcome = (
-    HashMap<u64, Box<Job>>,
+    IdMap<u64, Box<Job>>,
     u64,
     Vec<IdpTombstone>,
     Vec<BodyId>,
@@ -3205,7 +3206,7 @@ impl Wal {
     /// `skip_corrupt` lets it set the segment aside as `.corrupt` and go on.
     /// A copy it can't write is an error still, with the segment left whole.
     pub fn replay(&mut self) -> io::Result<ReplayOutcome> {
-        let mut jobs: HashMap<u64, Box<Job>> = HashMap::new();
+        let mut jobs: IdMap<u64, Box<Job>> = IdMap::default();
         let mut max_id: u64 = 0;
         // Live cooldowns by (tube, key), the latest record winning. Legacy
         // ones, rebuilt from a pre-v8 delete record, have no record of their
@@ -6028,7 +6029,7 @@ mod tests {
     }
 
     /// The buried jobs a replay returned, in the order they were buried.
-    fn bury_order(jobs: &HashMap<u64, Box<Job>>) -> Vec<u64> {
+    fn bury_order(jobs: &IdMap<u64, Box<Job>>) -> Vec<u64> {
         let buried = jobs.values().filter(|j| j.state == JobState::Buried);
         let mut order: Vec<(u64, u64)> = buried
             .map(|j| (j.bury.as_ref().unwrap().at, j.id))
@@ -6065,7 +6066,7 @@ mod tests {
             wal.write_put(&mut jobs[id - 1]).unwrap();
         }
         drop(wal);
-        let check_reasons = |jobs: &HashMap<u64, Box<Job>>| {
+        let check_reasons = |jobs: &IdMap<u64, Box<Job>>| {
             for id in 1..=5 {
                 let want = (id % 2 == 0).then(|| format!("Err::N{id}"));
                 assert_eq!(jobs[&id].bury_reason(), want.as_deref(), "job {id}");

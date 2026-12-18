@@ -16,6 +16,7 @@ use self::status::{Health, RecentCount};
 pub use self::status::{Report, Status};
 use crate::body_store::BodyStore;
 use crate::con::ConKeys;
+use crate::id_hash::IdMap;
 use crate::conn::{ConnState, ReserveMode, WatchedTube};
 use crate::job::{BodyId, BodyRef, Bury, HeldUntil, Job, JobExt, JobState, URGENT_THRESHOLD};
 use crate::net::{self, Conn, Listener};
@@ -602,7 +603,7 @@ struct GroupWaits {
 }
 
 impl GroupWaits {
-    fn push(&mut self, id: u64, jobs: &HashMap<u64, Box<Job>>) {
+    fn push(&mut self, id: u64, jobs: &IdMap<u64, Box<Job>>) {
         if self.ids.len() >= self.prune_at {
             self.ids.retain(|&id| still_waits(jobs, id));
             crate::shrink::shrink_if_sparse(&mut self.ids);
@@ -613,7 +614,7 @@ impl GroupWaits {
 
     /// Whether any of the jobs still waits, dropping stale ids until one is
     /// found. The newest are checked first: the likeliest to still wait.
-    fn any(&mut self, jobs: &HashMap<u64, Box<Job>>) -> bool {
+    fn any(&mut self, jobs: &IdMap<u64, Box<Job>>) -> bool {
         while let Some(&id) = self.ids.last() {
             if still_waits(jobs, id) {
                 return true;
@@ -627,7 +628,7 @@ impl GroupWaits {
 /// Whether `aft:` job `id` may still be held by its group: it hasn't been
 /// released (`ServerState::held_by_group`, less the group's own state). One
 /// that has left that state never returns to it.
-fn still_waits(jobs: &HashMap<u64, Box<Job>>, id: u64) -> bool {
+fn still_waits(jobs: &IdMap<u64, Box<Job>>, id: u64) -> bool {
     jobs.get(&id).is_some_and(|j| j.never_ready())
 }
 
@@ -659,11 +660,11 @@ struct ServerState {
     // rehash-growth spike (old + new table live simultaneously) scale
     // with slot size, and at millions of jobs a by-value Job (208 B)
     // made both material. Cost: one deref per lookup, one alloc per put.
-    jobs: HashMap<u64, Box<Job>>,
+    jobs: IdMap<u64, Box<Job>>,
     tubes: HashMap<String, Tube>,
     /// The connections that have sent a command, and what's left of those that
     /// closed with their session's jobs in hand (`ConnState::detached`).
-    conns: HashMap<u64, ConnState>,
+    conns: IdMap<u64, ConnState>,
     /// Every session, and the entry in `conns` that has it.
     sessions: HashMap<Arc<crate::session::SessionId>, u64>,
     next_job_id: u64,
@@ -858,9 +859,9 @@ impl ServerState {
         };
 
         ServerState {
-            jobs: HashMap::new(),
+            jobs: IdMap::default(),
             tubes,
-            conns: HashMap::new(),
+            conns: IdMap::default(),
             sessions: HashMap::new(),
             next_job_id: 1,
 
@@ -1156,7 +1157,7 @@ impl ServerState {
     /// future change to `job_memory_cost` can't miss the restore path.
     /// Sums the cost in the same single pass that collects the ids the
     /// caller needs for index rebuilding; returns those ids (map order).
-    fn adopt_jobs(&mut self, jobs: HashMap<u64, Box<Job>>) -> Vec<u64> {
+    fn adopt_jobs(&mut self, jobs: IdMap<u64, Box<Job>>) -> Vec<u64> {
         debug_assert!(
             self.jobs.is_empty(),
             "adopt_jobs replaces the whole table; adopting over live jobs would corrupt accounting"
@@ -3563,7 +3564,7 @@ impl ServerState {
     /// Takes the jobs map rather than `&mut self` so `cmd_touch_all` can call it
     /// while holding a borrow of the connection.
     fn touch_job(
-        jobs: &mut HashMap<u64, Box<Job>>,
+        jobs: &mut IdMap<u64, Box<Job>>,
         conn_id: u64,
         id: u64,
         now: Instant,

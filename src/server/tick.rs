@@ -390,7 +390,7 @@ impl ServerState {
     /// Restore jobs from WAL replay into server state.
     pub(super) fn restore_jobs(
         &mut self,
-        jobs: HashMap<u64, Box<Job>>,
+        jobs: IdMap<u64, Box<Job>>,
         next_job_id: u64,
         tombstones: Vec<IdpTombstone>,
     ) {

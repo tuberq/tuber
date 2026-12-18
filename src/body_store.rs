@@ -22,7 +22,7 @@
 // reconstructed on startup by walking each segment's headers; body bytes
 // are skipped, so recovery cost is bounded by job count, not body volume.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::FileExt;
@@ -31,6 +31,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::id_hash::IdMap;
 use crate::job::BodyId;
 use crate::progress::{Progress, percent};
 use crate::wal::{
@@ -166,7 +167,7 @@ struct Inner {
     /// first body is written.
     current_seq: Option<u64>,
     next_seq: u64,
-    index: HashMap<BodyId, BodyLocation>,
+    index: IdMap<BodyId, BodyLocation>,
     /// The furthest point a completed fsync covered (`BodyStore::fsync`).
     synced: Option<DurablePoint>,
     /// An fsync failed. The kernel may have dropped the pages it couldn't
@@ -404,7 +405,7 @@ impl BodyStore {
         }
 
         let mut segments: BTreeMap<u64, Segment> = BTreeMap::new();
-        let mut index: HashMap<BodyId, BodyLocation> = HashMap::new();
+        let mut index: IdMap<BodyId, BodyLocation> = IdMap::default();
         let mut startup_changes = Vec::new();
         let mut max_body_id: u64 = 0;
         let mut total_bytes_acc: u64 = 0;
