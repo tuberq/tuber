@@ -133,6 +133,35 @@ give the size of a batch: `cmd-put` counts single puts as well as batched ones.
 | `platform` | Platform identifier |
 | `rusage-utime` | User CPU time (seconds.microseconds) |
 | `rusage-stime` | System CPU time (seconds.microseconds) |
+| `threads` | Threads that serve connections and run the queue (`--threads`) |
+| `threads-busy-percent` | How much of the last minute those threads spent running, averaged over them. [When to add a thread](#threads) |
+| `engine-busy-percent` | How much of the last minute the queue's engine spent on commands and ticks. It runs on one thread at a time |
+| `threads-busy-seconds`, `engine-busy-seconds` | The same, as seconds since the server started, the threads' summed over them |
+
+### Threads
+
+`--threads` is how many threads serve connections and run the queue. One, the
+default, costs the least CPU a job: below full load, 40 to 50% less than a
+thread per core, with the same or better throughput and latency. At full load
+more threads take more. [The numbers](performance.md#threads).
+
+Every command goes through the queue's engine, which runs on one thread at a
+time however many there are. The rest of the work, most of it, is reading and
+writing the connections: the engine was about 15% of it in tests. So:
+
+| `threads-busy-percent`, for a while | `engine-busy-percent` | So |
+|---|---|---|
+| under 70 | | Enough threads |
+| over 70 | well under 100 | Another thread would help |
+| over 70 | near 100 | The engine is the limit, and another thread won't help. Batches will: `put-batch`, `reserve-batch`, `delete-batch` |
+
+A thread waiting for a WAL fsync counts as busy, since it can't do anything
+else. Changing `--threads` takes a restart. In Prometheus:
+
+```promql
+rate(tuber_threads_busy_seconds_total[10m]) / tuber_threads > 0.7
+  and rate(tuber_engine_busy_seconds_total[10m]) < 0.8
+```
 
 ### Write-ahead log
 
@@ -514,6 +543,7 @@ how the server is.
 | `tuber_waiting_current` | Current waiting connections |
 | `tuber_tubes_current` | Current number of tubes |
 | `tuber_uptime_seconds` | Server uptime |
+| `tuber_threads` | Threads that serve connections and run the queue (`--threads`) |
 
 ### Counters (cumulative)
 
@@ -527,6 +557,8 @@ how the server is.
 | `tuber_job_loss_buries_total` | Total jobs buried for being lost `--max-losses` times in a row |
 | `tuber_connections_total` | Total connections |
 | `tuber_cmd_total{cmd="<name>"}` | Per-command counters |
+| `tuber_threads_busy_seconds_total` | Time the threads spent running, summed over them: `rate()` divided by `tuber_threads` is how busy they are. [When to add a thread](#threads) |
+| `tuber_engine_busy_seconds_total` | Time the queue's engine spent on commands and ticks: `rate()` is how busy it is, of one thread |
 
 ### Per-tube metrics
 

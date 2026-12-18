@@ -372,6 +372,29 @@ async fn gather_metrics(beanstalk_addr: &str) -> io::Result<String> {
         &stats,
         "uptime",
     );
+    // Whether another thread would help: rate(threads busy) / threads near 1
+    // says the threads are, and rate(engine busy) near 1 that one more won't.
+    prom_gauge(
+        &mut out,
+        "tuber_threads",
+        "Threads that serve connections and run the queue (--threads)",
+        &stats,
+        "threads",
+    );
+    prom_counter(
+        &mut out,
+        "tuber_threads_busy_seconds_total",
+        "Time the threads spent running tasks, summed over them",
+        &stats,
+        "threads-busy-seconds",
+    );
+    prom_counter(
+        &mut out,
+        "tuber_engine_busy_seconds_total",
+        "Time the queue's engine spent on commands and ticks; it runs on one thread at a time",
+        &stats,
+        "engine-busy-seconds",
+    );
     prom_gauge(
         &mut out,
         "tuber_maxrss_bytes",

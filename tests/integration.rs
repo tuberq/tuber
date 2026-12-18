@@ -1487,6 +1487,58 @@ async fn test_put_without_extensions_still_works() {
 // Phase 5: Stats format, SIGUSR1, verbose flag
 // ---------------------------------------------------------------------------
 
+/// `stats` says how many threads the runtime has and how long they, and the
+/// engine, have been busy, and `/metrics` has the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stats_say_how_busy_the_threads_and_the_engine_are() {
+    let srv = TestServer::start().await;
+    let mut c = srv.connect().await;
+    for id in 1..=100 {
+        c.mustsend("put 0 0 60 1\r\nx\r\n").await;
+        c.ckresp(&format!("INSERTED {id}\r\n")).await;
+    }
+    c.mustsend("stats\r\n").await;
+    let body = c.read_ok_body().await;
+    let field = |name: &str| -> f64 {
+        let prefix = format!("{name}: ");
+        body.lines()
+            .find_map(|l| l.strip_prefix(prefix.as_str()))
+            .unwrap_or_else(|| panic!("no {name} in {body}"))
+            .parse()
+            .unwrap()
+    };
+    assert_eq!(field("threads"), 2.0);
+    assert!(field("threads-busy-seconds") > 0.0, "{body}");
+    assert!(field("engine-busy-seconds") > 0.0, "{body}");
+    for percent in ["threads-busy-percent", "engine-busy-percent"] {
+        assert!((0.0..=100.0).contains(&field(percent)), "{body}");
+    }
+
+    let ml = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mport = ml.local_addr().unwrap().port();
+    let baddr = format!("127.0.0.1:{}", srv.port);
+    tokio::spawn(async move {
+        tuber::metrics::serve_with_listener(ml, baddr).await.ok();
+    });
+    let mut s = TcpStream::connect(("127.0.0.1", mport)).await.unwrap();
+    s.write_all(b"GET /metrics HTTP/1.1\r\nHost: t\r\n\r\n")
+        .await
+        .unwrap();
+    let mut resp = Vec::new();
+    s.read_to_end(&mut resp).await.unwrap();
+    let resp = String::from_utf8(resp).unwrap();
+    assert!(resp.contains("\ntuber_threads 2\n"), "{resp}");
+    for counter in [
+        "tuber_threads_busy_seconds_total",
+        "tuber_engine_busy_seconds_total",
+    ] {
+        assert!(
+            resp.contains(&format!("# TYPE {counter} counter\n{counter} ")),
+            "{resp}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_stats_format_complete() {
     let srv = TestServer::start().await;
@@ -1553,6 +1605,11 @@ async fn test_stats_format_complete() {
         "binlog-total-bytes:",
         "binlog-generation:",
         "rusage-maxrss:",
+        "threads:",
+        "threads-busy-percent:",
+        "engine-busy-percent:",
+        "threads-busy-seconds:",
+        "engine-busy-seconds:",
         "draining:",
         "id:",
         "hostname:",
