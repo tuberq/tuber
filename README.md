@@ -17,7 +17,7 @@ Job queues today fall into two camps, and both make compromises.
 
 **Tuber takes both.** Metadata stays in RAM for fast reserve/release/delete, backed by an optional write-ahead log for durability. **Larger job bodies live on disk, not in RAM** — they're offloaded using a TOAST-style scheme (inspired by PostgreSQL), so memory usage stays bounded regardless of payload size or queue depth. Small bodies (≤ 256 B, typical for UUIDs, IDs, short envelopes) ride along inside their WAL record — they're never copied to the body store, so they avoid TOAST overhead entirely. You get RAM-speed coordination with disk-scale capacity, in a single binary with no database to tune. Unlike beanstalkd — which keeps every job body resident in memory — tuber's RAM footprint is a function of job *count*, not job *size*.
 
-Tuber is wire-compatible with [beanstalkd](https://github.com/beanstalkd/beanstalkd), so [dozens of client libraries](https://github.com/beanstalkd/beanstalkd/wiki/Client-Libraries) work out of the box across every major language. For Tuber's extended features (idempotency, job groups, concurrency keys, batches) from Ruby, use the [`tuber` gem](https://github.com/tuberq/tuber-gem).
+Tuber is wire-compatible with [beanstalkd](https://github.com/beanstalkd/beanstalkd), so [dozens of client libraries](https://github.com/beanstalkd/beanstalkd/wiki/Client-Libraries) work out of the box across every major language. For Tuber's extended features (idempotency, job groups, concurrency keys, batches) from Ruby, use the [`tuber` gem](https://github.com/tuberq/tuber-ruby).
 
 ### Feature Comparison
 
@@ -550,7 +550,7 @@ is the frame limit: 16 MiB, or one job of `--max-job-size` if that's larger.
 Two clients check for you:
 
 - `tuber put` sends the lines it reads from stdin in batches.
-- The Ruby [`tuber` gem](https://github.com/tuberq/tuber-gem) (0.11+) has
+- The Ruby [`tuber` gem](https://github.com/tuberq/tuber-ruby) (0.11+) has
   `Tube#put_batch`, which takes `[body, options]` pairs, splits a long list to
   fit the server's limits, and falls back to one `put` per job on a server
   without `put-batch`.

@@ -166,7 +166,7 @@ TLS 1.3 only.
 ## Clients
 
 - **tuber-cli and tuber-rs** use rustls.
-- **tuber-gem** uses Ruby's OpenSSL. Put the key, and a certificate made
+- **tuber-ruby** uses Ruby's OpenSSL. Put the key, and a certificate made
   from it, on the `SSLContext`. Set `verify_mode = VERIFY_NONE` and
   `verify_hostname = false`. Then, after `connect` and before sending
   anything, check `peer_cert.public_key.raw_public_key` against the service

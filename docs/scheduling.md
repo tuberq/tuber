@@ -25,7 +25,7 @@ after:   web  worker ──(sync at boot)──▶ tuber ◀──reserve── 
 
 ## Quick start
 
-From Ruby, with [tuber-gem](https://github.com/tuberq/tuber-gem) 0.7.0 or
+From Ruby, with [tuber-ruby](https://github.com/tuberq/tuber-ruby) 0.7.0 or
 later. Its README lists every option `s.add` takes.
 
 ```ruby
