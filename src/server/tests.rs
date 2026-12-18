@@ -7468,7 +7468,7 @@ fn a_cycle_restored_from_the_wal_is_searched_safely_and_freed_by_a_delete() {
     // both sides ends, one that would close another cycle through them is
     // refused, other work goes on, and deleting x's job frees the rest.
     let mut s = make_state();
-    let mut jobs = HashMap::new();
+    let mut jobs = IdMap::default();
     for (id, group, after) in [(1, "x", "y"), (2, "y", "x"), (3, "p", "q"), (4, "q", "p")] {
         let mut job = Box::new(Job::new(
             id,

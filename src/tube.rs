@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::heap::IndexHeap;
+use crate::id_hash::IdMap;
 use crate::histogram::Histogram;
 use crate::job::{Job, JobState};
 
@@ -210,7 +211,7 @@ pub struct ReadyQueue {
     /// pair's jobs share one allocation of each key's name.
     keyed: BTreeSet<(KeyPair, ReadyKey)>,
     /// Each keyed job's entry in `keyed`, so a job can be removed by id.
-    entry_of: HashMap<u64, (KeyPair, ReadyKey)>,
+    entry_of: IdMap<u64, (KeyPair, ReadyKey)>,
     /// The best job of each pair of keys, ordered by its `rate:` key, or none,
     /// and then ready key.
     con_heads: BTreeSet<(Option<Arc<str>>, ReadyKey)>,
