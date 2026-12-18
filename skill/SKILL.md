@@ -429,7 +429,7 @@ Each entry takes `name`, `tube`, `body` (a string is put verbatim; a JSON
 object or array is put as written, less whitespace), and exactly one of
 `cron` (with an optional `zone`), `every` (seconds, or `"10m"`, with an
 optional `offset`) or `spec` (as tuber reads it). Optional: `pri`, `delay`,
-`ttr` (defaults 65536, 0, 120, as tuber-gem and `put` have them), `idp`,
+`ttr` (defaults 65536, 0, 120, as tuber-ruby and `put` have them), `idp`,
 `con`, `grp`, `aft` (the tag's value, e.g. `"con": "maintenance:2"`), and
 `catchup` (`"once"`, the default; `"never"` or
 `false`; or seconds). An unknown key is an error, so a misspelled `zone` can't

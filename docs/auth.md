@@ -39,7 +39,7 @@ Two listeners, side by side:
 
 1. **Plain HTTP, no auth.** The upgrade listener (`GET /tuber` with
    `Upgrade: tuber`, then the protocol) and `http://` addresses in tuber-cli,
-   tuber-rs and tuber-gem. No proxy and no TLS crates. Tuber reads no identity
+   tuber-rs and tuber-ruby. No proxy and no TLS crates. Tuber reads no identity
    headers yet, so the listener could sit wherever the plain one can, but it
    defaults to loopback so that phase two needs no change of flags. It's the
    first thing a beanstalkd client can't speak; `-l/-p` stays for those.

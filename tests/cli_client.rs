@@ -321,7 +321,7 @@ fn put_that_is_accepted_or_deduplicated_exits_zero() {
 
 #[test]
 fn put_defaults_to_priority_65536_and_ttr_120() {
-    // As tuber-gem and beaneater put, so a job put by hand queues
+    // As tuber-ruby and beaneater put, so a job put by hand queues
     // alongside theirs rather than ahead.
     let server = Server::start(&[]);
     let put = run(&["put", "-a", &server.addr(), "x"], &[], None);
