@@ -1,5 +1,11 @@
 # Changes
 
+## Unreleased
+
+**`tuber put` no longer takes a reply it can't read for a job put, or puts a batch twice.** It counted any reply starting `INSERTED ` as a job in, so a put answered `INSERTED one` exited 0. And a `put-batch` answered with anything but `INSERTED_BATCH` or a refusal was taken as refused whole, and its lines put again one at a time: if the batch had gone in, each job went in twice. A reply that isn't one the command has, or a refusal, now stops the run with an error naming it, since what the command did isn't known, and nothing after it on that connection can be read. `tuber work` drops such a connection and connects again, where it read on.
+
+**`http://` addresses are checked before anything is sent.** `tuber put` and `tuber work` sent an address's path as written, so a `#` fragment or a space went into the request line, and a line break started a header of its own. A user, a port outside 1 to 65535, a missing host, or an IPv6 host outside its brackets came to light only on connecting, or for `http://::1:8080` not at all. Each is now refused, saying why, before connecting.
+
 ## v0.35.0
 
 **Upgrading from 0.34.1: a busy server may want `--threads`.** The server now runs on one thread unless `--threads` says more, where it ran one per core. In tests on a 4-core VM, one thread took about 20,000 jobs a second, each put, reserved and deleted. A server whose `threads-busy-percent` stays over 70 wants `--threads 2`. The WAL and TOAST formats are unchanged, and going back to 0.34.1 loses nothing but the new fields below. 0.34.1 refuses a flag it doesn't know, so to keep the way back open, set `TUBER_THREADS` rather than `--threads`.

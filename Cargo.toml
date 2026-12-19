@@ -24,6 +24,10 @@ jiff = { version = "0.2", features = ["tzdb-bundle-always"] }
 
 [dev-dependencies]
 tempfile = "3"
+# tests/conformance.rs: the conformance suite's JSON, and the sha256 its
+# results file gives each case.
+serde_json = "1"
+sha2 = "0.10"
 
 [[bench]]
 name = "throughput"

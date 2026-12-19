@@ -66,7 +66,11 @@ impl HttpAddr {
 }
 
 /// The `http://` address in `addr`, or `None` if it isn't one. `https://` is
-/// refused for now: the client has no TLS.
+/// refused for now: the client has no TLS. So is anything that can't be sent
+/// as it's written, before anything is: a user (`http://user@host`), a
+/// fragment (`#top`), a space or control byte in the path, a port that isn't
+/// 1 to 65535, or an IPv6 host outside its brackets, where it can't be told
+/// which colon starts the port.
 pub fn http_addr(addr: &str) -> Option<io::Result<HttpAddr>> {
     if addr.starts_with("https://") {
         return Some(Err(io::Error::new(
@@ -75,28 +79,68 @@ pub fn http_addr(addr: &str) -> Option<io::Result<HttpAddr>> {
         )));
     }
     let rest = addr.strip_prefix("http://")?;
-    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-    if authority.is_empty() || authority.contains('@') {
-        return Some(Err(io::Error::new(
+    let refused = |why: &str| {
+        io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("{addr}: expected http://host[:port][/path]"),
+            format!("{addr:?}: {why}; expected http://host[:port][/path]"),
+        )
+    };
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    if authority.contains('@') {
+        return Some(Err(refused("a user or password can't be sent")));
+    }
+    // A port follows the host, after the brackets of an IPv6 one.
+    let (host, port) = match authority.strip_prefix('[') {
+        Some(bracketed) => match bracketed.split_once(']') {
+            Some((host, "")) => (host, None),
+            Some((host, after)) => match after.strip_prefix(':') {
+                Some(port) => (host, Some(port)),
+                None => return Some(Err(refused("a port goes after a colon"))),
+            },
+            None => return Some(Err(refused("an IPv6 host's [ has no ]"))),
+        },
+        None if authority.matches(':').count() > 1 => {
+            return Some(Err(refused("an IPv6 host goes in brackets, as [::1]")));
+        }
+        None => match authority.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        },
+    };
+    let bracketed = authority.starts_with('[');
+    let host_ok = !host.is_empty()
+        && host.bytes().all(|b| match bracketed {
+            true => b.is_ascii_hexdigit() || b == b':' || b == b'.',
+            false => b.is_ascii_alphanumeric() || b == b'-' || b == b'.' || b == b'_',
+        });
+    if !host_ok {
+        return Some(Err(refused("no host, or one that isn't a name or address")));
+    }
+    let port = match port {
+        None => 80,
+        Some(port) => match port.parse::<u16>() {
+            Ok(n) if n > 0 && port.bytes().all(|b| b.is_ascii_digit()) => n,
+            _ => return Some(Err(refused("a port is a number from 1 to 65535"))),
+        },
+    };
+    if path.contains('#') {
+        return Some(Err(refused("a fragment (#) isn't sent")));
+    }
+    if path.bytes().any(|b| b <= b' ' || b == 0x7f) {
+        return Some(Err(refused(
+            "a path can't hold a space or control character",
         )));
     }
-    // A port follows the last colon, unless that's inside an IPv6 address's
-    // brackets.
-    let has_port = authority
-        .rfind(':')
-        .is_some_and(|i| !authority[i..].contains(']'));
-    let connect = match has_port {
-        true => authority.to_string(),
-        false => format!("{authority}:80"),
-    };
     let path = match path {
         "" | "/" => crate::http::TUBER_PATH,
         path => path,
     };
+    let host = match bracketed {
+        true => format!("[{host}]"),
+        false => host.to_string(),
+    };
     Some(Ok(HttpAddr {
-        connect,
+        connect: format!("{host}:{port}"),
         host: authority.to_string(),
         path: path.to_string(),
     }))
@@ -297,9 +341,67 @@ mod tests {
             "http://",
             "http:///tuber",
             "http://u@q",
+            // Sent, it would end the request line, and the rest would be a
+            // header of its own.
+            "http://q/tuber\r\nX-Injected: yes",
+            "http://[::1",
+            "http://[::1]8080",
+            "http://[q.example.com]",
         ] {
             let refused = http_addr(addr).unwrap().unwrap_err();
-            assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "{addr}");
+            assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "{addr:?}");
+        }
+    }
+
+    /// The suite's `vectors/http-addresses.json`, which `tests/conformance.rs`
+    /// reads where the suite is checked out: here too, as CI has no copy.
+    #[test]
+    fn http_addresses_are_read_as_the_conformance_vectors_say() {
+        for (addr, connect, path) in [
+            ("http://q.example.com", "q.example.com:80", "/tuber"),
+            ("http://q.example.com:8080", "q.example.com:8080", "/tuber"),
+            ("http://q.example.com/", "q.example.com:80", "/tuber"),
+            (
+                "http://q.example.com:8080/client1/tuber",
+                "q.example.com:8080",
+                "/client1/tuber",
+            ),
+            ("http://10.0.0.5:11301", "10.0.0.5:11301", "/tuber"),
+            ("http://[::1]:8080", "[::1]:8080", "/tuber"),
+            ("http://[::1]", "[::1]:80", "/tuber"),
+            (
+                "http://q.example.com/a@b/tuber",
+                "q.example.com:80",
+                "/a@b/tuber",
+            ),
+            (
+                "http://q.example.com/tuber?x=1",
+                "q.example.com:80",
+                "/tuber?x=1",
+            ),
+        ] {
+            let read = http(addr);
+            assert_eq!(
+                (read.connect.as_str(), read.path.as_str()),
+                (connect, path),
+                "{addr}"
+            );
+        }
+        for addr in [
+            "http://user:secret@q.example.com",
+            "http://@q.example.com",
+            "http://",
+            "http://:8080",
+            "http://q.example.com:0",
+            "http://q.example.com:65536",
+            "http://q.example.com:http",
+            "http://q.example.com/tuber#top",
+            "http://q.example.com/a b",
+            "http://q.example.com\r\n/tuber",
+            "http://::1:8080",
+        ] {
+            let refused = http_addr(addr).unwrap().unwrap_err();
+            assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "{addr:?}");
         }
     }
 
