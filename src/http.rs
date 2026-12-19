@@ -321,13 +321,11 @@ where
         // as commands. Trying again won't change that, so it's the address
         // that's wrong.
         Err(HeadError::TooLarge | HeadError::Malformed) => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "http://{host}{path} didn't answer in HTTP: if that's tuber's plain port, \
-                     give it as {host}, without http://"
-                ),
+            let answer = NotHttp(format!(
+                "http://{host}{path} didn't answer in HTTP: if that's tuber's plain port, \
+                 give it as {host}, without http://"
             ));
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, answer));
         }
     };
     let code = status_code(&head.start).unwrap_or(0);
@@ -346,8 +344,57 @@ where
         ),
         _ => format!("answered {status}"),
     };
-    Err(io::Error::new(kind, format!("http://{host}{path} {why}")))
+    let refused = NotUpgraded {
+        code,
+        message: format!("http://{host}{path} {why}"),
+    };
+    Err(io::Error::new(kind, refused))
 }
+
+/// The error inside the `io::Error` [`request_upgrade`] gives for an answer
+/// in HTTP that isn't a switch to tuber: a `401` from a proxy that wants a
+/// credential, a `503` from a tuber starting, a `101` to another protocol.
+#[derive(Debug)]
+pub struct NotUpgraded {
+    /// The status code, 0 for a status line without one.
+    pub code: u16,
+    message: String,
+}
+
+impl NotUpgraded {
+    /// The one in `e`, if it is one.
+    pub fn of(e: &io::Error) -> Option<&NotUpgraded> {
+        e.get_ref()?.downcast_ref()
+    }
+}
+
+impl std::fmt::Display for NotUpgraded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for NotUpgraded {}
+
+/// The error inside the `io::Error` [`request_upgrade`] gives when the other
+/// end doesn't answer in HTTP: most likely tuber's plain port, given as an
+/// `http://` address. The other way round is [`crate::client::AnsweredInHttp`].
+#[derive(Debug)]
+pub struct NotHttp(String);
+
+impl NotHttp {
+    pub fn is(e: &io::Error) -> bool {
+        e.get_ref().is_some_and(|inner| inner.is::<NotHttp>())
+    }
+}
+
+impl std::fmt::Display for NotHttp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotHttp {}
 
 #[cfg(test)]
 mod tests {

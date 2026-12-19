@@ -178,6 +178,8 @@ async fn put_batches<R: AsyncRead + Unpin>(
 /// first job it refuses, so the rest are sent again, to be refused or put
 /// each in turn as they were one at a time. A batch refused whole, for a
 /// line too big say, is put a line at a time, so each gets its own answer.
+/// A reply the client can't read ends the run: the batch may have gone in,
+/// and sending its lines again could put each twice.
 async fn put_batch(
     client: &mut TuberClient,
     batch: &[String],
@@ -191,14 +193,8 @@ async fn put_batch(
             .put_batch(job.pri, job.delay, job.ttr, rest, job.tags)
             .await?
         {
+            // Between one reply and one a job: the client checks.
             PutBatchReply::Tried(replies) => {
-                if replies.is_empty() || replies.len() > rest.len() {
-                    return Err(io::Error::other(format!(
-                        "put-batch of {} answered for {} jobs",
-                        rest.len(),
-                        replies.len()
-                    )));
-                }
                 for resp in &replies {
                     tally.record(resp)?;
                 }
