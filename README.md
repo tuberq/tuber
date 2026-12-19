@@ -1301,4 +1301,7 @@ Read more about it [on my blog](https://da.nmilne.com/shipping-a-job-queue-syste
 MIT, except `ee/`, which is BUSL-1.1 — see [LICENSE](LICENSE) and
 [ee/LICENSE](ee/LICENSE).
 
+Tuber is provided as is, with no warranty of any kind: it may lose or corrupt
+your jobs, and you're responsible for your own backups.
+
 Originally created by Keith Rarick and contributors. The original beanstalkd is licensed under the [MIT License](https://github.com/beanstalkd/beanstalkd/blob/master/LICENSE).
