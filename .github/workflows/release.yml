@@ -19,7 +19,25 @@ permissions:
   packages: write
 
 jobs:
+  # Nothing is built or published until the commit being released passes. CI
+  # tests main, but a tag can be on any commit. Clippy is left to CI: a lint
+  # new in a stable Rust shouldn't stop a release.
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - run: cargo test --locked --no-fail-fast
+
   build:
+    needs: test
     strategy:
       matrix:
         include:
@@ -103,6 +121,7 @@ jobs:
             tuber-*.tar.gz.sha256
 
   docker:
+    needs: test
     # A tag built again for its release files already has its image.
     if: github.event_name != 'workflow_dispatch' || inputs.tag == ''
     runs-on: ubuntu-latest
