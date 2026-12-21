@@ -27,7 +27,8 @@ use crate::outln;
 use crate::server::{CheckConfig, StartupCheck};
 use crate::standby;
 use crate::wal::{
-    Damaged, NewerFormat, WAL_VERSION, WAL_VERSION_MIN, Wal, WalConfig, format_bytes,
+    Damaged, NewerFormat, WAL_VERSION, WAL_VERSION_MAX, WAL_VERSION_MIN, Wal, WalConfig,
+    format_bytes,
 };
 
 /// Exit status: it opens cleanly.
@@ -203,7 +204,7 @@ fn check(args: &CheckArgs, report: &mut Report) -> Result<i32, String> {
     report.line(
         "Binary",
         format!(
-            "tuber {}, writes WAL v{WAL_VERSION} (reads v{WAL_VERSION_MIN}-v{WAL_VERSION}) and \
+            "tuber {}, writes WAL v{WAL_VERSION} (reads v{WAL_VERSION_MIN}-v{WAL_VERSION_MAX}) and \
              TOAST v{TOAST_VERSION} (reads v{TOAST_VERSION_NO_HEADER_CRC}-v{TOAST_VERSION})",
             env!("CARGO_PKG_VERSION")
         ),

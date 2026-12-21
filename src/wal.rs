@@ -57,9 +57,22 @@ const WAL_MAGIC: &[u8; 4] = b"TWAL";
 ///   reader skips the ids it doesn't know, so a later field needs no bump.
 ///   A setting record holds a `con:` key's limit, a `rate:` key's interval or
 ///   a tube's pause, so they outlast a restart ([`StoredSetting`]).
+/// - v11: integers are LEB128 varints, a record's job id and length too. A
+///   `FullJob`'s flags byte says which of its rarer parts follow, and its TTR
+///   is in seconds when it's whole. A `StateChange` holds its state and
+///   reason in one byte, its delay in an extension field, and no expiry.
+///   See `docs/wal-format.md`, "v11: varints".
+///
+/// The version this binary writes, unless [`WalConfig::format`] says
+/// otherwise.
 pub const WAL_VERSION: u32 = 10;
+/// The newest WAL version this binary reads: one past what it writes, so a
+/// directory a later release has written to can be started on by this one.
+pub const WAL_VERSION_MAX: u32 = 11;
 /// The oldest WAL version this binary reads.
 pub const WAL_VERSION_MIN: u32 = 3;
+/// The versions this binary can write ([`WalConfig::format`]).
+pub const WAL_VERSIONS_WRITTEN: std::ops::RangeInclusive<u32> = 10..=WAL_VERSION_MAX;
 
 // v6 body_kind discriminant values
 const BODY_KIND_INLINE: u8 = 0x00;
@@ -86,6 +99,9 @@ const WAL_VERSION_EXT_FIELDS: u32 = 10;
 const WAL_VERSION_SETTINGS: u32 = 10;
 /// First version whose losses count towards a job's loss streak.
 const WAL_VERSION_LOSS_STREAKS: u32 = 10;
+/// First version whose integers are varints, with the `FullJob` and
+/// `StateChange` layouts that came with them.
+const WAL_VERSION_VARINTS: u32 = 11;
 
 // Setting kinds
 const SETTING_UNKNOWN: u8 = 0;
@@ -110,6 +126,19 @@ const STATE_CHANGE_EXT_BURIED_AT: u8 = 1;
 const STATE_CHANGE_EXT_BURY_REASON: u8 = 2;
 const STATE_CHANGE_EXT_SESSION: u8 = 3;
 const STATE_CHANGE_EXT_JOINED_GROUP: u8 = 4;
+/// The new delay (v11), which v10 had in the fixed layout.
+const STATE_CHANGE_EXT_DELAY: u8 = 5;
+
+// A v11 FullJob's flags: which of its parts follow, and the TTR's unit.
+const FLAG_DELAY: u8 = 1 << 0;
+const FLAG_COUNTERS: u8 = 1 << 1;
+const FLAG_IDP_KEY: u8 = 1 << 2;
+const FLAG_GROUP: u8 = 1 << 3;
+const FLAG_AFTER_GROUP: u8 = 1 << 4;
+const FLAG_CON_KEY: u8 = 1 << 5;
+const FLAG_TTR_NANOS: u8 = 1 << 6;
+/// The one bit no v11 tuber sets.
+const FLAG_UNUSED: u8 = 1 << 7;
 
 /// Size of an id-mark record: type(1) + high_water(8) + payload_len(4) + crc(4).
 #[cfg(test)]
@@ -146,6 +175,8 @@ fn state_to_u8(state: JobState) -> u8 {
 }
 
 const STATE_DELETED: u8 = 0xFF;
+/// A deleted job's state in a v11 `StateChange`, whose state has three bits.
+const STATE_DELETED_V11: u8 = 7;
 
 // --- State change reason encoding ---
 
@@ -186,6 +217,52 @@ fn u8_to_state(v: u8) -> Option<JobState> {
         3 => Some(JobState::Buried),
         _ => None,
     }
+}
+
+// --- Varints (v11) ---
+
+/// `v` as LEB128: seven bits a byte, the lowest first, with the top bit set
+/// on every byte but the last. Returns the bytes and how many there are.
+fn varint(mut v: u64) -> ([u8; 10], usize) {
+    let mut out = [0; 10];
+    let mut n = 0;
+    while v >= 0x80 {
+        out[n] = v as u8 | 0x80;
+        v >>= 7;
+        n += 1;
+    }
+    out[n] = v as u8;
+    (out, n + 1)
+}
+
+/// The LEB128 value `data` starts with, and how many bytes it took.
+/// `Truncated` if `data` ends inside it. `InvalidData` if it's longer than
+/// it need be, which no tuber writes, or holds more than 64 bits.
+fn read_varint(data: &[u8]) -> Result<(u64, usize), WalError> {
+    let mut v = 0;
+    for (i, &byte) in data.iter().enumerate().take(10) {
+        if i == 9 && byte > 1 {
+            return Err(WalError::InvalidData);
+        }
+        v |= u64::from(byte & 0x7f) << (7 * i);
+        if byte & 0x80 == 0 {
+            if byte == 0 && i > 0 {
+                return Err(WalError::InvalidData);
+            }
+            return Ok((v, i + 1));
+        }
+    }
+    Err(WalError::Truncated)
+}
+
+/// A signed value as an unsigned one, small either side of 0: 0, -1, 1, -2
+/// become 0, 1, 2, 3.
+fn zigzag(v: i64) -> u64 {
+    ((v << 1) ^ (v >> 63)) as u64
+}
+
+fn unzigzag(v: u64) -> i64 {
+    (v >> 1) as i64 ^ -((v & 1) as i64)
 }
 
 // --- Error type ---
@@ -857,33 +934,84 @@ pub trait WalObserver: Send {
 
 // --- Serialization ---
 
-pub fn serialize_full_job(job: &Job) -> Vec<u8> {
+pub fn serialize_full_job(job: &Job, version: u32) -> Vec<u8> {
     // What a lost or buried job adds (`bury` and so on) isn't counted:
     // it's rewritten seldom, and the buffer grows.
-    let mut p = Payload::with_capacity(estimate_full_job_size(job) - Payload::HEADER - 4);
-    p.u32(job.priority);
-    p.u64(nanos(job.delay));
-    p.u64(nanos(job.ttr));
-    p.u64(job.created_at_epoch);
-    p.u8(state_to_u8(job.state));
-    for count in [
+    let size = estimate_full_job_size(job) - Payload::HEADER - 4;
+    let mut p = Payload::with_capacity(version, size);
+    let counts = [
         job.reserve_ct,
         job.timeout_ct,
         job.release_ct,
         job.bury_ct,
         job.kick_ct,
-    ] {
-        p.u32(count);
+    ];
+    let idp_key = job.idempotency_key();
+    let con_key = job.concurrency_key();
+    if p.varints() {
+        // A flag for each part that's often missing, which is then left out.
+        let ttr = nanos(job.ttr);
+        let mut flags = 0;
+        for (set, flag) in [
+            (!job.delay.is_zero(), FLAG_DELAY),
+            (counts != [0; 5], FLAG_COUNTERS),
+            (idp_key.is_some(), FLAG_IDP_KEY),
+            (job.group().is_some(), FLAG_GROUP),
+            (job.after_group().is_some(), FLAG_AFTER_GROUP),
+            (con_key.is_some(), FLAG_CON_KEY),
+            (!ttr.is_multiple_of(NANOS_PER_SEC), FLAG_TTR_NANOS),
+        ] {
+            if set {
+                flags |= flag;
+            }
+        }
+        p.u32(job.priority);
+        p.u8(state_to_u8(job.state));
+        p.u8(flags);
+        if flags & FLAG_DELAY != 0 {
+            p.u64(nanos(job.delay));
+        }
+        p.u64(if flags & FLAG_TTR_NANOS != 0 {
+            ttr
+        } else {
+            ttr / NANOS_PER_SEC
+        });
+        p.u64(job.created_at_epoch);
+        if flags & FLAG_COUNTERS != 0 {
+            counts.into_iter().for_each(|count| p.u32(count));
+        }
+        p.str16(&job.tube_name);
+        if let Some((key, until)) = idp_key {
+            p.str16(key);
+            p.u32(until.cooldown());
+        }
+        if let Some(group) = job.group() {
+            p.str16(group);
+        }
+        if let Some(group) = job.after_group() {
+            p.str16(group);
+        }
+        if let Some((key, limit)) = con_key {
+            p.str16(key);
+            p.u32(*limit);
+        }
+    } else {
+        p.u32(job.priority);
+        p.u64(nanos(job.delay));
+        p.u64(nanos(job.ttr));
+        p.u64(job.created_at_epoch);
+        p.u8(state_to_u8(job.state));
+        counts.into_iter().for_each(|count| p.u32(count));
+        p.str16(&job.tube_name);
+        // The `idp:` key and how long it's held after a delete, the groups,
+        // and the `con:` key and its limit.
+        p.opt_str16(idp_key.map(|(k, _)| k.as_str()));
+        p.u32(idp_key.map_or(0, |(_, until)| until.cooldown()));
+        p.opt_str16(job.group().map(String::as_str));
+        p.opt_str16(job.after_group());
+        p.opt_str16(con_key.map(|(k, _)| k.as_str()));
+        p.u32(con_key.map_or(0, |(_, l)| *l));
     }
-    p.str16(&job.tube_name);
-    // The `idp:` key and how long it's held after a delete, the groups, and
-    // the `con:` key and its limit.
-    p.opt_str16(job.idempotency_key().map(|(k, _)| k.as_str()));
-    p.u32(job.idempotency_key().map_or(0, |(_, until)| until.cooldown()));
-    p.opt_str16(job.group().map(String::as_str));
-    p.opt_str16(job.after_group());
-    p.opt_str16(job.concurrency_key().map(|(k, _)| k.as_str()));
-    p.u32(job.concurrency_key().map_or(0, |(_, l)| *l));
 
     // The body (v6): a kind, then inline bytes, or a TOAST body's id and
     // (v9) its CRC.
@@ -909,7 +1037,7 @@ pub fn serialize_full_job(job: &Job) -> Vec<u8> {
         p.ext(EXT_RATE_KEY, |p| p.raw(key.as_bytes()));
     }
     if let Some(bury) = &job.bury {
-        p.ext(EXT_BURIED_AT, |p| p.u64(bury.at));
+        p.ext(EXT_BURIED_AT, |p| p.fixed_u64(bury.at));
         if let Some(reason) = &bury.reason {
             p.ext(EXT_BURY_REASON, |p| p.raw(reason.as_bytes()));
         }
@@ -943,6 +1071,8 @@ fn nanos(d: Duration) -> u64 {
     d.as_nanos().min(u64::MAX.into()) as u64
 }
 
+const NANOS_PER_SEC: u64 = 1_000_000_000;
+
 /// What a FullJob without the field has for `Job::releases_since_kick`: every
 /// release, if the job was never kicked, and otherwise none. A tuber up to
 /// 0.33.0 writes no field for a kicked job that was released since, as it
@@ -951,18 +1081,34 @@ fn unsaid_releases_since_kick(releases: u32, kicks: u32) -> u32 {
     if kicks == 0 { releases } else { 0 }
 }
 
-pub fn serialize_state_change(change: &StateChange) -> Vec<u8> {
-    // payload (v7): state + priority + delay_nanos + expiry_epoch_secs + reason
-    //             + change_epoch_secs, then extension fields (v10)
-    let mut p = Payload::with_capacity(STATE_CHANGE_PAYLOAD_LEN as usize);
-    p.u8(change.new_state.map_or(STATE_DELETED, state_to_u8));
-    p.u32(change.new_priority);
-    p.u64(change.new_delay_nanos);
-    p.u64(change.expiry_epoch_secs);
-    p.u8(reason_to_u8(change.reason));
-    p.u64(change.change_epoch_secs);
+pub fn serialize_state_change(change: &StateChange, version: u32) -> Vec<u8> {
+    let mut p = Payload::with_capacity(version, STATE_CHANGE_PAYLOAD_LEN as usize);
+    if p.varints() {
+        // v11: the state and reason in a byte, the priority and time, then
+        // extension fields, the delay among them. Nothing has written an
+        // expiry but 0 since v8, which gives a cooldown its own record.
+        debug_assert_eq!(change.expiry_epoch_secs, 0, "v11 has no expiry");
+        let state = change.new_state.map_or(STATE_DELETED_V11, state_to_u8);
+        p.u8(state | reason_to_u8(change.reason) << 3);
+        p.u32(change.new_priority);
+        p.u64(change.change_epoch_secs);
+        if change.new_delay_nanos != 0 {
+            p.ext(STATE_CHANGE_EXT_DELAY, |p| p.u64(change.new_delay_nanos));
+        }
+    } else {
+        // v7: state + priority + delay_nanos + expiry_epoch_secs + reason
+        //   + change_epoch_secs, then extension fields (v10)
+        p.u8(change.new_state.map_or(STATE_DELETED, state_to_u8));
+        p.u32(change.new_priority);
+        p.u64(change.new_delay_nanos);
+        p.u64(change.expiry_epoch_secs);
+        p.u8(reason_to_u8(change.reason));
+        p.u64(change.change_epoch_secs);
+    }
     if change.buried_at != 0 {
-        p.ext(STATE_CHANGE_EXT_BURIED_AT, |p| p.u64(change.buried_at));
+        p.ext(STATE_CHANGE_EXT_BURIED_AT, |p| {
+            p.fixed_u64(change.buried_at)
+        });
     }
     if let Some(reason) = &change.bury_reason {
         p.ext(STATE_CHANGE_EXT_BURY_REASON, |p| p.raw(reason.as_bytes()));
@@ -977,8 +1123,14 @@ pub fn serialize_state_change(change: &StateChange) -> Vec<u8> {
 }
 
 /// A v8 tombstone record. `expires_epoch_secs == 0` clears the cooldown.
-pub fn serialize_tombstone(job_id: u64, tube: &str, key: &str, expires_epoch_secs: u64) -> Vec<u8> {
-    let mut p = Payload::with_capacity(8 + 2 + tube.len() + 2 + key.len());
+pub fn serialize_tombstone(
+    job_id: u64,
+    tube: &str,
+    key: &str,
+    expires_epoch_secs: u64,
+    version: u32,
+) -> Vec<u8> {
+    let mut p = Payload::with_capacity(version, 8 + 2 + tube.len() + 2 + key.len());
     p.u64(expires_epoch_secs);
     p.str16(tube);
     p.str16(key);
@@ -986,21 +1138,25 @@ pub fn serialize_tombstone(job_id: u64, tube: &str, key: &str, expires_epoch_sec
 }
 
 /// A v8 id mark, carrying `high_water` in the job-id field.
-pub fn serialize_id_mark(high_water: u64) -> Vec<u8> {
-    Payload::with_capacity(0).frame(RECORD_TYPE_ID_MARK, high_water)
+pub fn serialize_id_mark(high_water: u64, version: u32) -> Vec<u8> {
+    Payload::with_capacity(version, 0).frame(RECORD_TYPE_ID_MARK, high_water)
 }
 
 /// A v9 TOAST mark, carrying the segment seq in the job-id field and the
 /// offset as its payload.
-pub fn serialize_toast_mark(point: DurablePoint) -> Vec<u8> {
-    let mut p = Payload::with_capacity(8);
+pub fn serialize_toast_mark(point: DurablePoint, version: u32) -> Vec<u8> {
+    let mut p = Payload::with_capacity(version, 8);
     p.u64(point.offset);
     p.frame(RECORD_TYPE_TOAST_MARK, point.seq)
 }
 
 /// A v9 schedule set record: `owner`'s entries, replacing its earlier set.
-pub fn serialize_schedule_set<B: AsRef<[u8]>>(owner: &str, entries: &[ScheduleRecord<B>]) -> Vec<u8> {
-    let mut p = Payload::with_capacity(schedule_set_size(owner, entries));
+pub fn serialize_schedule_set<B: AsRef<[u8]>>(
+    owner: &str,
+    entries: &[ScheduleRecord<B>],
+    version: u32,
+) -> Vec<u8> {
+    let mut p = Payload::with_capacity(version, schedule_set_size(owner, entries));
     p.bytes(owner.as_bytes());
     p.u32(entries.len() as u32);
     for e in entries {
@@ -1028,8 +1184,14 @@ pub fn schedule_entry_size(line: &str, body_len: usize) -> usize {
 }
 
 /// A v9 schedule fired record: the last fire of `owner`'s entry `name`.
-pub fn serialize_schedule_fired(owner: &str, name: &str, last_fire: Option<Timestamp>) -> Vec<u8> {
-    let mut p = Payload::with_capacity(4 + owner.len() + 4 + name.len() + Payload::OPT_TIME);
+pub fn serialize_schedule_fired(
+    owner: &str,
+    name: &str,
+    last_fire: Option<Timestamp>,
+    version: u32,
+) -> Vec<u8> {
+    let size = 4 + owner.len() + 4 + name.len() + Payload::OPT_TIME;
+    let mut p = Payload::with_capacity(version, size);
     p.bytes(owner.as_bytes());
     p.bytes(name.as_bytes());
     p.opt_time(last_fire);
@@ -1038,8 +1200,8 @@ pub fn serialize_schedule_fired(owner: &str, name: &str, last_fire: Option<Times
 
 /// A v10 setting record: its kind, the key or tube it's on, a flag byte that
 /// is 1 if it's set, and then its value.
-pub fn serialize_setting(setting: &StoredSetting) -> Vec<u8> {
-    let mut p = Payload::with_capacity(0);
+pub fn serialize_setting(setting: &StoredSetting, version: u32) -> Vec<u8> {
+    let mut p = Payload::with_capacity(version, 0);
     match setting {
         StoredSetting::ConLimit { key, limit } => {
             p.u8(SETTING_CON_LIMIT);
@@ -1066,38 +1228,71 @@ pub fn serialize_setting(setting: &StoredSetting) -> Vec<u8> {
     p.frame(RECORD_TYPE_SETTING, 0)
 }
 
-/// Builds a record: type(1) + job_id(8) + payload_len(4) + payload +
-/// crc(4), the CRC covering everything before it. The payload is written
-/// after room for the header [`Payload::frame`] fills in, so it is copied
-/// once.
+/// Builds a record: type(1) + job_id + payload_len + payload + crc(4), the
+/// CRC covering everything before it. The payload is written after room for
+/// the header [`Payload::frame`] fills in, so it is copied at most once.
 ///
 /// Every field of every record is written by one of its methods, and read
 /// by [`PayloadReader`]'s of the same name, so how a field is encoded is
-/// decided here and nowhere else. Little-endian; bytes are `len:u32 + bytes`
-/// (`len:u16` for [`Payload::str16`]), a time `seconds:i64 nanos:i32`, an
-/// optional value a flag byte and then the value if the flag is 1.
-struct Payload(Vec<u8>);
+/// decided here and nowhere else, from the version the record is written in.
+/// Up to v10 an integer is little-endian, fixed-width: a record's job id 8
+/// bytes and its length 4, bytes `len:u32 + bytes` (`len:u16` for
+/// [`Payload::str16`]), and a time `seconds:i64 nanos:i32`. From v11 each is
+/// a varint, zigzagged if signed. An optional value is a flag byte and then
+/// the value if the flag is 1, in every version.
+struct Payload(Vec<u8>, u32);
 
 impl Payload {
+    /// The header up to v10.
     const HEADER: usize = 1 + 8 + 4;
+    /// The most a v11 header takes: a job id of 10 bytes and a length of 5.
+    const HEADER_V11: usize = 1 + 10 + 5;
     const TIME: usize = 8 + 4;
     const OPT_TIME: usize = 1 + Self::TIME;
 
-    fn with_capacity(payload_len: usize) -> Payload {
-        let mut record = Vec::with_capacity(Self::HEADER + payload_len + 4);
-        record.resize(Self::HEADER, 0);
-        Payload(record)
+    fn with_capacity(version: u32, payload_len: usize) -> Payload {
+        let header = if version >= WAL_VERSION_VARINTS {
+            Self::HEADER_V11
+        } else {
+            Self::HEADER
+        };
+        let mut record = Vec::with_capacity(header + payload_len + 4);
+        record.resize(header, 0);
+        Payload(record, version)
+    }
+
+    /// Whether integers are varints (v11).
+    fn varints(&self) -> bool {
+        self.1 >= WAL_VERSION_VARINTS
     }
 
     /// The framed record.
     fn frame(mut self, record_type: u8, job_id: u64) -> Vec<u8> {
-        let payload_len = (self.0.len() - Self::HEADER) as u32;
-        self.0[0] = record_type;
-        self.0[1..9].copy_from_slice(&job_id.to_le_bytes());
-        self.0[9..13].copy_from_slice(&payload_len.to_le_bytes());
+        if self.varints() {
+            // The header goes just before the payload, and the room it
+            // didn't need goes.
+            let payload_len = self.0.len() - Self::HEADER_V11;
+            let (id, id_len) = varint(job_id);
+            let (len, len_len) = varint(payload_len as u64);
+            let start = Self::HEADER_V11 - 1 - id_len - len_len;
+            self.0[start] = record_type;
+            self.0[start + 1..start + 1 + id_len].copy_from_slice(&id[..id_len]);
+            self.0[start + 1 + id_len..Self::HEADER_V11].copy_from_slice(&len[..len_len]);
+            self.0.drain(..start);
+        } else {
+            let payload_len = (self.0.len() - Self::HEADER) as u32;
+            self.0[0] = record_type;
+            self.0[1..9].copy_from_slice(&job_id.to_le_bytes());
+            self.0[9..13].copy_from_slice(&payload_len.to_le_bytes());
+        }
         let crc = crc32fast::hash(&self.0);
         self.0.extend_from_slice(&crc.to_le_bytes());
         self.0
+    }
+
+    fn varint(&mut self, v: u64) {
+        let (bytes, len) = varint(v);
+        self.0.extend_from_slice(&bytes[..len]);
     }
 
     fn u8(&mut self, v: u8) {
@@ -1105,26 +1300,47 @@ impl Payload {
     }
 
     fn u16(&mut self, v: u16) {
-        self.0.extend_from_slice(&v.to_le_bytes());
+        match self.varints() {
+            true => self.varint(v.into()),
+            false => self.0.extend_from_slice(&v.to_le_bytes()),
+        }
     }
 
     fn u32(&mut self, v: u32) {
-        self.0.extend_from_slice(&v.to_le_bytes());
+        match self.varints() {
+            true => self.varint(v.into()),
+            false => self.0.extend_from_slice(&v.to_le_bytes()),
+        }
     }
 
     fn u64(&mut self, v: u64) {
-        self.0.extend_from_slice(&v.to_le_bytes());
+        match self.varints() {
+            true => self.varint(v),
+            false => self.0.extend_from_slice(&v.to_le_bytes()),
+        }
     }
 
     fn i32(&mut self, v: i32) {
-        self.0.extend_from_slice(&v.to_le_bytes());
+        match self.varints() {
+            true => self.varint(zigzag(v.into())),
+            false => self.0.extend_from_slice(&v.to_le_bytes()),
+        }
     }
 
     fn i64(&mut self, v: i64) {
+        match self.varints() {
+            true => self.varint(zigzag(v)),
+            false => self.0.extend_from_slice(&v.to_le_bytes()),
+        }
+    }
+
+    /// A `u64` that's 8 bytes in every version, for a value a varint would
+    /// make no shorter: a bury time in nanoseconds since the epoch takes 9.
+    fn fixed_u64(&mut self, v: u64) {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
 
-    /// A CRC32, which is the same size whatever its value.
+    /// A CRC32, which is 4 bytes in every version.
     fn crc32(&mut self, crc: u32) {
         self.0.extend_from_slice(&crc.to_le_bytes());
     }
@@ -1151,14 +1367,24 @@ impl Payload {
     }
 
     /// One of the extension fields (v10) a payload ends in: its id, the
-    /// length of its value, and the value as `value` writes it.
+    /// length of its value as a `u16`, and the value as `value` writes it.
     fn ext(&mut self, id: u8, value: impl FnOnce(&mut Self)) {
         self.u8(id);
         let at = self.0.len();
-        self.u16(0);
-        value(self);
-        let len = (self.0.len() - at - 2) as u16;
-        self.0[at..at + 2].copy_from_slice(&len.to_le_bytes());
+        if self.varints() {
+            // The length goes in front once it's known. A value is a few
+            // bytes, so moving it costs little.
+            value(self);
+            let value_len = self.0.len() - at;
+            debug_assert!(value_len <= u16::MAX.into());
+            let (len, n) = varint(value_len as u64);
+            self.0.splice(at..at, len[..n].iter().copied());
+        } else {
+            self.0.extend_from_slice(&[0, 0]);
+            value(self);
+            let len = (self.0.len() - at - 2) as u16;
+            self.0[at..at + 2].copy_from_slice(&len.to_le_bytes());
+        }
     }
 
     fn time(&mut self, t: Timestamp) {
@@ -1180,16 +1406,33 @@ impl Payload {
     }
 }
 
-/// Reads a payload [`Payload`] built, a method for each of its own.
-struct PayloadReader<'a>(&'a [u8]);
+/// Reads a payload [`Payload`] built, a method for each of its own. What's
+/// read is whole, its CRC checked, so a field that runs past it is damage
+/// (`InvalidData`), never `Truncated`.
+struct PayloadReader<'a> {
+    rest: &'a [u8],
+    version: u32,
+}
 
 impl<'a> PayloadReader<'a> {
+    fn new(payload: &'a [u8], version: u32) -> Self {
+        PayloadReader {
+            rest: payload,
+            version,
+        }
+    }
+
+    /// Whether integers are varints (v11).
+    fn varints(&self) -> bool {
+        self.version >= WAL_VERSION_VARINTS
+    }
+
     fn take(&mut self, n: usize) -> Result<&'a [u8], WalError> {
-        if self.0.len() < n {
+        if self.rest.len() < n {
             return Err(WalError::InvalidData);
         }
-        let (head, rest) = self.0.split_at(n);
-        self.0 = rest;
+        let (head, rest) = self.rest.split_at(n);
+        self.rest = rest;
         Ok(head)
     }
 
@@ -1197,28 +1440,58 @@ impl<'a> PayloadReader<'a> {
         Ok(self.take(N)?.try_into().unwrap())
     }
 
+    fn varint(&mut self) -> Result<u64, WalError> {
+        let (v, len) = read_varint(self.rest).map_err(|_| WalError::InvalidData)?;
+        self.rest = &self.rest[len..];
+        Ok(v)
+    }
+
+    /// A varint that must fit a `T`.
+    fn varint_as<T: TryFrom<u64>>(&mut self) -> Result<T, WalError> {
+        T::try_from(self.varint()?).map_err(|_| WalError::InvalidData)
+    }
+
     fn u8(&mut self) -> Result<u8, WalError> {
         Ok(self.take(1)?[0])
     }
 
     fn u16(&mut self) -> Result<u16, WalError> {
-        self.array().map(u16::from_le_bytes)
+        match self.varints() {
+            true => self.varint_as(),
+            false => self.array().map(u16::from_le_bytes),
+        }
     }
 
     fn u32(&mut self) -> Result<u32, WalError> {
-        self.array().map(u32::from_le_bytes)
+        match self.varints() {
+            true => self.varint_as(),
+            false => self.array().map(u32::from_le_bytes),
+        }
     }
 
     fn u64(&mut self) -> Result<u64, WalError> {
-        self.array().map(u64::from_le_bytes)
+        match self.varints() {
+            true => self.varint(),
+            false => self.array().map(u64::from_le_bytes),
+        }
     }
 
     fn i32(&mut self) -> Result<i32, WalError> {
-        self.array().map(i32::from_le_bytes)
+        match self.varints() {
+            true => i32::try_from(unzigzag(self.varint()?)).map_err(|_| WalError::InvalidData),
+            false => self.array().map(i32::from_le_bytes),
+        }
     }
 
     fn i64(&mut self) -> Result<i64, WalError> {
-        self.array().map(i64::from_le_bytes)
+        match self.varints() {
+            true => Ok(unzigzag(self.varint()?)),
+            false => self.array().map(i64::from_le_bytes),
+        }
+    }
+
+    fn fixed_u64(&mut self) -> Result<u64, WalError> {
+        self.array().map(u64::from_le_bytes)
     }
 
     fn crc32(&mut self) -> Result<u32, WalError> {
@@ -1227,12 +1500,17 @@ impl<'a> PayloadReader<'a> {
 
     /// The rest of the payload: an extension field's value.
     fn raw(self) -> &'a [u8] {
-        self.0
+        self.rest
     }
 
     /// The rest of the payload, as text.
     fn text(self) -> Result<&'a str, WalError> {
         std::str::from_utf8(self.raw()).map_err(|_| WalError::InvalidData)
+    }
+
+    /// A reader of `part` of this payload, in the same version.
+    fn of(&self, part: &'a [u8]) -> PayloadReader<'a> {
+        PayloadReader::new(part, self.version)
     }
 
     fn bytes(&mut self) -> Result<&'a [u8], WalError> {
@@ -1241,12 +1519,14 @@ impl<'a> PayloadReader<'a> {
     }
 
     fn string(&mut self) -> Result<String, WalError> {
-        Ok(PayloadReader(self.bytes()?).text()?.to_owned())
+        let bytes = self.bytes()?;
+        Ok(self.of(bytes).text()?.to_owned())
     }
 
     fn str16(&mut self) -> Result<String, WalError> {
         let len = self.u16()? as usize;
-        Ok(PayloadReader(self.take(len)?).text()?.to_owned())
+        let bytes = self.take(len)?;
+        Ok(self.of(bytes).text()?.to_owned())
     }
 
     /// A string, or none if it's empty.
@@ -1280,12 +1560,13 @@ impl<'a> PayloadReader<'a> {
     /// and a reader of its value: `id u8 + len u16 + bytes`. `None` at the
     /// payload's end.
     fn ext_field(&mut self) -> Result<Option<(u8, PayloadReader<'a>)>, WalError> {
-        if self.0.is_empty() {
+        if self.rest.is_empty() {
             return Ok(None);
         }
         let id = self.u8()?;
         let len = self.u16()?;
-        Ok(Some((id, PayloadReader(self.take(len as usize)?))))
+        let value = self.take(len.into())?;
+        Ok(Some((id, self.of(value))))
     }
 
     /// The one value `read` takes, which must be all there is: an extension
@@ -1301,7 +1582,7 @@ impl<'a> PayloadReader<'a> {
 
     /// The payload must be used up: anything left over is damage.
     fn finish(self) -> Result<(), WalError> {
-        if self.0.is_empty() {
+        if self.rest.is_empty() {
             Ok(())
         } else {
             Err(WalError::InvalidData)
@@ -1372,49 +1653,59 @@ pub fn deserialize_record(data: &[u8], version: u32) -> Result<(WalRecord, usize
     match record_type {
         RECORD_TYPE_FULL_JOB => deserialize_full_job(data, version),
         RECORD_TYPE_STATE_CHANGE => deserialize_state_change(data, version),
-        RECORD_TYPE_TOMBSTONE if version >= WAL_VERSION_TOMBSTONES => deserialize_tombstone(data),
-        RECORD_TYPE_ID_MARK if version >= WAL_VERSION_TOMBSTONES => deserialize_id_mark(data),
+        RECORD_TYPE_TOMBSTONE if version >= WAL_VERSION_TOMBSTONES => {
+            deserialize_tombstone(data, version)
+        }
+        RECORD_TYPE_ID_MARK if version >= WAL_VERSION_TOMBSTONES => {
+            deserialize_id_mark(data, version)
+        }
         RECORD_TYPE_TOAST_MARK if version >= WAL_VERSION_TOAST_MARKS => {
-            deserialize_toast_mark(data)
+            deserialize_toast_mark(data, version)
         }
         RECORD_TYPE_SCHEDULE_SET if version >= WAL_VERSION_SCHEDULES => {
-            deserialize_schedule_set(data)
+            deserialize_schedule_set(data, version)
         }
         RECORD_TYPE_SCHEDULE_FIRED if version >= WAL_VERSION_SCHEDULES => {
-            deserialize_schedule_fired(data)
+            deserialize_schedule_fired(data, version)
         }
-        RECORD_TYPE_SETTING if version >= WAL_VERSION_SETTINGS => deserialize_setting(data),
+        RECORD_TYPE_SETTING if version >= WAL_VERSION_SETTINGS => {
+            deserialize_setting(data, version)
+        }
         _ => Err(WalError::UnknownRecordType(record_type)),
     }
 }
 
 /// Check a framed record's length and CRC. Returns its job-id field, its
-/// payload and its total size.
-fn unframe_record(data: &[u8]) -> Result<(u64, &[u8], usize), WalError> {
-    if data.len() < 13 {
-        return Err(WalError::Truncated);
-    }
-    let job_id = u64::from_le_bytes(data[1..9].try_into().map_err(|_| WalError::Truncated)?);
-    let payload_len =
-        u32::from_le_bytes(data[9..13].try_into().map_err(|_| WalError::Truncated)?) as usize;
-    let total_len = 13 + payload_len + 4;
+/// payload and its total size. `Truncated` if `data` ends before the record
+/// does, which at the end of the newest segment is a write not yet whole.
+fn unframe_record(data: &[u8], version: u32) -> Result<(u64, &[u8], usize), WalError> {
+    let (job_id, payload_len, header) = if version >= WAL_VERSION_VARINTS {
+        let (job_id, id_len) = read_varint(data.get(1..).ok_or(WalError::Truncated)?)?;
+        let (payload_len, len_len) = read_varint(&data[1 + id_len..])?;
+        let payload_len = u32::try_from(payload_len).map_err(|_| WalError::InvalidData)?;
+        (job_id, payload_len as usize, 1 + id_len + len_len)
+    } else {
+        if data.len() < Payload::HEADER {
+            return Err(WalError::Truncated);
+        }
+        let job_id = u64::from_le_bytes(data[1..9].try_into().unwrap());
+        let payload_len = u32::from_le_bytes(data[9..13].try_into().unwrap());
+        (job_id, payload_len as usize, Payload::HEADER)
+    };
+    let total_len = header + payload_len + 4;
     if data.len() < total_len {
         return Err(WalError::Truncated);
     }
-    let stored_crc = u32::from_le_bytes(
-        data[total_len - 4..total_len]
-            .try_into()
-            .map_err(|_| WalError::Truncated)?,
-    );
+    let stored_crc = u32::from_le_bytes(data[total_len - 4..total_len].try_into().unwrap());
     if crc32fast::hash(&data[..total_len - 4]) != stored_crc {
         return Err(WalError::BadCrc);
     }
-    Ok((job_id, &data[13..13 + payload_len], total_len))
+    Ok((job_id, &data[header..header + payload_len], total_len))
 }
 
-fn deserialize_tombstone(data: &[u8]) -> Result<(WalRecord, usize), WalError> {
-    let (job_id, payload, total_len) = unframe_record(data)?;
-    let mut r = PayloadReader(payload);
+fn deserialize_tombstone(data: &[u8], version: u32) -> Result<(WalRecord, usize), WalError> {
+    let (job_id, payload, total_len) = unframe_record(data, version)?;
+    let mut r = PayloadReader::new(payload, version);
     let expires_epoch_secs = r.u64()?;
     let tube = r.str16()?;
     let key = r.str16()?;
@@ -1429,23 +1720,23 @@ fn deserialize_tombstone(data: &[u8]) -> Result<(WalRecord, usize), WalError> {
     ))
 }
 
-fn deserialize_id_mark(data: &[u8]) -> Result<(WalRecord, usize), WalError> {
-    let (high_water, _, total_len) = unframe_record(data)?;
+fn deserialize_id_mark(data: &[u8], version: u32) -> Result<(WalRecord, usize), WalError> {
+    let (high_water, _, total_len) = unframe_record(data, version)?;
     Ok((WalRecord::IdMark { high_water }, total_len))
 }
 
-fn deserialize_toast_mark(data: &[u8]) -> Result<(WalRecord, usize), WalError> {
-    let (seq, payload, total_len) = unframe_record(data)?;
-    let offset = PayloadReader(payload).all(PayloadReader::u64)?;
+fn deserialize_toast_mark(data: &[u8], version: u32) -> Result<(WalRecord, usize), WalError> {
+    let (seq, payload, total_len) = unframe_record(data, version)?;
+    let offset = PayloadReader::new(payload, version).all(PayloadReader::u64)?;
     Ok((
         WalRecord::ToastMark(DurablePoint { seq, offset }),
         total_len,
     ))
 }
 
-fn deserialize_schedule_set(data: &[u8]) -> Result<(WalRecord, usize), WalError> {
-    let (_, payload, total_len) = unframe_record(data)?;
-    let mut r = PayloadReader(payload);
+fn deserialize_schedule_set(data: &[u8], version: u32) -> Result<(WalRecord, usize), WalError> {
+    let (_, payload, total_len) = unframe_record(data, version)?;
+    let mut r = PayloadReader::new(payload, version);
     let owner = r.string()?;
     let count = r.u32()?;
     let mut entries = Vec::new();
@@ -1461,9 +1752,9 @@ fn deserialize_schedule_set(data: &[u8]) -> Result<(WalRecord, usize), WalError>
     Ok((WalRecord::ScheduleSet { owner, entries }, total_len))
 }
 
-fn deserialize_schedule_fired(data: &[u8]) -> Result<(WalRecord, usize), WalError> {
-    let (_, payload, total_len) = unframe_record(data)?;
-    let mut r = PayloadReader(payload);
+fn deserialize_schedule_fired(data: &[u8], version: u32) -> Result<(WalRecord, usize), WalError> {
+    let (_, payload, total_len) = unframe_record(data, version)?;
+    let mut r = PayloadReader::new(payload, version);
     let owner = r.string()?;
     let name = r.string()?;
     let last_fire = r.opt_time()?;
@@ -1478,9 +1769,9 @@ fn deserialize_schedule_fired(data: &[u8]) -> Result<(WalRecord, usize), WalErro
     ))
 }
 
-fn deserialize_setting(data: &[u8]) -> Result<(WalRecord, usize), WalError> {
-    let (_, payload, total_len) = unframe_record(data)?;
-    let mut r = PayloadReader(payload);
+fn deserialize_setting(data: &[u8], version: u32) -> Result<(WalRecord, usize), WalError> {
+    let (_, payload, total_len) = unframe_record(data, version)?;
+    let mut r = PayloadReader::new(payload, version);
     let setting = match r.u8()? {
         SETTING_CON_LIMIT => StoredSetting::ConLimit {
             key: r.str16()?,
@@ -1506,29 +1797,67 @@ fn deserialize_setting(data: &[u8]) -> Result<(WalRecord, usize), WalError> {
 }
 
 fn deserialize_full_job(data: &[u8], version: u32) -> Result<(WalRecord, usize), WalError> {
-    let (job_id, payload, total_len) = unframe_record(data)?;
-    let mut r = PayloadReader(payload);
+    let (job_id, payload, total_len) = unframe_record(data, version)?;
+    let mut r = PayloadReader::new(payload, version);
     let priority = r.u32()?;
-    let delay_nanos = r.u64()?;
-    let ttr_nanos = r.u64()?;
-    let created_at_epoch = r.u64()?;
-    let state = u8_to_state(r.u8()?).ok_or(WalError::InvalidData)?;
-    let reserve_ct = r.u32()?;
-    let timeout_ct = r.u32()?;
-    let release_ct = r.u32()?;
-    let bury_ct = r.u32()?;
-    let kick_ct = r.u32()?;
-    let tube_name = r.str16()?;
-
+    let (delay_nanos, ttr_nanos, created_at_epoch, state_byte);
+    let mut counts = [0; 5];
+    let tube_name;
     // The `idp:` key and how long it's held after a delete, the groups, and
     // the `con:` key and its limit.
-    let idempotency_key_str = r.opt_str16()?;
-    let idempotency_ttl = r.u32()?;
+    let (idempotency_key_str, idempotency_ttl, group, after_group);
+    let (concurrency_key_str, concurrency_limit);
+    if r.varints() {
+        // v11: what the flags leave out is 0, or none.
+        state_byte = r.u8()?;
+        let flags = r.u8()?;
+        if flags & FLAG_UNUSED != 0 {
+            return Err(WalError::InvalidData);
+        }
+        let has = |flag| flags & flag != 0;
+        delay_nanos = if has(FLAG_DELAY) { r.u64()? } else { 0 };
+        ttr_nanos = match (r.u64()?, has(FLAG_TTR_NANOS)) {
+            (nanos, true) => nanos,
+            (secs, false) => secs
+                .checked_mul(NANOS_PER_SEC)
+                .ok_or(WalError::InvalidData)?,
+        };
+        created_at_epoch = r.u64()?;
+        if has(FLAG_COUNTERS) {
+            for count in &mut counts {
+                *count = r.u32()?;
+            }
+        }
+        tube_name = r.str16()?;
+        (idempotency_key_str, idempotency_ttl) = match has(FLAG_IDP_KEY) {
+            true => (Some(r.str16()?), r.u32()?),
+            false => (None, 0),
+        };
+        group = has(FLAG_GROUP).then(|| r.str16()).transpose()?;
+        after_group = has(FLAG_AFTER_GROUP).then(|| r.str16()).transpose()?;
+        (concurrency_key_str, concurrency_limit) = match has(FLAG_CON_KEY) {
+            true => (Some(r.str16()?), r.u32()?),
+            false => (None, 0),
+        };
+    } else {
+        delay_nanos = r.u64()?;
+        ttr_nanos = r.u64()?;
+        created_at_epoch = r.u64()?;
+        state_byte = r.u8()?;
+        for count in &mut counts {
+            *count = r.u32()?;
+        }
+        tube_name = r.str16()?;
+        idempotency_key_str = r.opt_str16()?;
+        idempotency_ttl = r.u32()?;
+        group = r.opt_str16()?;
+        after_group = r.opt_str16()?;
+        concurrency_key_str = r.opt_str16()?;
+        concurrency_limit = r.u32()?;
+    }
+    let state = u8_to_state(state_byte).ok_or(WalError::InvalidData)?;
+    let [reserve_ct, timeout_ct, release_ct, bury_ct, kick_ct] = counts;
     let mut idempotency_key = idempotency_key_str.map(|k| (k, HeldUntil::Deleted(idempotency_ttl)));
-    let group = r.opt_str16()?;
-    let after_group = r.opt_str16()?;
-    let concurrency_key_str = r.opt_str16()?;
-    let concurrency_limit = r.u32()?;
     let concurrency_key = concurrency_key_str.map(|k| (k, concurrency_limit.max(1)));
 
     // body — v6 records carry a body_kind discriminant + variant payload.
@@ -1567,7 +1896,7 @@ fn deserialize_full_job(data: &[u8], version: u32) -> Result<(WalRecord, usize),
             match id {
                 EXT_RATE_KEY => rate_key = Some(value.text()?.into()),
                 EXT_BURY_REASON => bury_reason = Some(value.text()?.into()),
-                EXT_BURIED_AT => buried_at = value.all(PayloadReader::u64)?,
+                EXT_BURIED_AT => buried_at = value.all(PayloadReader::fixed_u64)?,
                 EXT_DISCONNECTS => disconnect_ct = value.all(PayloadReader::u32)?,
                 EXT_LOSS_STREAK => loss_streak = value.all(PayloadReader::u32)?,
                 EXT_RELEASES_SINCE_KICK => {
@@ -1680,47 +2009,64 @@ fn ext_session(value: PayloadReader) -> Result<SessionId, WalError> {
 }
 
 fn deserialize_state_change(data: &[u8], version: u32) -> Result<(WalRecord, usize), WalError> {
-    // The payload's length gives its version: v3 (21), v4-v6 (22) or v7
-    // (30), so a newer reader can still decode older, shorter records. From
-    // v10, extension fields can follow the 30.
-    let (job_id, payload, total_len) = unframe_record(data)?;
-    let payload_len = payload.len() as u32;
-    let has_ext_fields =
-        payload_len > STATE_CHANGE_PAYLOAD_LEN_V7 && version >= WAL_VERSION_EXT_FIELDS;
-    if payload_len != STATE_CHANGE_PAYLOAD_LEN_V3
-        && payload_len != STATE_CHANGE_PAYLOAD_LEN_V4
-        && payload_len != STATE_CHANGE_PAYLOAD_LEN_V7
-        && !has_ext_fields
-    {
-        return Err(WalError::InvalidData);
+    let (job_id, payload, total_len) = unframe_record(data, version)?;
+    let mut r = PayloadReader::new(payload, version);
+    let (new_state, new_priority, mut new_delay_nanos, expiry_epoch_secs, reason);
+    let change_epoch_secs;
+    if r.varints() {
+        // v11: the state in the low three bits and the reason above them,
+        // then the priority and the time. The delay is an extension field.
+        let head = r.u8()?;
+        new_state = match head & 7 {
+            STATE_DELETED_V11 => None,
+            state => Some(u8_to_state(state).ok_or(WalError::InvalidData)?),
+        };
+        reason = u8_to_reason(head >> 3);
+        new_priority = r.u32()?;
+        change_epoch_secs = r.u64()?;
+        (new_delay_nanos, expiry_epoch_secs) = (0, 0);
+    } else {
+        // The payload's length gives its version: v3 (21), v4-v6 (22) or v7
+        // (30), so a newer reader can still decode older, shorter records.
+        // From v10, extension fields can follow the 30.
+        let payload_len = payload.len() as u32;
+        let has_ext_fields =
+            payload_len > STATE_CHANGE_PAYLOAD_LEN_V7 && version >= WAL_VERSION_EXT_FIELDS;
+        if payload_len != STATE_CHANGE_PAYLOAD_LEN_V3
+            && payload_len != STATE_CHANGE_PAYLOAD_LEN_V4
+            && payload_len != STATE_CHANGE_PAYLOAD_LEN_V7
+            && !has_ext_fields
+        {
+            return Err(WalError::InvalidData);
+        }
+        let state_byte = r.u8()?;
+        new_state = if state_byte == STATE_DELETED {
+            None
+        } else {
+            Some(u8_to_state(state_byte).ok_or(WalError::InvalidData)?)
+        };
+        new_priority = r.u32()?;
+        new_delay_nanos = r.u64()?;
+        expiry_epoch_secs = r.u64()?;
+        reason = if payload_len >= STATE_CHANGE_PAYLOAD_LEN_V4 {
+            u8_to_reason(r.u8()?)
+        } else {
+            StateChangeReason::None
+        };
+        change_epoch_secs = if payload_len >= STATE_CHANGE_PAYLOAD_LEN_V7 {
+            r.u64()?
+        } else {
+            0
+        };
     }
-    let mut r = PayloadReader(payload);
-    let state_byte = r.u8()?;
-    let new_state = if state_byte == STATE_DELETED {
-        None
-    } else {
-        Some(u8_to_state(state_byte).ok_or(WalError::InvalidData)?)
-    };
-    let new_priority = r.u32()?;
-    let new_delay_nanos = r.u64()?;
-    let expiry_epoch_secs = r.u64()?;
-    let reason = if payload_len >= STATE_CHANGE_PAYLOAD_LEN_V4 {
-        u8_to_reason(r.u8()?)
-    } else {
-        StateChangeReason::None
-    };
-    let change_epoch_secs = if payload_len >= STATE_CHANGE_PAYLOAD_LEN_V7 {
-        r.u64()?
-    } else {
-        0
-    };
     let mut buried_at = 0;
     let mut bury_reason = None;
     let mut session = None;
     let mut joined_group = None;
     while let Some((id, value)) = r.ext_field()? {
         match id {
-            STATE_CHANGE_EXT_BURIED_AT => buried_at = value.all(PayloadReader::u64)?,
+            STATE_CHANGE_EXT_DELAY => new_delay_nanos = value.all(PayloadReader::u64)?,
+            STATE_CHANGE_EXT_BURIED_AT => buried_at = value.all(PayloadReader::fixed_u64)?,
             STATE_CHANGE_EXT_BURY_REASON => bury_reason = Some(value.text()?.into()),
             STATE_CHANGE_EXT_SESSION => session = Some(ext_session(value)?),
             STATE_CHANGE_EXT_JOINED_GROUP => joined_group = Some(value.text()?.into()),
@@ -1820,9 +2166,9 @@ fn uncopied_segment_error(path: &Path, damage: &str, err: &io::Error) -> io::Err
     .into()
 }
 
-fn write_header(w: &mut impl Write, generation: u32) -> io::Result<()> {
+fn write_header(w: &mut impl Write, version: u32, generation: u32) -> io::Result<()> {
     w.write_all(WAL_MAGIC)?;
-    w.write_all(&WAL_VERSION.to_le_bytes())?;
+    w.write_all(&version.to_le_bytes())?;
     w.write_all(&generation.to_le_bytes())?;
     Ok(())
 }
@@ -1842,7 +2188,7 @@ fn read_header(data: &[u8]) -> Result<(u32, u32), WalError> {
         return Err(WalError::BadMagic);
     }
     let version = u32::from_le_bytes(data[4..8].try_into().map_err(|_| WalError::Truncated)?);
-    if !(WAL_VERSION_MIN..=WAL_VERSION).contains(&version) {
+    if !(WAL_VERSION_MIN..=WAL_VERSION_MAX).contains(&version) {
         return Err(WalError::BadVersion(version));
     }
     let generation = u32::from_le_bytes(data[8..12].try_into().map_err(|_| WalError::Truncated)?);
@@ -1977,6 +2323,9 @@ pub struct WalConfig {
     /// `.corrupt` (`--wal-skip-corrupt`). Without it, damage that a crash
     /// can't explain stops the replay with an error; see [`Wal::replay`].
     pub skip_corrupt: bool,
+    /// The version of the segments this WAL creates, one of
+    /// [`WAL_VERSIONS_WRITTEN`]. [`WAL_VERSION`] by default.
+    pub format: u32,
 }
 
 impl Default for WalConfig {
@@ -1985,6 +2334,7 @@ impl Default for WalConfig {
             max_file_size: None,
             sync_interval: DEFAULT_SYNC_INTERVAL,
             skip_corrupt: false,
+            format: WAL_VERSION,
         }
     }
 }
@@ -2005,6 +2355,8 @@ pub struct Wal {
     sync_interval: Duration,
     /// See [`WalConfig::skip_corrupt`].
     skip_corrupt: bool,
+    /// See [`WalConfig::format`].
+    format: u32,
     /// Highest job id replayed or written, stamped into each new segment's
     /// id mark.
     max_job_id: u64,
@@ -2076,6 +2428,11 @@ impl Wal {
     /// Sequence number of the current (last) writable WAL file, or 0 if none.
     pub fn current_seq(&self) -> u64 {
         self.files.back().map(|f| f.seq).unwrap_or(0)
+    }
+
+    /// The version of the segments this WAL creates ([`WalConfig::format`]).
+    pub fn format(&self) -> u32 {
+        self.format
     }
 
     /// Maximum file size for WAL files.
@@ -2164,6 +2521,17 @@ impl Wal {
     /// [`open`](Self::open) with `dir`'s lock already held, for a start that
     /// has something to do there first (`standby::Promotion`).
     pub fn open_locked(dir: &Path, config: WalConfig, lock: DirLock) -> io::Result<Self> {
+        if !WAL_VERSIONS_WRITTEN.contains(&config.format) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "WAL format {} can't be written: this binary writes v{} to v{}",
+                    config.format,
+                    WAL_VERSIONS_WRITTEN.start(),
+                    WAL_VERSIONS_WRITTEN.end()
+                ),
+            ));
+        }
         // Read the segments from the disk, not from pages a failed write left
         // in the cache.
         crate::page_cache::drop_cached(dir, FILE_PREFIX)?;
@@ -2173,6 +2541,7 @@ impl Wal {
             max_file_size: config.max_file_size.unwrap_or(DEFAULT_MAX_FILE_SIZE),
             sync_interval: config.sync_interval,
             skip_corrupt: config.skip_corrupt,
+            format: config.format,
             max_job_id: 0,
             last_sync_at: Instant::now(),
             files: VecDeque::new(),
@@ -2249,7 +2618,7 @@ impl Wal {
                     seg: f.seq,
                     offset: f.bytes_written as u64,
                 };
-                let mark = serialize_toast_mark(p);
+                let mark = serialize_toast_mark(p, self.format);
                 fd.write_all(&mark)?;
                 f.bytes_written += mark.len();
                 self.total_disk_bytes += mark.len() as u64;
@@ -2430,13 +2799,13 @@ impl Wal {
             match read_header(&buf) {
                 Ok((_version, generation)) => max = max.max(generation),
                 Err(WalError::BadVersion(version))
-                    if written_by_a_newer_tuber(version, WAL_VERSION) =>
+                    if written_by_a_newer_tuber(version, WAL_VERSION_MAX) =>
                 {
                     return Err(NewerFormat {
                         store: "WAL",
                         segment: f.path.clone(),
                         version,
-                        reads: WAL_VERSION_MIN..=WAL_VERSION,
+                        reads: WAL_VERSION_MIN..=WAL_VERSION_MAX,
                     }
                     .into());
                 }
@@ -2468,16 +2837,16 @@ impl Wal {
         crate::body_store::fsync_dir(&self.dir)?;
 
         let mut fd = BufWriter::with_capacity(BUF_CAPACITY, file);
-        write_header(&mut fd, self.generation)?;
+        write_header(&mut fd, self.format, self.generation)?;
         // Open with the id high-water mark. GC never removes the newest
         // segment, so the mark survives every older segment being collected,
         // and replay can't hand out an id twice. The TOAST recovery point
         // follows for the same reason.
-        let id_mark = serialize_id_mark(self.max_job_id);
+        let id_mark = serialize_id_mark(self.max_job_id, self.format);
         fd.write_all(&id_mark)?;
         let mut opening_bytes = HEADER_SIZE + id_mark.len();
         if let Some(point) = self.toast_mark {
-            let toast_mark = serialize_toast_mark(point);
+            let toast_mark = serialize_toast_mark(point, self.format);
             fd.write_all(&toast_mark)?;
             opening_bytes += toast_mark.len();
             self.body_refs_since_mark = false;
@@ -2652,7 +3021,10 @@ impl Wal {
 
     pub fn write_put(&mut self, job: &mut Job) -> io::Result<()> {
         self.max_job_id = self.max_job_id.max(job.id);
-        let record = self.append(&serialize_full_job(job), WalEvent::Put { job: &*job })?;
+        let record = self.append(
+            &serialize_full_job(job, self.format),
+            WalEvent::Put { job: &*job },
+        )?;
         if matches!(job.body, BodyRef::External(..)) {
             self.body_refs_since_mark = true;
         }
@@ -2723,7 +3095,7 @@ impl Wal {
             _ => None,
         };
         self.append(
-            &serialize_state_change(&change),
+            &serialize_state_change(&change, self.format),
             WalEvent::StateChange(change),
         )?;
 
@@ -2764,7 +3136,7 @@ impl Wal {
     ) -> io::Result<Option<RecordRef>> {
         self.max_job_id = self.max_job_id.max(job_id);
         let record = self.append(
-            &serialize_tombstone(job_id, tube, key, expires_epoch_secs),
+            &serialize_tombstone(job_id, tube, key, expires_epoch_secs, self.format),
             WalEvent::Tombstone {
                 job_id,
                 tube,
@@ -2795,7 +3167,7 @@ impl Wal {
             ));
         }
         let record = self.append(
-            &serialize_schedule_set(owner, entries),
+            &serialize_schedule_set(owner, entries, self.format),
             WalEvent::ScheduleSet {
                 owner,
                 entries: ScheduleEntries(&entries),
@@ -2814,7 +3186,7 @@ impl Wal {
         last_fire: Option<Timestamp>,
     ) -> io::Result<RecordRef> {
         let record = self.append(
-            &serialize_schedule_fired(owner, name, last_fire),
+            &serialize_schedule_fired(owner, name, last_fire, self.format),
             WalEvent::ScheduleFired {
                 owner,
                 name,
@@ -2841,7 +3213,10 @@ impl Wal {
     }
 
     fn append_setting(&mut self, setting: StoredSetting, now: Timestamp) -> io::Result<()> {
-        let record = self.append(&serialize_setting(&setting), WalEvent::Setting(&setting))?;
+        let record = self.append(
+            &serialize_setting(&setting, self.format),
+            WalEvent::Setting(&setting),
+        )?;
         self.keep_setting(setting, record, now);
         Ok(())
     }
@@ -4013,7 +4388,7 @@ mod tests {
     #[test]
     fn test_serialize_deserialize_full_job() {
         let job = make_test_job(42, b"hello world");
-        let record = serialize_full_job(&job);
+        let record = serialize_full_job(&job, WAL_VERSION);
         let (rec, consumed) = deserialize_record(&record, WAL_VERSION).unwrap();
         assert_eq!(consumed, record.len());
 
@@ -4074,7 +4449,7 @@ mod tests {
             );
             job.body = BodyRef::new_inline(b"x".to_vec());
             job.created_at_epoch = now_epoch - put_ago;
-            let record = serialize_full_job(&job);
+            let record = serialize_full_job(&job, WAL_VERSION);
             let (WalRecord::FullJob(j), _) = deserialize_record(&record, WAL_VERSION).unwrap()
             else {
                 panic!("expected FullJob");
@@ -4111,7 +4486,7 @@ mod tests {
         );
         expired.body = BodyRef::new_inline(b"x".to_vec());
         expired.created_at_epoch = now_epoch - 3600;
-        let record = serialize_full_job(&expired);
+        let record = serialize_full_job(&expired, WAL_VERSION);
         let (rec, _) = deserialize_record(&record, WAL_VERSION).unwrap();
         let WalRecord::FullJob(j) = rec else {
             panic!("expected FullJob");
@@ -4133,7 +4508,7 @@ mod tests {
         );
         fresh.body = BodyRef::new_inline(b"y".to_vec());
         fresh.created_at_epoch = now_epoch;
-        let record = serialize_full_job(&fresh);
+        let record = serialize_full_job(&fresh, WAL_VERSION);
         let (rec, _) = deserialize_record(&record, WAL_VERSION).unwrap();
         let WalRecord::FullJob(j) = rec else {
             panic!("expected FullJob");
@@ -4150,7 +4525,7 @@ mod tests {
         job.body = BodyRef::new_inline(b"uuid-like".to_vec());
         assert!(matches!(job.body, BodyRef::Tiny { len: 9, .. }));
 
-        let record = serialize_full_job(&job);
+        let record = serialize_full_job(&job, WAL_VERSION);
         let (rec, consumed) = deserialize_record(&record, WAL_VERSION).unwrap();
         assert_eq!(consumed, record.len());
 
@@ -4168,7 +4543,7 @@ mod tests {
         job.body = BodyRef::new_inline(payload.clone());
         assert!(matches!(job.body, BodyRef::Heap(_)));
 
-        let record = serialize_full_job(&job);
+        let record = serialize_full_job(&job, WAL_VERSION);
         let (rec, consumed) = deserialize_record(&record, WAL_VERSION).unwrap();
         assert_eq!(consumed, record.len());
 
@@ -4185,7 +4560,7 @@ mod tests {
         job.body = BodyRef::new_inline(Vec::new());
         assert!(matches!(job.body, BodyRef::Tiny { len: 0, .. }));
 
-        let record = serialize_full_job(&job);
+        let record = serialize_full_job(&job, WAL_VERSION);
         let (rec, _) = deserialize_record(&record, WAL_VERSION).unwrap();
 
         let WalRecord::FullJob(j) = rec else {
@@ -4197,16 +4572,19 @@ mod tests {
 
     #[test]
     fn test_serialize_deserialize_state_change() {
-        let record = serialize_state_change(&StateChange {
-            job_id: 99,
-            new_state: Some(JobState::Buried),
-            new_priority: 500,
-            reason: StateChangeReason::Bury,
-            change_epoch_secs: 1_700_000_000,
-            buried_at: 1_700_000_000_123_456_789,
-            bury_reason: Some("Net::ReadTimeout".into()),
-            ..StateChange::default()
-        });
+        let record = serialize_state_change(
+            &StateChange {
+                job_id: 99,
+                new_state: Some(JobState::Buried),
+                new_priority: 500,
+                reason: StateChangeReason::Bury,
+                change_epoch_secs: 1_700_000_000,
+                buried_at: 1_700_000_000_123_456_789,
+                bury_reason: Some("Net::ReadTimeout".into()),
+                ..StateChange::default()
+            },
+            WAL_VERSION,
+        );
         assert_eq!(record.len(), STATE_CHANGE_RECORD_SIZE + 11 + 19);
 
         let (rec, consumed) = deserialize_record(&record, WAL_VERSION).unwrap();
@@ -4252,7 +4630,7 @@ mod tests {
             joined_group: Some("batch-2".into()),
             ..StateChange::default()
         };
-        let record = serialize_state_change(&change);
+        let record = serialize_state_change(&change, WAL_VERSION);
         assert_eq!(record.len(), STATE_CHANGE_RECORD_SIZE + 3 + 7);
         assert_eq!(record[STATE_CHANGE_RECORD_SIZE - 4], 4);
         match deserialize_record(&record, WAL_VERSION).unwrap().0 {
@@ -4262,10 +4640,10 @@ mod tests {
 
         let mut job = make_test_job(9, b"x");
         job.ext_mut().join("batch-1");
-        let plain = serialize_full_job(&job);
+        let plain = serialize_full_job(&job, WAL_VERSION);
         job.ext_mut().join("batch-2");
         job.ext_mut().join("batch-3");
-        let record = serialize_full_job(&job);
+        let record = serialize_full_job(&job, WAL_VERSION);
         let fields = [&[7, 7, 0][..], b"batch-2", &[7, 7, 0], b"batch-3"].concat();
         assert!(record[plain.len() - 4..].starts_with(&fields));
         match deserialize_record(&record, WAL_VERSION).unwrap().0 {
@@ -4285,7 +4663,7 @@ mod tests {
             session: Some(id),
             ..StateChange::default()
         };
-        let record = serialize_state_change(&change);
+        let record = serialize_state_change(&change, WAL_VERSION);
         assert_eq!(record.len(), STATE_CHANGE_RECORD_SIZE + 3 + 8);
         assert_eq!(record[STATE_CHANGE_RECORD_SIZE - 4], 3);
         match deserialize_record(&record, WAL_VERSION).unwrap().0 {
@@ -4293,18 +4671,21 @@ mod tests {
             other => panic!("expected a StateChange, got {other:?}"),
         }
 
-        let read = |job: &Job| match deserialize_record(&serialize_full_job(job), WAL_VERSION) {
+        let read = |job: &Job| match deserialize_record(
+            &serialize_full_job(job, WAL_VERSION),
+            WAL_VERSION,
+        ) {
             Ok((WalRecord::FullJob(job), _)) => (job.state, job.session.as_deref().copied()),
             other => panic!("expected a FullJob, got {other:?}"),
         };
         let mut job = make_test_job(9, b"x");
         job.state = JobState::Reserved;
         assert_eq!(read(&job), (JobState::Ready, None));
-        let plain = serialize_full_job(&job);
+        let plain = serialize_full_job(&job, WAL_VERSION);
         job.session = Some(Arc::new(id));
         assert_eq!(read(&job), (JobState::Reserved, Some(id)));
         let field = [&[6, 8, 0][..], b"worker-1"].concat();
-        assert!(serialize_full_job(&job)[plain.len() - 4..].starts_with(&field));
+        assert!(serialize_full_job(&job, WAL_VERSION)[plain.len() - 4..].starts_with(&field));
         // Nobody holds it any more.
         job.state = JobState::Buried;
         assert_eq!(read(&job), (JobState::Buried, None));
@@ -4312,10 +4693,13 @@ mod tests {
 
     #[test]
     fn test_serialize_deserialize_state_change_deleted() {
-        let record = serialize_state_change(&StateChange {
-            job_id: 77,
-            ..StateChange::default()
-        });
+        let record = serialize_state_change(
+            &StateChange {
+                job_id: 77,
+                ..StateChange::default()
+            },
+            WAL_VERSION,
+        );
         let (rec, _) = deserialize_record(&record, WAL_VERSION).unwrap();
 
         if let WalRecord::StateChange(StateChange { new_state, .. }) = rec {
@@ -4327,11 +4711,14 @@ mod tests {
 
     #[test]
     fn test_crc32_validation() {
-        let mut record = serialize_state_change(&StateChange {
-            job_id: 99,
-            new_state: Some(JobState::Ready),
-            ..StateChange::default()
-        });
+        let mut record = serialize_state_change(
+            &StateChange {
+                job_id: 99,
+                new_state: Some(JobState::Ready),
+                ..StateChange::default()
+            },
+            WAL_VERSION,
+        );
         // Corrupt a byte in the middle
         record[5] ^= 0xFF;
         let result = deserialize_record(&record, WAL_VERSION);
@@ -4341,7 +4728,7 @@ mod tests {
     #[test]
     fn test_file_header_roundtrip() {
         let mut buf = Vec::new();
-        write_header(&mut buf, 0).unwrap();
+        write_header(&mut buf, WAL_VERSION, 0).unwrap();
         assert_eq!(buf.len(), HEADER_SIZE);
         read_header(&buf).unwrap();
     }
@@ -4359,10 +4746,10 @@ mod tests {
             (Some(""), &[0, 0], None), // empty = len 0 = None
             (Some("abc"), &[3, 0, b'a', b'b', b'c'], Some("abc")),
         ] {
-            let mut p = Payload(Vec::new());
+            let mut p = Payload(Vec::new(), WAL_VERSION);
             p.opt_str16(s);
             assert_eq!(p.0, bytes);
-            let mut r = PayloadReader(&p.0);
+            let mut r = PayloadReader::new(&p.0, WAL_VERSION);
             assert_eq!(r.opt_str16().unwrap().as_deref(), back);
             r.finish().unwrap();
         }
@@ -4394,7 +4781,7 @@ mod tests {
     fn test_estimate_full_job_size() {
         let job = new_job(b"data");
         let estimated = estimate_full_job_size(&job);
-        let actual = serialize_full_job(&job).len();
+        let actual = serialize_full_job(&job, WAL_VERSION).len();
         assert_eq!(estimated, actual);
     }
 
@@ -4409,11 +4796,17 @@ mod tests {
             rate_key: Some("shopify".into()),
             joined: None,
         });
-        assert_eq!(estimate_full_job_size(&job), serialize_full_job(&job).len());
+        assert_eq!(
+            estimate_full_job_size(&job),
+            serialize_full_job(&job, WAL_VERSION).len()
+        );
         job.ext_mut().idempotency_key = Some(("order-1234".into(), HeldUntil::Reserved));
         job.ext_mut().join("batch-8");
         job.ext_mut().join("batch-19");
-        assert_eq!(estimate_full_job_size(&job), serialize_full_job(&job).len());
+        assert_eq!(
+            estimate_full_job_size(&job),
+            serialize_full_job(&job, WAL_VERSION).len()
+        );
     }
 
     #[test]
@@ -4431,16 +4824,19 @@ mod tests {
         let crc = crc32fast::hash(&expected);
         expected.extend_from_slice(&crc.to_le_bytes());
 
-        let record = serialize_state_change(&StateChange {
-            job_id: id,
-            new_state: Some(JobState::Delayed),
-            new_priority: pri,
-            new_delay_nanos: delay,
-            expiry_epoch_secs: expiry,
-            reason: StateChangeReason::Release,
-            change_epoch_secs: epoch,
-            ..StateChange::default()
-        });
+        let record = serialize_state_change(
+            &StateChange {
+                job_id: id,
+                new_state: Some(JobState::Delayed),
+                new_priority: pri,
+                new_delay_nanos: delay,
+                expiry_epoch_secs: expiry,
+                reason: StateChangeReason::Release,
+                change_epoch_secs: epoch,
+                ..StateChange::default()
+            },
+            WAL_VERSION,
+        );
         assert_eq!(record, expected);
     }
 
@@ -4448,8 +4844,8 @@ mod tests {
 
     /// `record` with `fields` added to the end of its payload.
     fn with_fields(record: &[u8], fields: &[u8]) -> Vec<u8> {
-        let (job_id, payload, _) = unframe_record(record).unwrap();
-        let mut p = Payload::with_capacity(payload.len() + fields.len());
+        let (job_id, payload, _) = unframe_record(record, WAL_VERSION).unwrap();
+        let mut p = Payload::with_capacity(WAL_VERSION, payload.len() + fields.len());
         p.0.extend_from_slice(payload);
         p.0.extend_from_slice(fields);
         p.frame(record[0], job_id)
@@ -4465,9 +4861,9 @@ mod tests {
     fn a_key_held_until_reserved_is_read_back_so() {
         let mut job = make_test_job(9, b"x");
         job.ext_mut().idempotency_key = Some(("k".into(), HeldUntil::Deleted(0)));
-        let plain = serialize_full_job(&job);
+        let plain = serialize_full_job(&job, WAL_VERSION);
         job.ext_mut().idempotency_key = Some(("k".into(), HeldUntil::Reserved));
-        let record = serialize_full_job(&job);
+        let record = serialize_full_job(&job, WAL_VERSION);
         assert_eq!(record, with_fields(&plain, &[8, 0, 0]));
         match deserialize_record(&record, WAL_VERSION).unwrap().0 {
             WalRecord::FullJob(read) => assert_eq!(read.ext, job.ext),
@@ -4485,31 +4881,34 @@ mod tests {
             other => panic!("expected a FullJob, got {other:?}"),
         };
         (job.release_ct, job.kick_ct) = (5, 1);
-        let plain = serialize_full_job(&job);
+        let plain = serialize_full_job(&job, WAL_VERSION);
         assert_eq!(read(&plain), 0);
         job.releases_since_kick = 3;
-        let record = serialize_full_job(&job);
+        let record = serialize_full_job(&job, WAL_VERSION);
         assert_eq!(record, with_fields(&plain, &[9, 4, 0, 3, 0, 0, 0]));
         assert_eq!(read(&record), 3);
 
         (job.kick_ct, job.releases_since_kick) = (0, 5);
-        let record = serialize_full_job(&job);
+        let record = serialize_full_job(&job, WAL_VERSION);
         assert_eq!(record.len(), plain.len());
         assert_eq!(read(&record), 5);
     }
 
     fn a_state_change() -> Vec<u8> {
         let reason = StateChangeReason::Release;
-        serialize_state_change(&StateChange {
-            job_id: 7,
-            new_state: Some(JobState::Delayed),
-            new_priority: 1,
-            new_delay_nanos: 2,
-            expiry_epoch_secs: 3,
-            reason,
-            change_epoch_secs: 4,
-            ..StateChange::default()
-        })
+        serialize_state_change(
+            &StateChange {
+                job_id: 7,
+                new_state: Some(JobState::Delayed),
+                new_priority: 1,
+                new_delay_nanos: 2,
+                expiry_epoch_secs: 3,
+                reason,
+                change_epoch_secs: 4,
+                ..StateChange::default()
+            },
+            WAL_VERSION,
+        )
     }
 
     #[test]
@@ -4518,12 +4917,12 @@ mod tests {
         let mut external = make_test_job(8, b"data");
         external_body(&mut external);
         for mut job in [inline, external] {
-            let plain = serialize_full_job(&job);
+            let plain = serialize_full_job(&job, WAL_VERSION);
             let record = with_fields(&plain, UNKNOWN_FIELDS);
             let read = |version| match deserialize_record(&record, version).unwrap() {
                 (WalRecord::FullJob(job), consumed) => {
                     assert_eq!(consumed, record.len());
-                    serialize_full_job(&job)
+                    serialize_full_job(&job, WAL_VERSION)
                 }
                 other => panic!("expected FullJob, got {other:?}"),
             };
@@ -4532,7 +4931,7 @@ mod tests {
             job.ext_mut().rate_key = None;
             job.disconnect_ct = 0;
             job.loss_streak = 0;
-            assert_eq!(read(9), serialize_full_job(&job));
+            assert_eq!(read(9), serialize_full_job(&job, WAL_VERSION));
         }
     }
 
@@ -4560,7 +4959,7 @@ mod tests {
 
     #[test]
     fn a_field_that_runs_past_its_record_is_damage() {
-        let job = serialize_full_job(&make_test_job(7, b"data"));
+        let job = serialize_full_job(&make_test_job(7, b"data"), WAL_VERSION);
         for record in [job, a_state_change()] {
             for cut in [&[254][..], &[254, 3], &[254, 3, 0], &[254, 3, 0, b'a']] {
                 let record = with_fields(&record, cut);
@@ -4587,10 +4986,10 @@ mod tests {
         let mut job = Job::new(7, 1, Duration::ZERO, ttr, Vec::new(), "t".to_string());
         external_body(&mut job);
         // No extension fields, so every byte is a fixed field's.
-        let record = serialize_full_job(&job);
-        let (job_id, payload, _) = unframe_record(&record).unwrap();
+        let record = serialize_full_job(&job, WAL_VERSION);
+        let (job_id, payload, _) = unframe_record(&record, WAL_VERSION).unwrap();
         let cut = |len: usize| {
-            let mut p = Payload::with_capacity(len);
+            let mut p = Payload::with_capacity(WAL_VERSION, len);
             p.0.extend_from_slice(&payload[..len]);
             p.frame(RECORD_TYPE_FULL_JOB, job_id)
         };
@@ -4607,7 +5006,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let mut segment = Vec::new();
-        write_header(&mut segment, 0).unwrap();
+        write_header(&mut segment, WAL_VERSION, 0).unwrap();
         segment.extend_from_slice(&cut(payload.len() - 1));
         fs::write(segment_path(dir.path(), 1), segment).unwrap();
         let mut reader = WalReader::open(dir.path(), Position::ZERO).unwrap();
@@ -4708,7 +5107,7 @@ mod tests {
     #[test]
     fn test_corrupted_full_job_crc() {
         let job = make_test_job(1, b"hello");
-        let mut record = serialize_full_job(&job);
+        let mut record = serialize_full_job(&job, WAL_VERSION);
         // Corrupt the last byte (CRC)
         let len = record.len();
         record[len - 1] ^= 0xFF;
@@ -4718,7 +5117,7 @@ mod tests {
     #[test]
     fn test_corrupted_full_job_body() {
         let job = make_test_job(1, b"hello");
-        let mut record = serialize_full_job(&job);
+        let mut record = serialize_full_job(&job, WAL_VERSION);
         // Corrupt a payload byte (not the CRC itself)
         record[20] ^= 0xFF;
         assert!(matches!(deserialize_record(&record, WAL_VERSION), Err(WalError::BadCrc)));
@@ -4736,12 +5135,15 @@ mod tests {
 
     #[test]
     fn test_corrupted_state_change_crc() {
-        let mut record = serialize_state_change(&StateChange {
-            job_id: 1,
-            new_state: Some(JobState::Ready),
-            new_priority: 100,
-            ..StateChange::default()
-        });
+        let mut record = serialize_state_change(
+            &StateChange {
+                job_id: 1,
+                new_state: Some(JobState::Ready),
+                new_priority: 100,
+                ..StateChange::default()
+            },
+            WAL_VERSION,
+        );
         let len = record.len();
         record[len - 2] ^= 0xFF;
         assert!(matches!(deserialize_record(&record, WAL_VERSION), Err(WalError::BadCrc)));
@@ -4750,7 +5152,7 @@ mod tests {
     #[test]
     fn test_invalid_state_byte_in_full_job() {
         let job = make_test_job(1, b"x");
-        let mut record = serialize_full_job(&job);
+        let mut record = serialize_full_job(&job, WAL_VERSION);
         // The state byte is at payload offset 4+8+8+8 = 28 from payload start.
         // Payload starts at byte 13 of the record. So state byte is at 13+28 = 41.
         let state_offset = 13 + 4 + 8 + 8 + 8; // = 41
@@ -4767,11 +5169,14 @@ mod tests {
 
     #[test]
     fn test_invalid_state_byte_in_state_change() {
-        let mut record = serialize_state_change(&StateChange {
-            job_id: 1,
-            new_state: Some(JobState::Ready),
-            ..StateChange::default()
-        });
+        let mut record = serialize_state_change(
+            &StateChange {
+                job_id: 1,
+                new_state: Some(JobState::Ready),
+                ..StateChange::default()
+            },
+            WAL_VERSION,
+        );
         // State byte is at offset 13 in state change record
         record[13] = 0xEE; // invalid state (not 0-3 or 0xFF)
         // Recompute CRC
@@ -4812,7 +5217,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let seg = tmp.path().join("binlog.000007");
         let mut header = Vec::from(*WAL_MAGIC);
-        header.extend_from_slice(&(WAL_VERSION + 1).to_le_bytes());
+        header.extend_from_slice(&(WAL_VERSION_MAX + 1).to_le_bytes());
         header.extend_from_slice(&0u32.to_le_bytes());
         fs::write(&seg, &header).unwrap();
 
@@ -4821,8 +5226,8 @@ mod tests {
         let expected = NewerFormat {
             store: "WAL",
             segment: seg.clone(),
-            version: WAL_VERSION + 1,
-            reads: WAL_VERSION_MIN..=WAL_VERSION,
+            version: WAL_VERSION_MAX + 1,
+            reads: WAL_VERSION_MIN..=WAL_VERSION_MAX,
         };
         assert_eq!(newer, Some(&expected), "{err}");
         assert_eq!(fs::read(&seg).unwrap(), header);
@@ -4830,7 +5235,7 @@ mod tests {
 
     #[test]
     fn test_only_versions_a_tuber_could_have_written_count_as_newer() {
-        let newest = WAL_VERSION;
+        let newest = WAL_VERSION_MAX;
         assert!(!written_by_a_newer_tuber(newest, newest));
         assert!(!written_by_a_newer_tuber(WAL_VERSION_MIN, newest));
         assert!(written_by_a_newer_tuber(newest + 1, newest));
@@ -4998,7 +5403,7 @@ mod tests {
 
     #[test]
     fn test_tombstone_and_id_mark_records_round_trip() {
-        let record = serialize_tombstone(42, "emails", "nightly", 1_900_000_000);
+        let record = serialize_tombstone(42, "emails", "nightly", 1_900_000_000, WAL_VERSION);
         match deserialize_record(&record, WAL_VERSION).unwrap() {
             (
                 WalRecord::Tombstone {
@@ -5018,7 +5423,7 @@ mod tests {
             }
             other => panic!("expected a tombstone, got {other:?}"),
         }
-        let mark = serialize_id_mark(99);
+        let mark = serialize_id_mark(99, WAL_VERSION);
         assert_eq!(mark.len(), ID_MARK_RECORD_SIZE);
         assert!(matches!(
             deserialize_record(&mark, WAL_VERSION).unwrap(),
@@ -5028,13 +5433,13 @@ mod tests {
 
     #[test]
     fn test_v7_segments_do_not_accept_v8_record_types() {
-        let record = serialize_tombstone(1, "default", "k", 1_900_000_000);
+        let record = serialize_tombstone(1, "default", "k", 1_900_000_000, WAL_VERSION);
         assert!(matches!(
             deserialize_record(&record, 7),
             Err(WalError::UnknownRecordType(RECORD_TYPE_TOMBSTONE))
         ));
         assert!(matches!(
-            deserialize_record(&serialize_id_mark(1), 7),
+            deserialize_record(&serialize_id_mark(1, WAL_VERSION), 7),
             Err(WalError::UnknownRecordType(RECORD_TYPE_ID_MARK))
         ));
     }
@@ -5161,7 +5566,7 @@ mod tests {
             seq: 3,
             offset: 4096,
         };
-        let mark = serialize_toast_mark(point);
+        let mark = serialize_toast_mark(point, WAL_VERSION);
         assert_eq!(mark.len(), TOAST_MARK_RECORD_SIZE);
         assert!(matches!(
             deserialize_record(&mark, WAL_VERSION).unwrap(),
@@ -5173,12 +5578,12 @@ mod tests {
         ));
         // A body CRC (kind 2) is v9 only; a v8 record has none (kind 1).
         assert!(matches!(
-            deserialize_record(&serialize_full_job(&make_test_job(5, b"")), 8),
+            deserialize_record(&serialize_full_job(&make_test_job(5, b""), WAL_VERSION), 8),
             Err(WalError::InvalidData)
         ));
         let mut legacy = make_test_job(6, b"");
         legacy.body = BodyRef::External(BodyId(6), None);
-        match deserialize_record(&serialize_full_job(&legacy), 8).unwrap() {
+        match deserialize_record(&serialize_full_job(&legacy, WAL_VERSION), 8).unwrap() {
             (WalRecord::FullJob(j), _) => {
                 assert!(matches!(j.body, BodyRef::External(BodyId(6), None)))
             }
@@ -5211,7 +5616,7 @@ mod tests {
                 None,
             ),
         ];
-        let set = serialize_schedule_set("splat", &entries);
+        let set = serialize_schedule_set("splat", &entries, WAL_VERSION);
         match deserialize_record(&set, WAL_VERSION).unwrap() {
             (WalRecord::ScheduleSet { owner, entries: got }, len) => {
                 assert_eq!(owner, "splat");
@@ -5221,7 +5626,12 @@ mod tests {
             other => panic!("expected a ScheduleSet, got {other:?}"),
         }
 
-        let fired = serialize_schedule_fired("splat", "rollup", Some(ts("2026-10-11T04:05:00Z")));
+        let fired = serialize_schedule_fired(
+            "splat",
+            "rollup",
+            Some(ts("2026-10-11T04:05:00Z")),
+            WAL_VERSION,
+        );
         match deserialize_record(&fired, WAL_VERSION).unwrap() {
             (
                 WalRecord::ScheduleFired {
@@ -5238,7 +5648,7 @@ mod tests {
             other => panic!("expected a ScheduleFired, got {other:?}"),
         }
         // A fire put back: the entry hasn't fired.
-        let unfired = serialize_schedule_fired("splat", "rollup", None);
+        let unfired = serialize_schedule_fired("splat", "rollup", None, WAL_VERSION);
         assert!(matches!(
             deserialize_record(&unfired, WAL_VERSION).unwrap(),
             (WalRecord::ScheduleFired { last_fire: None, .. }, _)
@@ -5381,7 +5791,7 @@ mod tests {
             },
             StoredSetting::Unknown,
         ] {
-            let record = serialize_setting(&setting);
+            let record = serialize_setting(&setting, WAL_VERSION);
             match deserialize_record(&record, WAL_VERSION).unwrap() {
                 (WalRecord::Setting(got), consumed) => {
                     assert_eq!(got, setting);
@@ -5417,8 +5827,12 @@ mod tests {
             (cleared_pause, [&[2, 6, 0][..], b"emails", &[0]].concat()),
             (StoredSetting::Unknown, vec![0]),
         ] {
-            let record = serialize_setting(&setting);
-            assert_eq!(unframe_record(&record).unwrap().1, payload, "{setting:?}");
+            let record = serialize_setting(&setting, WAL_VERSION);
+            assert_eq!(
+                unframe_record(&record, WAL_VERSION).unwrap().1,
+                payload,
+                "{setting:?}"
+            );
         }
     }
 
@@ -5444,7 +5858,7 @@ mod tests {
                 wal.write_setting(&setting).unwrap();
             }
             // A kind a later tuber might write.
-            let mut p = Payload::with_capacity(0);
+            let mut p = Payload::with_capacity(WAL_VERSION, 0);
             p.0.extend_from_slice(&[200, 1, 2, 3]);
             let record = p.frame(RECORD_TYPE_SETTING, 0);
             wal.append(&record, WalEvent::Setting(&StoredSetting::Unknown))
@@ -5711,7 +6125,7 @@ mod tests {
         // fault eating its records.
         let seg2 = dir_path.join(format!("{}{:06}", FILE_PREFIX, 2));
         let mut seg2_header = Vec::new();
-        write_header(&mut seg2_header, 0).unwrap();
+        write_header(&mut seg2_header, WAL_VERSION, 0).unwrap();
         fs::write(&seg2, seg2_header).unwrap();
         {
             let f = OpenOptions::new().write(true).open(&seg1).unwrap();
@@ -6228,13 +6642,16 @@ mod tests {
         drop(wal);
 
         let change = |job_id, state, reason, ago| {
-            serialize_state_change(&StateChange {
-                job_id,
-                new_state: Some(state),
-                reason,
-                change_epoch_secs: if ago == 0 { 0 } else { now_epoch - ago },
-                ..StateChange::default()
-            })
+            serialize_state_change(
+                &StateChange {
+                    job_id,
+                    new_state: Some(state),
+                    reason,
+                    change_epoch_secs: if ago == 0 { 0 } else { now_epoch - ago },
+                    ..StateChange::default()
+                },
+                WAL_VERSION,
+            )
         };
         use JobState::{Buried, Ready, Reserved};
         use StateChangeReason as Why;
@@ -6301,23 +6718,29 @@ mod tests {
             .unwrap()
             .as_secs();
         let one_hour_nanos = Duration::from_secs(3600).as_nanos() as u64;
-        let expired = serialize_state_change(&StateChange {
-            job_id: 1,
-            new_state: Some(JobState::Delayed),
-            new_priority: 10,
-            new_delay_nanos: one_hour_nanos,
-            reason: StateChangeReason::Release,
-            change_epoch_secs: now_epoch - 7200,
-            ..StateChange::default()
-        });
-        let no_ts = serialize_state_change(&StateChange {
-            job_id: 2,
-            new_state: Some(JobState::Delayed),
-            new_priority: 10,
-            new_delay_nanos: one_hour_nanos,
-            reason: StateChangeReason::Release,
-            ..StateChange::default()
-        });
+        let expired = serialize_state_change(
+            &StateChange {
+                job_id: 1,
+                new_state: Some(JobState::Delayed),
+                new_priority: 10,
+                new_delay_nanos: one_hour_nanos,
+                reason: StateChangeReason::Release,
+                change_epoch_secs: now_epoch - 7200,
+                ..StateChange::default()
+            },
+            WAL_VERSION,
+        );
+        let no_ts = serialize_state_change(
+            &StateChange {
+                job_id: 2,
+                new_state: Some(JobState::Delayed),
+                new_priority: 10,
+                new_delay_nanos: one_hour_nanos,
+                reason: StateChangeReason::Release,
+                ..StateChange::default()
+            },
+            WAL_VERSION,
+        );
 
         let wal_file = fs::read_dir(dir_path)
             .unwrap()
@@ -7344,7 +7767,7 @@ mod tests {
         WalConfig {
             max_file_size: Some(max),
             sync_interval: interval,
-            skip_corrupt: false,
+            ..WalConfig::default()
         }
     }
 
@@ -7679,7 +8102,7 @@ mod tests {
         drop(wal);
 
         let mut stale = Vec::new();
-        write_header(&mut stale, 0).unwrap();
+        write_header(&mut stale, WAL_VERSION, 0).unwrap();
         fs::write(segment_path(dir.path(), stale_seq), &stale).unwrap();
 
         let mut wal = Wal::open(dir.path(), WalConfig::default()).unwrap();
@@ -8228,25 +8651,27 @@ mod tests {
     }
 
     /// `record` as the serializers write it.
-    fn serialize_record(record: &WalRecord) -> Vec<u8> {
+    fn serialize_record(record: &WalRecord, version: u32) -> Vec<u8> {
         match record {
-            WalRecord::FullJob(job) => serialize_full_job(job),
-            WalRecord::StateChange(change) => serialize_state_change(change),
+            WalRecord::FullJob(job) => serialize_full_job(job, version),
+            WalRecord::StateChange(change) => serialize_state_change(change, version),
             WalRecord::Tombstone {
                 job_id,
                 tube,
                 key,
                 expires_epoch_secs,
-            } => serialize_tombstone(*job_id, tube, key, *expires_epoch_secs),
-            WalRecord::IdMark { high_water } => serialize_id_mark(*high_water),
-            WalRecord::ToastMark(point) => serialize_toast_mark(*point),
-            WalRecord::ScheduleSet { owner, entries } => serialize_schedule_set(owner, entries),
+            } => serialize_tombstone(*job_id, tube, key, *expires_epoch_secs, version),
+            WalRecord::IdMark { high_water } => serialize_id_mark(*high_water, version),
+            WalRecord::ToastMark(point) => serialize_toast_mark(*point, version),
+            WalRecord::ScheduleSet { owner, entries } => {
+                serialize_schedule_set(owner, entries, version)
+            }
             WalRecord::ScheduleFired {
                 owner,
                 name,
                 last_fire,
-            } => serialize_schedule_fired(owner, name, *last_fire),
-            WalRecord::Setting(setting) => serialize_setting(setting),
+            } => serialize_schedule_fired(owner, name, *last_fire, version),
+            WalRecord::Setting(setting) => serialize_setting(setting, version),
         }
     }
 
@@ -8265,7 +8690,7 @@ mod tests {
                 let (record, len) = deserialize_record(&data[offset..], version).unwrap();
                 let bytes = &data[offset..offset + len];
                 assert_eq!(
-                    serialize_record(&record),
+                    serialize_record(&record, 10),
                     bytes,
                     "{segment} at {offset}: {record:?}"
                 );
@@ -8280,5 +8705,731 @@ mod tests {
             types,
             (RECORD_TYPE_FULL_JOB..=RECORD_TYPE_SETTING).collect::<Vec<_>>()
         );
+    }
+
+    // --- v11 ---
+
+    const V11: u32 = WAL_VERSION_VARINTS;
+
+    #[test]
+    fn a_varint_takes_seven_bits_a_byte() {
+        let cases: [(u64, usize); 10] = [
+            (0, 1),
+            (1, 1),
+            (127, 1),
+            (128, 2),
+            (16_383, 2),
+            (16_384, 3),
+            (u32::MAX.into(), 5),
+            ((1 << 63) - 1, 9),
+            (1 << 63, 10),
+            (u64::MAX, 10),
+        ];
+        for (v, len) in cases {
+            let (bytes, n) = varint(v);
+            assert_eq!(n, len, "{v}");
+            assert_eq!(read_varint(&bytes[..n]).unwrap(), (v, n), "{v}");
+            // What follows isn't read.
+            let mut more = bytes[..n].to_vec();
+            more.push(0xFF);
+            assert_eq!(read_varint(&more).unwrap(), (v, n), "{v}");
+            // Cut short, it's a write not yet whole.
+            for cut in 0..n {
+                assert!(
+                    matches!(read_varint(&bytes[..cut]), Err(WalError::Truncated)),
+                    "{v} cut to {cut}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_varint_longer_than_it_need_be_is_damage() {
+        let damaged: [&[u8]; 5] = [
+            // 0 in two bytes, and 1 in three.
+            &[0x80, 0x00],
+            &[0x81, 0x80, 0x00],
+            // u64::MAX with a tenth byte of 0 after it.
+            &[
+                0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x80, 0x00,
+            ],
+            // 65 bits, and a tenth byte that says there's an eleventh.
+            &[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x02],
+            &[
+                0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x81, 0x00,
+            ],
+        ];
+        for bytes in damaged {
+            assert!(
+                matches!(read_varint(bytes), Err(WalError::InvalidData)),
+                "{bytes:02x?}"
+            );
+        }
+    }
+
+    #[test]
+    fn zigzag_keeps_small_values_small_either_side_of_0() {
+        for (v, z) in [
+            (0, 0),
+            (-1, 1),
+            (1, 2),
+            (-2, 3),
+            (i64::MAX, u64::MAX - 1),
+            (i64::MIN, u64::MAX),
+        ] {
+            assert_eq!(zigzag(v), z, "{v}");
+            assert_eq!(unzigzag(z), v, "{v}");
+        }
+    }
+
+    /// When the bury in [`a_job_with_every_flag`] and its record was.
+    const BURIED_AT: u64 = 1_766_308_720_440_790_000;
+
+    /// A job with every flag a v11 `FullJob` has set: a delay, a TTR that
+    /// isn't whole seconds, counters, every key, a TOAST body with its CRC,
+    /// and a bury.
+    fn a_job_with_every_flag() -> Job {
+        let mut job = Job::new(
+            300,
+            0,
+            Duration::from_millis(1500),
+            Duration::from_millis(1250),
+            Vec::new(),
+            "q",
+        );
+        job.created_at_epoch = 1_700_000_000;
+        job.state = JobState::Buried;
+        (job.reserve_ct, job.release_ct, job.bury_ct) = (1, 2, 1);
+        job.releases_since_kick = 2;
+        job.disconnect_ct = 1;
+        job.set_ext(crate::job::JobExt {
+            idempotency_key: Some(("k".into(), HeldUntil::Deleted(600))),
+            group: Some("g".into()),
+            after_group: Some("a".into()),
+            concurrency_key: Some(("c".into(), 3)),
+            rate_key: None,
+            joined: None,
+        });
+        job.body = BodyRef::External(BodyId(300), Some(0xDEAD_BEEF));
+        job.bury = Some(Box::new(crate::job::Bury {
+            at: BURIED_AT,
+            reason: Some("r".into()),
+        }));
+        job
+    }
+
+    fn a_plain_job() -> Job {
+        let mut job = Job::new(
+            7,
+            1024,
+            Duration::ZERO,
+            Duration::from_secs(60),
+            b"hi".to_vec(),
+            "t",
+        );
+        job.created_at_epoch = 1_700_000_000;
+        job
+    }
+
+    // Encoded by hand from the layout posted on #99 (`golden11.py` in the
+    // PR that added them), not by the code they test.
+    const PLAIN_JOB_V11: &[u8] = &[
+        0x01, 0x07, 0x10, 0x80, 0x08, 0x00, 0x00, 0x3c, 0x80, 0xe2, 0xcf, 0xaa, 0x06, 0x01, 0x74,
+        0x00, 0x02, 0x68, 0x69, 0x7b, 0x13, 0xd7, 0x5f,
+    ];
+    const RICH_JOB_V11: &[u8] = &[
+        0x01, 0xac, 0x02, 0x3b, 0x00, 0x03, 0x7f, 0x80, 0xde, 0xa0, 0xcb, 0x05, 0x80, 0xf9, 0x85,
+        0xd4, 0x04, 0x80, 0xe2, 0xcf, 0xaa, 0x06, 0x01, 0x00, 0x02, 0x01, 0x00, 0x01, 0x71, 0x01,
+        0x6b, 0xd8, 0x04, 0x01, 0x67, 0x01, 0x61, 0x01, 0x63, 0x03, 0x02, 0xac, 0x02, 0xef, 0xbe,
+        0xad, 0xde, 0x02, 0x08, 0xf0, 0x4b, 0x8c, 0x45, 0x6c, 0x30, 0x83, 0x18, 0x05, 0x01, 0x72,
+        0x03, 0x01, 0x01, 0xf2, 0x52, 0xa8, 0x0b,
+    ];
+    const BURY_V11: &[u8] = &[
+        0x02, 0xac, 0x02, 0x15, 0x1b, 0x80, 0x08, 0x80, 0xe2, 0xcf, 0xaa, 0x06, 0x01, 0x08, 0xf0,
+        0x4b, 0x8c, 0x45, 0x6c, 0x30, 0x83, 0x18, 0x02, 0x01, 0x72, 0x29, 0x2f, 0xa9, 0x45,
+    ];
+    const RELEASE_V11: &[u8] = &[
+        0x02, 0x07, 0x0e, 0x12, 0x01, 0x80, 0xe2, 0xcf, 0xaa, 0x06, 0x05, 0x05, 0x80, 0xe4, 0x97,
+        0xd0, 0x12, 0xaa, 0x43, 0x0f, 0x16,
+    ];
+    const DELETE_V11: &[u8] = &[
+        0x02, 0x07, 0x07, 0x07, 0x00, 0x80, 0xe2, 0xcf, 0xaa, 0x06, 0x1f, 0xfb, 0x94, 0xa6,
+    ];
+
+    /// Each kind of v11 record is the bytes its layout gives, and reads back
+    /// as them. A release that reads v11 must read these for good.
+    #[test]
+    fn v11_records_are_the_bytes_their_layout_gives() {
+        let time = |secs, nanos| Timestamp::new(secs, nanos).unwrap();
+        let cases: Vec<(&str, Vec<u8>, &[u8])> = vec![
+            (
+                "a plain put",
+                serialize_full_job(&a_plain_job(), V11),
+                PLAIN_JOB_V11,
+            ),
+            (
+                "every flag",
+                serialize_full_job(&a_job_with_every_flag(), V11),
+                RICH_JOB_V11,
+            ),
+            (
+                "a bury",
+                serialize_state_change(
+                    &StateChange {
+                        job_id: 300,
+                        new_state: Some(JobState::Buried),
+                        new_priority: 1024,
+                        reason: StateChangeReason::Bury,
+                        change_epoch_secs: 1_700_000_000,
+                        buried_at: BURIED_AT,
+                        bury_reason: Some("r".into()),
+                        ..StateChange::default()
+                    },
+                    V11,
+                ),
+                BURY_V11,
+            ),
+            (
+                "a release with a delay",
+                serialize_state_change(
+                    &StateChange {
+                        job_id: 7,
+                        new_state: Some(JobState::Delayed),
+                        new_priority: 1,
+                        new_delay_nanos: 5_000_000_000,
+                        reason: StateChangeReason::Release,
+                        change_epoch_secs: 1_700_000_000,
+                        ..StateChange::default()
+                    },
+                    V11,
+                ),
+                RELEASE_V11,
+            ),
+            (
+                "a delete",
+                serialize_state_change(
+                    &StateChange {
+                        job_id: 7,
+                        change_epoch_secs: 1_700_000_000,
+                        ..StateChange::default()
+                    },
+                    V11,
+                ),
+                DELETE_V11,
+            ),
+            (
+                "a tombstone",
+                serialize_tombstone(9, "t", "k", 1_700_003_600, V11),
+                &[
+                    0x03, 0x09, 0x09, 0x90, 0xfe, 0xcf, 0xaa, 0x06, 0x01, 0x74, 0x01, 0x6b, 0xa4,
+                    0x43, 0xca, 0x8e,
+                ],
+            ),
+            (
+                "an id mark",
+                serialize_id_mark(300, V11),
+                &[0x04, 0xac, 0x02, 0x00, 0xcd, 0x8e, 0x72, 0x4c],
+            ),
+            (
+                "a TOAST mark",
+                serialize_toast_mark(
+                    DurablePoint {
+                        seq: 2,
+                        offset: 1 << 20,
+                    },
+                    V11,
+                ),
+                &[0x05, 0x02, 0x03, 0x80, 0x80, 0x40, 0xc5, 0x0e, 0x10, 0x25],
+            ),
+            (
+                "a fire",
+                serialize_schedule_fired("o", "n", Some(time(1_700_000_000, 500)), V11),
+                &[
+                    0x07, 0x00, 0x0c, 0x01, 0x6f, 0x01, 0x6e, 0x01, 0x80, 0xc4, 0x9f, 0xd5, 0x0c,
+                    0xe8, 0x07, 0x18, 0xf0, 0x42, 0x78,
+                ],
+            ),
+            (
+                "a fire before 1970",
+                serialize_schedule_fired("o", "n", Some(time(-1, -1)), V11),
+                &[
+                    0x07, 0x00, 0x07, 0x01, 0x6f, 0x01, 0x6e, 0x01, 0x01, 0x01, 0x4d, 0x0e, 0x01,
+                    0xdd,
+                ],
+            ),
+            (
+                "a schedule set",
+                serialize_schedule_set(
+                    "o",
+                    &[ScheduleRecord {
+                        line: "n * * * * * t".into(),
+                        body: b"hi".to_vec(),
+                        synced_at: time(1_700_000_000, 0),
+                        last_fire: None,
+                    }],
+                    V11,
+                ),
+                &[
+                    0x06, 0x00, 0x1b, 0x01, 0x6f, 0x01, 0x0d, 0x6e, 0x20, 0x2a, 0x20, 0x2a, 0x20,
+                    0x2a, 0x20, 0x2a, 0x20, 0x2a, 0x20, 0x74, 0x02, 0x68, 0x69, 0x80, 0xc4, 0x9f,
+                    0xd5, 0x0c, 0x00, 0x00, 0x3f, 0x1d, 0x04, 0x11,
+                ],
+            ),
+            (
+                "a setting",
+                serialize_setting(
+                    &StoredSetting::ConLimit {
+                        key: "shopify".into(),
+                        limit: Some(4),
+                    },
+                    V11,
+                ),
+                &[
+                    0x08, 0x00, 0x0b, 0x01, 0x07, 0x73, 0x68, 0x6f, 0x70, 0x69, 0x66, 0x79, 0x01,
+                    0x04, 0xf1, 0x69, 0xe7, 0xc3,
+                ],
+            ),
+        ];
+        for (name, record, golden) in cases {
+            assert_eq!(record, golden, "{name}");
+            let (read, len) = deserialize_record(golden, V11).unwrap();
+            assert_eq!(len, golden.len(), "{name}");
+            assert_eq!(serialize_record(&read, V11), golden, "{name}, read back");
+        }
+    }
+
+    /// A v11 record of `record_type` whose payload is `payload`, its CRC
+    /// good.
+    fn v11_record(record_type: u8, job_id: u64, payload: &[u8]) -> Vec<u8> {
+        let mut p = Payload::with_capacity(V11, payload.len());
+        p.raw(payload);
+        p.frame(record_type, job_id)
+    }
+
+    #[test]
+    fn a_v11_record_cut_short_is_a_write_not_yet_whole() {
+        for golden in [
+            PLAIN_JOB_V11,
+            RICH_JOB_V11,
+            BURY_V11,
+            RELEASE_V11,
+            DELETE_V11,
+        ] {
+            for cut in 0..golden.len() {
+                assert!(
+                    matches!(
+                        deserialize_record(&golden[..cut], V11),
+                        Err(WalError::Truncated)
+                    ),
+                    "{golden:02x?} cut to {cut}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_v11_record_that_breaks_its_layout_is_damage() {
+        let damaged = |what: &str, record: &[u8]| {
+            assert!(
+                matches!(deserialize_record(record, V11), Err(WalError::InvalidData)),
+                "{what}: {record:02x?}"
+            )
+        };
+        // The plain job's payload: priority (2 bytes), state, flags, TTR
+        // (1 byte), and on from the time it was put.
+        let plain = &PLAIN_JOB_V11[3..PLAIN_JOB_V11.len() - 4];
+        assert!(deserialize_record(&v11_record(RECORD_TYPE_FULL_JOB, 7, plain), V11).is_ok());
+        let job = |priority: &[u8], flags: u8, ttr: &[u8]| {
+            let payload = [priority, &[0, flags], ttr, &plain[5..]].concat();
+            v11_record(RECORD_TYPE_FULL_JOB, 7, &payload)
+        };
+        let (priority, ttr) = (&plain[..2], &plain[4..5]);
+        damaged("a flag no tuber sets", &job(priority, FLAG_UNUSED, ttr));
+        damaged(
+            "a priority in more bytes than it needs",
+            &job(&[0x80, 0x88, 0x00], 0, ttr),
+        );
+        damaged(
+            "a priority past a u32",
+            &job(&[0x80, 0x80, 0x80, 0x80, 0x10], 0, ttr),
+        );
+        let too_long = varint(u64::MAX / NANOS_PER_SEC + 1);
+        damaged(
+            "a TTR in seconds past a u64 of nanoseconds",
+            &job(priority, 0, &too_long.0[..too_long.1]),
+        );
+        damaged(
+            "fields that end early",
+            &v11_record(RECORD_TYPE_FULL_JOB, 7, &plain[..4]),
+        );
+        damaged(
+            "a byte past the body",
+            &v11_record(RECORD_TYPE_FULL_JOB, 7, &[plain, &[0]].concat()),
+        );
+
+        // A state change's state is three bits, of which 4 to 6 are none.
+        for state in 4..=6 {
+            damaged(
+                "a state no tuber has",
+                &v11_record(RECORD_TYPE_STATE_CHANGE, 7, &[state, 0, 0]),
+            );
+        }
+        // An extension field whose length runs past the payload.
+        let delete = &DELETE_V11[3..DELETE_V11.len() - 4];
+        assert!(deserialize_record(&v11_record(RECORD_TYPE_STATE_CHANGE, 7, delete), V11).is_ok());
+        damaged(
+            "a field longer than what's left",
+            &v11_record(
+                RECORD_TYPE_STATE_CHANGE,
+                7,
+                &[delete, &[STATE_CHANGE_EXT_DELAY, 2, 1]].concat(),
+            ),
+        );
+        damaged(
+            "a delay that isn't all of its field",
+            &v11_record(
+                RECORD_TYPE_STATE_CHANGE,
+                7,
+                &[delete, &[STATE_CHANGE_EXT_DELAY, 2, 1, 0]].concat(),
+            ),
+        );
+
+        // The envelope: a job id in more bytes than it needs, and a length
+        // past a u32. Neither is a write cut short, which ends early.
+        damaged(
+            "an overlong job id",
+            &[RECORD_TYPE_ID_MARK, 0x80, 0x00, 0x00, 0, 0, 0, 0],
+        );
+        damaged(
+            "a length past a u32",
+            &[RECORD_TYPE_ID_MARK, 0x01, 0x80, 0x80, 0x80, 0x80, 0x10],
+        );
+    }
+
+    /// Every record a released tuber wrote reads back from v11 as it did:
+    /// written again in v10, it's the bytes it was. And v11's are smaller.
+    #[test]
+    fn released_records_read_back_the_same_from_v11() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let (mut v10, mut v11) = (0, 0);
+        for segment in ["wal-v9/binlog.000001", "wal-v10/binlog.000002"] {
+            let data = fs::read(fixtures.join(segment)).unwrap();
+            let (version, _) = read_header(&data).unwrap();
+            let mut offset = HEADER_SIZE;
+            while offset < data.len() {
+                let (record, len) = deserialize_record(&data[offset..], version).unwrap();
+                let bytes = &data[offset..offset + len];
+                let record_v11 = serialize_record(&record, V11);
+                let (back, back_len) = deserialize_record(&record_v11, V11).unwrap();
+                assert_eq!(back_len, record_v11.len(), "{segment} at {offset}");
+                assert_eq!(
+                    serialize_record(&back, 10),
+                    bytes,
+                    "{segment} at {offset}: {back:?}"
+                );
+                assert!(record_v11.len() < len, "{segment} at {offset}: {record:?}");
+                (v10, v11) = (v10 + len, v11 + record_v11.len());
+                offset += len;
+            }
+        }
+        // 4,823 bytes in v10 and 1,885 in v11.
+        assert_eq!((v10, v11), (4823, 1885));
+    }
+
+    /// Random jobs, state changes and fires, of every size and with every
+    /// part or without, read back from v11 as they do from v10.
+    #[test]
+    fn what_v11_reads_back_is_what_v10_does() {
+        use crate::crash_sim::Rng;
+        let mut rng = Rng::new(11);
+        // A number of any size up to 64 bits, small ones as often as large.
+        let any = |rng: &mut Rng| match rng.below(65) {
+            0 => 0,
+            bits => rng.next() >> (64 - bits),
+        };
+        let word = |rng: &mut Rng| -> String {
+            let longest = if rng.below(8) == 0 { 300 } else { 5 };
+            let len = 1 + rng.below(longest);
+            (0..len)
+                .map(|_| char::from(b'a' + rng.below(26) as u8))
+                .collect()
+        };
+        let read = |record: &[u8], version| deserialize_record(record, version).unwrap().0;
+        for _ in 0..5000 {
+            let mut job = Job::new(
+                any(&mut rng),
+                any(&mut rng) as u32,
+                Duration::from_nanos(if rng.below(2) == 0 { 0 } else { any(&mut rng) }),
+                match rng.below(3) {
+                    0 => Duration::from_nanos(any(&mut rng)),
+                    _ => Duration::from_secs(any(&mut rng) / NANOS_PER_SEC),
+                },
+                (0..rng.below(4)).map(|_| rng.next() as u8).collect(),
+                word(&mut rng),
+            );
+            job.created_at_epoch = any(&mut rng);
+            job.state = [
+                JobState::Ready,
+                JobState::Reserved,
+                JobState::Delayed,
+                JobState::Buried,
+            ][rng.below(4)];
+            if rng.below(2) == 0 {
+                job.reserve_ct = any(&mut rng) as u32;
+                job.timeout_ct = any(&mut rng) as u32;
+                job.release_ct = any(&mut rng) as u32;
+                job.bury_ct = any(&mut rng) as u32;
+                job.kick_ct = any(&mut rng) as u32;
+            }
+            job.releases_since_kick = any(&mut rng) as u32;
+            job.disconnect_ct = any(&mut rng) as u32;
+            job.loss_streak = any(&mut rng) as u32;
+            if rng.below(2) == 0 {
+                let held = match rng.below(2) {
+                    0 => HeldUntil::Deleted(any(&mut rng) as u32),
+                    _ => HeldUntil::Reserved,
+                };
+                job.ext_mut().idempotency_key = Some((word(&mut rng), held));
+            }
+            if rng.below(2) == 0 {
+                job.ext_mut().group = Some(word(&mut rng));
+            }
+            if rng.below(2) == 0 {
+                job.ext_mut().after_group = Some(word(&mut rng).into());
+            }
+            if rng.below(2) == 0 {
+                job.ext_mut().concurrency_key =
+                    Some((word(&mut rng), 1 + any(&mut rng) as u32 / 2));
+            }
+            if rng.below(2) == 0 {
+                job.ext_mut().rate_key = Some(word(&mut rng).into());
+            }
+            for _ in 0..rng.below(3) {
+                job.ext_mut().join(&word(&mut rng));
+            }
+            match rng.below(3) {
+                0 => {}
+                1 => job.body = BodyRef::External(BodyId(any(&mut rng)), None),
+                _ => job.body = BodyRef::External(BodyId(any(&mut rng)), Some(rng.next() as u32)),
+            }
+            if job.state == JobState::Buried {
+                job.bury = Some(Box::new(crate::job::Bury {
+                    at: any(&mut rng),
+                    reason: (rng.below(2) == 0).then(|| word(&mut rng).into()),
+                }));
+            }
+            if job.state == JobState::Reserved && rng.below(2) == 0 {
+                job.session = SessionId::new(&word(&mut rng).as_bytes()[..1]).map(Arc::new);
+            }
+            let (record_v10, record_v11) =
+                (serialize_full_job(&job, 10), serialize_full_job(&job, V11));
+            let (WalRecord::FullJob(from_v10), WalRecord::FullJob(from_v11)) =
+                (read(&record_v10, 10), read(&record_v11, V11))
+            else {
+                panic!("expected FullJobs: {job:?}");
+            };
+            // Read back as the same job, which (a reserved job out of a
+            // session being ready) needn't be the one written.
+            for version in [10, V11] {
+                assert_eq!(
+                    serialize_full_job(&from_v11, version),
+                    serialize_full_job(&from_v10, version),
+                    "{job:?}"
+                );
+            }
+
+            let change = StateChange {
+                job_id: any(&mut rng),
+                new_state: [
+                    None,
+                    Some(JobState::Ready),
+                    Some(JobState::Reserved),
+                    Some(JobState::Delayed),
+                    Some(JobState::Buried),
+                ][rng.below(5)],
+                new_priority: any(&mut rng) as u32,
+                new_delay_nanos: if rng.below(2) == 0 { 0 } else { any(&mut rng) },
+                reason: u8_to_reason(rng.below(7) as u8),
+                change_epoch_secs: any(&mut rng),
+                buried_at: if rng.below(2) == 0 { 0 } else { any(&mut rng) },
+                bury_reason: (rng.below(2) == 0).then(|| word(&mut rng).into()),
+                session: (rng.below(2) == 0).then(|| SessionId::new(b"s").unwrap()),
+                joined_group: (rng.below(2) == 0).then(|| word(&mut rng).into()),
+                ..StateChange::default()
+            };
+            for version in [10, V11] {
+                match read(&serialize_state_change(&change, version), version) {
+                    WalRecord::StateChange(read) => assert_eq!(read, change, "v{version}"),
+                    other => panic!("expected a StateChange, got {other:?}"),
+                }
+            }
+
+            // Any time jiff has, before 1970 too: a second past its first,
+            // which the nanoseconds take back past, and before its last.
+            let (min, max) = (Timestamp::MIN.as_second() + 1, Timestamp::MAX.as_second());
+            let secs = min + (any(&mut rng) % (max - min) as u64) as i64;
+            let nanos = (any(&mut rng) % NANOS_PER_SEC) as i32;
+            let fire = Timestamp::new(secs, if secs < 0 { -nanos } else { nanos }).unwrap();
+            for version in [10, V11] {
+                match read(
+                    &serialize_schedule_fired("o", "n", Some(fire), version),
+                    version,
+                ) {
+                    WalRecord::ScheduleFired { last_fire, .. } => {
+                        assert_eq!(last_fire, Some(fire), "v{version}")
+                    }
+                    other => panic!("expected a ScheduleFired, got {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_wal_refuses_to_write_a_format_it_has_no_encoder_for() {
+        let dir = tempfile::tempdir().unwrap();
+        for format in [WAL_VERSION_MIN, 9, WAL_VERSION_MAX + 1] {
+            let config = WalConfig {
+                format,
+                ..WalConfig::default()
+            };
+            let err = Wal::open(dir.path(), config).err().expect("refused");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "v{format}: {err}");
+        }
+    }
+
+    /// The version of each WAL segment in `dir`, oldest first.
+    fn segment_versions(dir: &Path) -> Vec<u32> {
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.starts_with(FILE_PREFIX) && !n.ends_with(".corrupt"))
+            .collect();
+        names.sort();
+        names
+            .iter()
+            .map(|n| read_header(&fs::read(dir.join(n)).unwrap()).unwrap().0)
+            .collect()
+    }
+
+    /// A WAL written in v11, then v10, then v11 again: each start writes a
+    /// segment of its own in its own version, and a start in either reads
+    /// them all.
+    #[test]
+    fn a_wal_whose_segments_change_version_replays_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = |format| {
+            let mut wal = Wal::open(
+                dir.path(),
+                WalConfig {
+                    format,
+                    ..WalConfig::default()
+                },
+            )
+            .unwrap();
+            let (jobs, ..) = wal.replay().unwrap();
+            assert_eq!(wal.format(), format);
+            (wal, jobs)
+        };
+        let fired = Timestamp::new(1_700_000_000, 250).unwrap();
+        let schedule = schedule_record("n jobs 0 0 60 2 @hourly", Some("2026-10-11T04:00:00Z"));
+        let mut rich = a_job_with_every_flag();
+        {
+            let (mut wal, _) = open(V11);
+            for id in 1..=3 {
+                let mut job = make_test_job(id, b"");
+                external_body(&mut job);
+                wal.write_put(&mut job).unwrap();
+            }
+            wal.write_put(&mut rich).unwrap();
+            wal.write_tombstone("t", "k", 9, u64::MAX / 2).unwrap();
+            wal.write_setting(&StoredSetting::ConLimit {
+                key: "shopify".into(),
+                limit: Some(4),
+            })
+            .unwrap();
+            wal.write_schedule_set("o", std::slice::from_ref(&schedule))
+                .unwrap();
+            wal.sync().unwrap();
+        }
+        {
+            let (mut wal, mut jobs) = open(10);
+            assert_eq!(jobs.len(), 4);
+            let job = jobs.get_mut(&1).unwrap();
+            wal.write_state_change(
+                job,
+                Some(JobState::Delayed),
+                9,
+                Duration::from_secs(3600),
+                0,
+                StateChangeReason::Release,
+            )
+            .unwrap();
+            wal.write_state_change(
+                jobs.get_mut(&2).unwrap(),
+                None,
+                0,
+                Duration::ZERO,
+                0,
+                StateChangeReason::None,
+            )
+            .unwrap();
+            wal.write_schedule_fired("o", "n", Some(fired)).unwrap();
+            wal.sync().unwrap();
+        }
+        {
+            let (mut wal, mut jobs) = open(V11);
+            assert_eq!(jobs.len(), 3);
+            let job = jobs.get_mut(&3).unwrap();
+            job.bury = Some(Box::new(crate::job::Bury {
+                at: BURIED_AT + 1,
+                reason: Some("later".into()),
+            }));
+            let change = StateChange {
+                new_state: Some(JobState::Buried),
+                new_priority: 5,
+                reason: StateChangeReason::Bury,
+                ..StateChange::default()
+            };
+            wal.write_change(job, change).unwrap();
+            let mut job = make_test_job(4, b"");
+            external_body(&mut job);
+            wal.write_put(&mut job).unwrap();
+            wal.sync().unwrap();
+        }
+        assert_eq!(segment_versions(dir.path()), [V11, 10, V11]);
+
+        for format in [10, V11] {
+            let (mut wal, jobs) = open(format);
+            let mut ids: Vec<_> = jobs.keys().copied().collect();
+            ids.sort();
+            assert_eq!(ids, [1, 3, 4, 300]);
+            let job = &jobs[&1];
+            assert_eq!((job.state, job.priority), (JobState::Delayed, 9));
+            let job = &jobs[&3];
+            assert_eq!((job.state, job.priority), (JobState::Buried, 5));
+            let bury = job.bury.as_ref().unwrap();
+            assert_eq!(
+                (bury.at, bury.reason.as_deref()),
+                (BURIED_AT + 1, Some("later"))
+            );
+            // The job with every flag as it was put, all but where it is.
+            assert_eq!(
+                serialize_full_job(&jobs[&300], V11),
+                serialize_full_job(&rich, V11)
+            );
+            assert_eq!(
+                wal.settings().collect::<Vec<_>>(),
+                [&StoredSetting::ConLimit {
+                    key: "shopify".into(),
+                    limit: Some(4)
+                }]
+            );
+            let schedules = wal.take_replayed_schedules();
+            assert_eq!(schedules.sets["o"].0, std::slice::from_ref(&schedule));
+            assert_eq!(
+                schedules.stamps[&("o".to_string(), "n".to_string())].0,
+                Some(fired)
+            );
+        }
     }
 }

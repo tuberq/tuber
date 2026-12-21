@@ -135,40 +135,48 @@ pub fn serialize_for_wire(
                     Ok(bytes) => {
                         let mut inlined = job.as_ref().clone();
                         inlined.body = BodyRef::new_inline(bytes);
-                        (serialize_full_job(&inlined), 0)
+                        (serialize_full_job(&inlined, WAL_VERSION), 0)
                     }
                     // Deleted between tee and ship; see FLAG_BODY_MISSING.
                     Err(BodyStoreError::NotFound(_)) => {
                         let mut placeholder = job.as_ref().clone();
                         placeholder.body = BodyRef::new_inline(Vec::new());
-                        (serialize_full_job(&placeholder), FLAG_BODY_MISSING)
+                        (
+                            serialize_full_job(&placeholder, WAL_VERSION),
+                            FLAG_BODY_MISSING,
+                        )
                     }
                     Err(e) => return Err(unreadable(Some(e))),
                 }
             }
             // Already inline (compaction migrations of tiny bodies, or
             // pre-TOAST records surfaced by a catch-up scan).
-            _ => (serialize_full_job(job), 0),
+            _ => (serialize_full_job(job, WAL_VERSION), 0),
         },
-        WalRecord::StateChange(change) => (serialize_state_change(change), 0),
+        WalRecord::StateChange(change) => (serialize_state_change(change, WAL_VERSION), 0),
         WalRecord::Tombstone {
             job_id,
             tube,
             key,
             expires_epoch_secs,
         } => (
-            serialize_tombstone(*job_id, tube, key, *expires_epoch_secs),
+            serialize_tombstone(*job_id, tube, key, *expires_epoch_secs, WAL_VERSION),
             0,
         ),
-        WalRecord::IdMark { high_water } => (serialize_id_mark(*high_water), 0),
-        WalRecord::ToastMark(point) => (serialize_toast_mark(*point), 0),
-        WalRecord::ScheduleSet { owner, entries } => (serialize_schedule_set(owner, entries), 0),
+        WalRecord::IdMark { high_water } => (serialize_id_mark(*high_water, WAL_VERSION), 0),
+        WalRecord::ToastMark(point) => (serialize_toast_mark(*point, WAL_VERSION), 0),
+        WalRecord::ScheduleSet { owner, entries } => {
+            (serialize_schedule_set(owner, entries, WAL_VERSION), 0)
+        }
         WalRecord::ScheduleFired {
             owner,
             name,
             last_fire,
-        } => (serialize_schedule_fired(owner, name, *last_fire), 0),
-        WalRecord::Setting(setting) => (serialize_setting(setting), 0),
+        } => (
+            serialize_schedule_fired(owner, name, *last_fire, WAL_VERSION),
+            0,
+        ),
+        WalRecord::Setting(setting) => (serialize_setting(setting, WAL_VERSION), 0),
     })
 }
 

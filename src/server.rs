@@ -5623,6 +5623,7 @@ fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
                 max_file_size: Some(segment_sizes.wal),
                 sync_interval,
                 skip_corrupt: wal_skip_corrupt,
+                ..crate::wal::WalConfig::default()
             },
             lock,
         )?;
@@ -5640,7 +5641,7 @@ fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
         // linger until compaction or GC empties them.
         let legacy_version = wal
             .format_versions()?
-            .filter(|vs| vs.newest < crate::wal::WAL_VERSION)
+            .filter(|vs| vs.newest < wal.format())
             .map(|vs| vs.min);
         if let Some(min_version) = legacy_version {
             if !migrate_wal {
@@ -5654,14 +5655,14 @@ fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
                 return Err(io::Error::other(format!(
                     "WAL contains v{min_version} records, but this binary writes \
                      v{}. {what} Back up {} first if you want a rollback option.",
-                    crate::wal::WAL_VERSION,
+                    wal.format(),
                     dir.display(),
                 )));
             }
             tracing::info!(
                 "WAL legacy format detected (v{} → v{}); migrating via --migrate-wal",
                 min_version,
-                crate::wal::WAL_VERSION,
+                wal.format(),
             );
         }
 
