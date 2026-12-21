@@ -8175,4 +8175,59 @@ mod tests {
             vec![(cursor, SeenRecord::Put { job_id: 1 })]
         );
     }
+
+    /// `record` as the serializers write it.
+    fn serialize_record(record: &WalRecord) -> Vec<u8> {
+        match record {
+            WalRecord::FullJob(job) => serialize_full_job(job),
+            WalRecord::StateChange(change) => serialize_state_change(change),
+            WalRecord::Tombstone {
+                job_id,
+                tube,
+                key,
+                expires_epoch_secs,
+            } => serialize_tombstone(*job_id, tube, key, *expires_epoch_secs),
+            WalRecord::IdMark { high_water } => serialize_id_mark(*high_water),
+            WalRecord::ToastMark(point) => serialize_toast_mark(*point),
+            WalRecord::ScheduleSet { owner, entries } => serialize_schedule_set(owner, entries),
+            WalRecord::ScheduleFired {
+                owner,
+                name,
+                last_fire,
+            } => serialize_schedule_fired(owner, name, *last_fire),
+            WalRecord::Setting(setting) => serialize_setting(setting),
+        }
+    }
+
+    /// Each record a released tuber wrote (`tests/fixtures`) is written again
+    /// byte for byte: v9 and v10 records differ only in v10's extension
+    /// fields, and a v9 record has nothing for one to say.
+    #[test]
+    fn released_records_serialize_to_the_same_bytes() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let mut seen = HashMap::<u8, usize>::new();
+        for segment in ["wal-v9/binlog.000001", "wal-v10/binlog.000002"] {
+            let data = fs::read(fixtures.join(segment)).unwrap();
+            let (version, _) = read_header(&data).unwrap();
+            let mut offset = HEADER_SIZE;
+            while offset < data.len() {
+                let (record, len) = deserialize_record(&data[offset..], version).unwrap();
+                let bytes = &data[offset..offset + len];
+                assert_eq!(
+                    serialize_record(&record),
+                    bytes,
+                    "{segment} at {offset}: {record:?}"
+                );
+                *seen.entry(bytes[0]).or_default() += 1;
+                offset += len;
+            }
+        }
+        // Every record type, so none goes unchecked.
+        let mut types: Vec<u8> = seen.into_keys().collect();
+        types.sort();
+        assert_eq!(
+            types,
+            (RECORD_TYPE_FULL_JOB..=RECORD_TYPE_SETTING).collect::<Vec<_>>()
+        );
+    }
 }

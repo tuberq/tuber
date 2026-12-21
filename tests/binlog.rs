@@ -3933,6 +3933,203 @@ async fn test_a_v9_wal_survives_the_upgrade() {
     c.ckresp("INSERTED 15\r\n").await;
 }
 
+/// Check everything `tests/fixtures/wal-v10` holds (see the README beside it).
+async fn ck_wal_v10_fixture(c: &mut TestConn) {
+    let big = "B".repeat(1000);
+    let jobs: [(u64, &str, &[&str]); 15] = [
+        (
+            1,
+            "plain",
+            &["tube: \"plain\"", "state: ready", "pri: 10", "ttr: 60"],
+        ),
+        (
+            2,
+            "tagged",
+            &[
+                "state: ready",
+                "idempotency-key: \"order-1\"",
+                "idempotency-ttl: 600",
+                "group: \"batch\"",
+                "concurrency-key: \"shopify\"",
+                "concurrency-limit: 4",
+                "rate-key: \"api\"",
+                "rate-interval: 1000",
+            ],
+        ),
+        (3, "waiting", &["state: delayed", "after-group: \"batch\""]),
+        (4, &big, &["tube: \"big\"", "state: ready", "ttr: 120"]),
+        (5, "later", &["state: delayed", "pri: 50", "releases: 0"]),
+        (
+            6,
+            "buried",
+            &[
+                "state: buried",
+                "pri: 61",
+                "reserves: 1",
+                "buries: 1",
+                "buried-at: \"2026-12-21T09:18:40.44079Z\"",
+                "bury-reason: \"Net::ReadTimeout\"",
+            ],
+        ),
+        (
+            7,
+            "held",
+            &[
+                "state: ready",
+                "idempotency-key: \"held-7\"",
+                "idempotency-until: \"reserved\"",
+            ],
+        ),
+        (
+            8,
+            "lost",
+            &[
+                "state: ready",
+                "reserves: 1",
+                "disconnects: 1",
+                "loss-streak: 1",
+            ],
+        ),
+        (
+            9,
+            "kicked",
+            &[
+                "state: ready",
+                "pri: 91",
+                "reserves: 2",
+                "releases: 1",
+                "buries: 1",
+                "kicks: 1",
+                "releases-since-kick: 1",
+            ],
+        ),
+        (
+            10,
+            "joined",
+            &[
+                "state: ready",
+                "idempotency-key: \"joined-10\"",
+                "groups: \"first,second,third\"",
+            ],
+        ),
+        (
+            11,
+            "session",
+            &[
+                "state: reserved",
+                "pri: 110",
+                "reserves: 1",
+                "ttr: 4000000000",
+            ],
+        ),
+        (14, "paused", &["tube: \"paused\"", "state: ready"]),
+        (
+            43515,
+            "buried-later",
+            &[
+                "state: buried",
+                "pri: 151",
+                "buried-at: \"2026-12-21T09:18:41.309498Z\"",
+                "bury-reason: \"later\"",
+            ],
+        ),
+        (43516, "session-2", &["state: reserved", "pri: 160"]),
+        (
+            43517,
+            "parked",
+            &["state: delayed", "pri: 171", "releases: 1"],
+        ),
+    ];
+    for (id, body, stats) in jobs {
+        ck_peek(c, id, body).await;
+        ck_stats(c, &format!("stats-job {id}"), stats).await;
+    }
+    for id in [12, 13] {
+        c.mustsend(&format!("peek {id}\r\n")).await;
+        c.ckresp("NOT_FOUND\r\n").await;
+    }
+    // Delayed by 126 years, so still delayed whenever this runs.
+    for id in [5, 43517] {
+        c.mustsend(&format!("stats-job {id}\r\n")).await;
+        let stats = c.read_ok_body().await;
+        assert!(stat(&stats, "time-left") > 1_000_000_000, "{stats}");
+    }
+    // A session's job has its TTR again from the start, for its worker to
+    // come back.
+    for id in [11, 43516] {
+        c.mustsend(&format!("stats-job {id}\r\n")).await;
+        let stats = c.read_ok_body().await;
+        assert!(stat(&stats, "time-left") > 3_999_999_000, "{stats}");
+    }
+    // The cooldown.
+    c.mustsend("use gone\r\n").await;
+    c.ckresp("USING gone\r\n").await;
+    c.mustsend("put 0 0 60 4 idp:paid-12:4000000000\r\npaid\r\n")
+        .await;
+    c.ckresp("INSERTED 12 DELETED\r\n").await;
+    // The settings.
+    ck_stats(c, "stats-con shopify", &["limit: 4", "limit-set: true"]).await;
+    ck_stats(c, "stats-rate api", &["interval: 1000"]).await;
+    c.mustsend("stats-tube paused\r\n").await;
+    let stats = c.read_ok_body().await;
+    assert_eq!(stat(&stats, "pause"), 4_000_000_000, "{stats}");
+    assert!(stat(&stats, "pause-time-left") > 1_000_000_000, "{stats}");
+    // The order they were buried in.
+    c.mustsend("use buried\r\n").await;
+    c.ckresp("USING buried\r\n").await;
+    c.mustsend("peek-buried\r\n").await;
+    c.ckresp("FOUND 6 6\r\n").await;
+    c.ckresp("buried\r\n").await;
+}
+
+/// A session's worker gets its job back from a start on `wal-v10`.
+async fn ck_wal_v10_sessions(srv: &TestServer) {
+    for (session, id) in [("worker-1", 11), ("worker-2", 43516)] {
+        let mut w = srv.connect().await;
+        w.mustsend(&format!("session {session}\r\n")).await;
+        w.ckresp("SESSION resumed\r\n").await;
+        w.mustsend("list-reserved\r\n").await;
+        let list = w.read_ok_body().await;
+        assert!(list.starts_with(&format!("---\n- {id} ")), "{list}");
+        assert_eq!(list.lines().count(), 2, "{list}");
+    }
+}
+
+#[tokio::test]
+async fn test_a_v10_wal_survives_the_upgrade() {
+    let dir = wal_fixture("wal-v10");
+    let srv = TestServer::try_start_with_migrate_wal(dir.path(), false)
+        .await
+        .unwrap();
+    let mut c = srv.connect().await;
+    ck_wal_v10_fixture(&mut c).await;
+    ck_wal_v10_sessions(&srv).await;
+    // Compaction rewrites it all into a segment of this version.
+    assert!(
+        wal_segment_collected(dir.path(), 2).await,
+        "the v10 segment was never collected"
+    );
+    ck_wal_v10_fixture(&mut c).await;
+    drop(c);
+    srv.shutdown();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(wal_segment_version(dir.path(), 3), tuber::wal::WAL_VERSION);
+
+    let srv = TestServer::try_start_with_migrate_wal(dir.path(), false)
+        .await
+        .unwrap();
+    let mut c = srv.connect().await;
+    ck_wal_v10_fixture(&mut c).await;
+    ck_wal_v10_sessions(&srv).await;
+
+    // The group still holds job 3 back, and ids carry on from the last.
+    c.mustsend("delete 2\r\n").await;
+    c.ckresp("DELETED\r\n").await;
+    ck_stats(&mut c, "stats-job 3", &["state: ready"]).await;
+    c.mustsend("put 0 0 60 1\r\na\r\n").await;
+    c.ckresp("INSERTED 43518\r\n").await;
+}
+
 /// A buried job's time is the one it had before a restart, so a page asked for
 /// after it starts where it would have. So is the reason it was buried for.
 #[tokio::test]
