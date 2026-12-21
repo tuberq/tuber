@@ -79,14 +79,21 @@ macro_rules! cap {
 impl Server {
     /// The reply's status code and body.
     fn http(&self, request: &str) -> (u16, String) {
-        let mut s = TcpStream::connect(("127.0.0.1", self.http_port)).unwrap();
-        s.set_read_timeout(Some(PATIENCE)).unwrap();
-        write!(s, "{request} HTTP/1.1\r\nHost: t\r\n\r\n").unwrap();
+        self.try_http(request).unwrap()
+    }
+
+    /// [`Self::http`], of a server that may exit before it answers.
+    fn try_http(&self, request: &str) -> std::io::Result<(u16, String)> {
+        let mut s = TcpStream::connect(("127.0.0.1", self.http_port))?;
+        s.set_read_timeout(Some(PATIENCE))?;
+        write!(s, "{request} HTTP/1.1\r\nHost: t\r\n\r\n")?;
         let mut reply = String::new();
-        s.read_to_string(&mut reply).unwrap();
-        let (head, body) = reply.split_once("\r\n\r\n").unwrap();
+        s.read_to_string(&mut reply)?;
+        let Some((head, body)) = reply.split_once("\r\n\r\n") else {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        };
         let code = head.split(' ').nth(1).unwrap().parse().unwrap();
-        (code, body.to_string())
+        Ok((code, body.to_string()))
     }
 
     /// `/status`'s code, and the `state` in its body.
@@ -401,10 +408,23 @@ fn status_survives_running_out_of_file_descriptors() {
 /// for nothing. Refused, it can try another.
 #[test]
 fn a_stopping_server_has_closed_its_queue() {
+    // It says so only while its last sync runs, which can be over between two
+    // requests. One that never says so fails every time.
+    if !(0..10).any(|_| says_it_is_stopping()) {
+        panic!("it stopped ten times without ever saying so");
+    }
+}
+
+/// Stop a server with a lot to sync, and return whether it answered `stopping`
+/// before it exited. If it did, its queue must be closed.
+fn says_it_is_stopping() -> bool {
     let dir = tempfile::tempdir().unwrap();
     let wal = dir.path().join("wal");
     // Nothing is synced until it stops, which then takes long enough to see.
-    let args = ["-b", wal.to_str().unwrap(), "-s", "1g", "-i", "1h"];
+    // Two threads, as the last sync holds the one it runs on: with only that
+    // one, `/status` waits for the sync, and then races the exit.
+    let mut args = vec!["-b", wal.to_str().unwrap(), "-s", "1g", "-i", "1h"];
+    args.extend(["--threads", "2"]);
     let server = start(dir.path(), command(dir.path(), &args));
     server.wait_until_primary();
     let mut client = server.connect();
@@ -414,11 +434,11 @@ fn a_stopping_server_has_closed_its_queue() {
     }
 
     server.signal(libc::SIGTERM);
-    while TcpStream::connect(("127.0.0.1", server.http_port)).is_ok() {
-        if server.status().1 == "stopping" {
+    while let Ok((_, body)) = server.try_http("GET /status") {
+        if field(&body, "state") == Some("stopping") {
             assert!(UnixStream::connect(&server.socket).is_err());
-            return;
+            return true;
         }
     }
-    panic!("it stopped without ever saying so");
+    false
 }
