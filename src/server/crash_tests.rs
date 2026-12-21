@@ -122,22 +122,57 @@ pub(super) fn view(s: &ServerState) -> View {
 
 const CON_KEY: &str = "k";
 
-fn open(dir: &Path, strict: bool) -> io::Result<ServerState> {
-    start_on(dir, strict, false)
+/// How the server under test runs: its sync mode, and the WAL version it
+/// writes.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Mode {
+    /// Strict mode: a write is fsynced before it's answered
+    /// (`--sync-interval 0`). Otherwise group commits every 100 ms.
+    pub(super) strict: bool,
+    /// `--wal-format`.
+    pub(super) format: u32,
+}
+
+impl Mode {
+    pub(super) const STRICT: Mode = Mode {
+        strict: true,
+        format: crate::wal::WAL_VERSION,
+    };
+    pub(super) const RELAXED: Mode = Mode {
+        strict: false,
+        format: crate::wal::WAL_VERSION,
+    };
+
+    /// The same, writing WAL `format`.
+    pub(super) const fn writing(self, format: u32) -> Mode {
+        Mode { format, ..self }
+    }
+}
+
+impl std::fmt::Display for Mode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let sync = if self.strict { "strict" } else { "relaxed" };
+        write!(f, "{sync}, WAL v{}", self.format)
+    }
+}
+
+fn open(dir: &Path, mode: Mode) -> io::Result<ServerState> {
+    start_on(dir, mode, false)
 }
 
 /// Start on `dir`, with `--promote` or without.
-pub(super) fn start_on(dir: &Path, strict: bool, promote: bool) -> io::Result<ServerState> {
+pub(super) fn start_on(dir: &Path, mode: Mode, promote: bool) -> io::Result<ServerState> {
     build_state(StateConfig {
         max_job_size: 65535,
         max_storage_bytes: Some(1 << 30),
         wal_dir: Some(dir),
-        sync_interval: if strict {
+        sync_interval: if mode.strict {
             Duration::ZERO
         } else {
             Duration::from_millis(100)
         },
         promote,
+        wal_format: mode.format,
         segment_sizes: SIZES,
         ..StateConfig::default()
     })
@@ -155,7 +190,7 @@ pub(super) struct Driver {
     s: ServerState,
     conn: u64,
     rec: Recorder,
-    strict: bool,
+    mode: Mode,
     steps: Steps,
     /// What each step left: `history[k]` after step `k`, `history[0]` at
     /// the start.
@@ -194,9 +229,9 @@ pub(super) enum Faults {
 }
 
 impl Driver {
-    pub(super) fn start(dir: &Path, strict: bool, faults: Faults) -> Driver {
+    pub(super) fn start(dir: &Path, mode: Mode, faults: Faults) -> Driver {
         let rec = Recorder::start(dir);
-        let mut s = open(dir, strict).unwrap();
+        let mut s = open(dir, mode).unwrap();
         let conn = register(&mut s, 1);
         let history = vec![view(&s)];
         let hub = Hub::new();
@@ -207,7 +242,7 @@ impl Driver {
             s,
             conn,
             rec,
-            strict,
+            mode,
             steps: Steps::default(),
             history,
             fired: BTreeMap::new(),
@@ -316,7 +351,7 @@ impl Driver {
 
     /// End a group commit: in strict mode, the fsync its answers wait for.
     fn commit(&mut self) {
-        if self.strict {
+        if self.mode.strict {
             self.sync();
         }
     }
@@ -610,7 +645,7 @@ pub(super) fn workload(d: &mut Driver, rng: &mut Rng, steps: usize) {
             }
             _ => d.compact_toast(),
         }
-        if d.strict {
+        if d.mode.strict {
             if rng.below(3) != 0 {
                 d.commit();
             }
@@ -638,10 +673,10 @@ struct Recovered {
 type Failure = (&'static str, String);
 
 /// Start on `image`, then again, as a restart after the first would.
-fn recover(image: &Image, strict: bool) -> Result<Recovered, Failure> {
+fn recover(image: &Image, mode: Mode) -> Result<Recovered, Failure> {
     let dir = tempfile::tempdir().unwrap();
     image.write_to(dir.path());
-    let s = open(dir.path(), strict).map_err(|e| ("the start was refused", e.to_string()))?;
+    let s = open(dir.path(), mode).map_err(|e| ("the start was refused", e.to_string()))?;
     let changes: Vec<&crate::wal::StartupChange> = (s.wal.iter())
         .flat_map(|w| w.startup_changes())
         .chain(s.body_store.iter().flat_map(|b| b.startup_changes()))
@@ -657,7 +692,7 @@ fn recover(image: &Image, strict: bool) -> Result<Recovered, Failure> {
     super::tests::assert_groups_agree(&s);
     drop(s);
     let again =
-        open(dir.path(), strict).map_err(|e| ("a restart after it was refused", e.to_string()))?;
+        open(dir.path(), mode).map_err(|e| ("a restart after it was refused", e.to_string()))?;
     if view(&again) != recovered.view {
         return Err((
             "a restart after it found something else",
@@ -760,7 +795,7 @@ pub(super) fn env(name: &str, default: u64) -> u64 {
 
 /// Run the workload, then start on what a crash at each of its points could
 /// leave, and on what a crash during some of those starts could.
-fn crash_test(strict: bool, faults: Faults) {
+fn crash_test(mode: Mode, faults: Faults) {
     let seed = env("TUBER_CRASH_SEED", 14);
     let steps = env("TUBER_CRASH_STEPS", 160) as usize;
     let per_point = env("TUBER_CRASH_IMAGES", 6) as usize;
@@ -768,7 +803,7 @@ fn crash_test(strict: bool, faults: Faults) {
     let _fast = crate::crash_sim::skip_fsyncs();
 
     let dir = tempfile::tempdir().unwrap();
-    let mut d = Driver::start(dir.path(), strict, faults);
+    let mut d = Driver::start(dir.path(), mode, faults);
     workload(&mut d, &mut rng, steps);
     let Driver {
         s,
@@ -812,7 +847,9 @@ fn crash_test(strict: bool, faults: Faults) {
     for point in &points {
         for image in point.images(per_point, &mut rng) {
             images_tried += 1;
-            let got = tried.entry(image.key()).or_insert_with(|| recover(&image, strict));
+            let got = tried
+                .entry(image.key())
+                .or_insert_with(|| recover(&image, mode));
             let verdict = match got {
                 Ok(got) => judge(point.steps, got, &history, &fired),
                 Err(failure) => vec![failure.clone()],
@@ -835,7 +872,7 @@ fn crash_test(strict: bool, faults: Faults) {
     for (steps, image) in &mirrored {
         let got = tried
             .entry(image.key())
-            .or_insert_with(|| recover(image, strict));
+            .or_insert_with(|| recover(image, mode));
         let mut verdict = match got {
             Ok(got) => judge(*steps, got, &history, &fired),
             Err(failure) => vec![failure.clone()],
@@ -859,13 +896,13 @@ fn crash_test(strict: bool, faults: Faults) {
         image.write_to(dir.path());
         let rec = Recorder::start(dir.path());
         rec.set_steps(*steps);
-        let s = open(dir.path(), strict).unwrap();
+        let s = open(dir.path(), mode).unwrap();
         drop(s);
         rec.point("the end of the start");
         for point in rec.finish() {
             for image in point.images(per_point, &mut rng) {
                 again_tried += 1;
-                let verdict = match recover(&image, strict) {
+                let verdict = match recover(&image, mode) {
                     Ok(got) => judge(*steps, &got, &history, &fired),
                     Err(failure) => vec![failure],
                 };
@@ -892,7 +929,7 @@ fn crash_test(strict: bool, faults: Faults) {
         "crash test ({}{}): {} steps, {} points, {} images ({} distinct), {} starts that \
          changed the disk, {} images of a crash during one, {} manifests, {resumed} sessions \
          resumed, {held} starts with a job held for one, {joins} duplicates joined a group, {replaced} jobs given a new body",
-        if strict { "strict" } else { "relaxed" },
+        mode,
         match faults {
             Faults::None => String::new(),
             Faults::Writes => format!(", {failed} failed TOAST writes"),
@@ -933,13 +970,13 @@ pub(super) fn put_synced(s: &mut ServerState) {
 /// that the killed one wrote, so the next start goes by it, the power cut can
 /// still lose what wasn't fsynced, and the start must have seen to that before
 /// it answers anyone.
-fn kill_test(strict: bool) {
+fn kill_test(mode: Mode) {
     let seed = env("TUBER_CRASH_SEED", 14);
     let steps = env("TUBER_CRASH_STEPS", 160) as usize;
     let mut rng = Rng::new(seed);
     let _fast = crate::crash_sim::skip_fsyncs();
     let dir = tempfile::tempdir().unwrap();
-    let mut d = Driver::start(dir.path(), strict, Faults::None);
+    let mut d = Driver::start(dir.path(), mode, Faults::None);
     workload(&mut d, &mut rng, steps);
     let Driver { s, rec, .. } = d;
     let points = rec.finish();
@@ -950,7 +987,7 @@ fn kill_test(strict: bool) {
     for point in points.iter().step_by(stride) {
         let dir = tempfile::tempdir().unwrap();
         let rec = Recorder::after_kill(dir.path(), point);
-        let mut s = open(dir.path(), strict).unwrap();
+        let mut s = open(dir.path(), mode).unwrap();
         let found = view(&s);
         rec.set_steps(Steps {
             durable: 0,
@@ -974,7 +1011,7 @@ fn kill_test(strict: bool) {
                         point.what, cut.what
                     )
                 };
-                let got = recover(&image, strict).unwrap_or_else(|(kind, detail)| {
+                let got = recover(&image, mode).unwrap_or_else(|(kind, detail)| {
                     panic!(
                         "{}: {kind}\n{detail}\nthe image:\n{}",
                         at(),
@@ -994,48 +1031,66 @@ fn kill_test(strict: bool) {
             }
         }
     }
-    eprintln!(
-        "kill test ({}): {tried} images of a power cut",
-        if strict { "strict" } else { "relaxed" }
-    );
+    eprintln!("kill test ({}): {tried} images of a power cut", mode);
 }
+
+/// The WAL version that isn't the default, which the same tests run on too.
+pub(super) const OTHER_FORMAT: u32 = if crate::wal::WAL_VERSION == 10 {
+    11
+} else {
+    10
+};
 
 #[test]
 fn a_power_cut_after_a_kill_and_a_restart_loses_nothing_answered_in_strict_mode() {
-    kill_test(true);
+    kill_test(Mode::STRICT);
+    kill_test(Mode::STRICT.writing(OTHER_FORMAT));
 }
 
 #[test]
 fn a_power_cut_after_a_kill_and_a_restart_loses_nothing_synced_in_relaxed_mode() {
-    kill_test(false);
+    kill_test(Mode::RELAXED);
+    kill_test(Mode::RELAXED.writing(OTHER_FORMAT));
 }
 
 #[test]
 fn a_crash_in_strict_mode_keeps_every_answered_write() {
-    crash_test(true, Faults::None);
+    crash_test(Mode::STRICT, Faults::None);
 }
 
 #[test]
 fn a_crash_in_relaxed_mode_keeps_every_synced_write() {
-    crash_test(false, Faults::None);
+    crash_test(Mode::RELAXED, Faults::None);
 }
 
 #[test]
+fn a_crash_in_strict_mode_keeps_every_answered_write_in_the_other_wal_format() {
+    crash_test(Mode::STRICT.writing(OTHER_FORMAT), Faults::None);
+}
+
+#[test]
+fn a_crash_in_relaxed_mode_keeps_every_synced_write_in_the_other_wal_format() {
+    crash_test(Mode::RELAXED.writing(OTHER_FORMAT), Faults::None);
+}
+
+// The runs with faults alternate formats between them, rather than doubling.
+
+#[test]
 fn failing_toast_writes_in_strict_mode_lose_no_answered_write() {
-    crash_test(true, Faults::Writes);
+    crash_test(Mode::STRICT, Faults::Writes);
 }
 
 #[test]
 fn failing_toast_writes_in_relaxed_mode_lose_no_synced_write() {
-    crash_test(false, Faults::Writes);
+    crash_test(Mode::RELAXED.writing(OTHER_FORMAT), Faults::Writes);
 }
 
 #[test]
 fn failing_toast_fsyncs_in_strict_mode_lose_no_answered_write() {
-    crash_test(true, Faults::Fsyncs);
+    crash_test(Mode::STRICT.writing(OTHER_FORMAT), Faults::Fsyncs);
 }
 
 #[test]
 fn failing_toast_fsyncs_in_relaxed_mode_lose_no_synced_write() {
-    crash_test(false, Faults::Fsyncs);
+    crash_test(Mode::RELAXED, Faults::Fsyncs);
 }

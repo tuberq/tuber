@@ -53,19 +53,27 @@ const WORKERS: usize = 2;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_was_acknowledged_survives_a_kill_in_strict_mode() {
-    run(true).await;
+    run(true, None).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_kill_loses_only_the_last_steps_in_interval_mode() {
-    run(false).await;
+    run(false, None).await;
 }
 
-async fn run(strict: bool) {
+/// With every start given `--wal-format 11`, which isn't the default yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_was_acknowledged_survives_a_kill_in_strict_mode_in_wal_v11() {
+    run(true, Some(11)).await;
+}
+
+/// `format` is the `--wal-format` each start is given, if one is.
+async fn run(strict: bool, format: Option<u32>) {
     let seed = env_u64("TUBER_KILL_SEED").unwrap_or(14);
     let rounds = env_u64("TUBER_KILL_ROUNDS").unwrap_or(5);
     let mode = if strict { "strict" } else { "interval" };
-    eprintln!("{mode} mode, seed {seed}, {rounds} rounds");
+    let wal = format.map_or(String::new(), |v| format!(", WAL v{v}"));
+    eprintln!("{mode} mode{wal}, seed {seed}, {rounds} rounds");
     // Strict mode answers a put only after an fsync; more producers make
     // more of them share one.
     let producers = if strict { 6 } else { 3 };
@@ -81,7 +89,7 @@ async fn run(strict: bool) {
     // deleted just before a kill can be kept, and leave no trace in `jobs`,
     // but the server's next id goes on from it.
     let mut seen = 0;
-    let mut server = start(&dir, strict).await;
+    let mut server = start(&dir, strict, format).await;
     // How many jobs the starts found held for the session.
     let mut kept = 0;
 
@@ -135,7 +143,7 @@ async fn run(strict: bool) {
         // Now and then, a crash in the start that follows as well.
         let killed_start = rng.below(3) == 0;
         if killed_start {
-            let (mut again, log) = spawn(&dir, strict, free_port());
+            let (mut again, log) = spawn(&dir, strict, format, free_port());
             tokio::time::sleep(Duration::from_millis(rng.below(40))).await;
             match again.try_wait().unwrap() {
                 Some(status) => assert!(
@@ -150,8 +158,8 @@ async fn run(strict: bool) {
             }
         }
 
-        check(&dir).await;
-        server = start(&dir, strict).await;
+        check(&dir, format).await;
+        server = start(&dir, strict, format).await;
         let found = verify(
             server.port,
             &mut jobs_now,
@@ -180,6 +188,18 @@ async fn run(strict: bool) {
         rounds < 5 || kept > 0,
         "no round found a job held for the session"
     );
+    // Every segment is in the version asked for.
+    if let Some(format) = format {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_str().unwrap();
+            if name.starts_with("binlog.") && !name.ends_with(".corrupt") {
+                let header = std::fs::read(&path).unwrap();
+                let version = u32::from_le_bytes(header[4..8].try_into().unwrap());
+                assert_eq!(version, format, "{name}");
+            }
+        }
+    }
 }
 
 /// What a client returned, once the server it was talking to is gone.
@@ -954,7 +974,7 @@ impl Log {
     }
 }
 
-fn spawn(dir: &Path, strict: bool, port: u16) -> (tokio::process::Child, Log) {
+fn spawn(dir: &Path, strict: bool, format: Option<u32>, port: u16) -> (tokio::process::Child, Log) {
     let path = dir.with_extension("log");
     let file = std::fs::OpenOptions::new()
         .create(true)
@@ -968,10 +988,14 @@ fn spawn(dir: &Path, strict: bool, port: u16) -> (tokio::process::Child, Log) {
     if strict {
         cmd.args(["--sync-interval", "0"]);
     }
+    if let Some(format) = format {
+        cmd.args(["--wal-format", &format.to_string()]);
+    }
     for var in [
         "TUBER_WAL_SKIP_CORRUPT",
         "TUBER_SYNC_INTERVAL",
         "TUBER_WAL_SYNC_INTERVAL",
+        "TUBER_WAL_FORMAT",
     ] {
         cmd.env_remove(var);
     }
@@ -987,10 +1011,10 @@ fn spawn(dir: &Path, strict: bool, port: u16) -> (tokio::process::Child, Log) {
 
 /// The server on `dir`, once it answers, on another port if something took
 /// the one it was given. Another server answering there doesn't count.
-async fn start(dir: &Path, strict: bool) -> Server {
+async fn start(dir: &Path, strict: bool, format: Option<u32>) -> Server {
     for _ in 0..5 {
         let port = free_port();
-        let (mut child, log) = spawn(dir, strict, port);
+        let (mut child, log) = spawn(dir, strict, format, port);
         let pid = child.id().unwrap();
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
@@ -1041,18 +1065,24 @@ async fn server_pid(port: u16) -> Option<u32> {
         .ok()?
 }
 
-/// `tuber check` on `dir` must say it opens cleanly.
-async fn check(dir: &Path) {
+/// `tuber check` on `dir`, given the server's `--wal-format`, must say it
+/// opens cleanly.
+async fn check(dir: &Path, format: Option<u32>) {
     let scratch = tempfile::tempdir().unwrap();
-    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_tuber"))
-        .args([
-            "check",
-            "-b",
-            dir.to_str().unwrap(),
-            "--scratch",
-            scratch.path().to_str().unwrap(),
-        ])
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_tuber"));
+    cmd.args([
+        "check",
+        "-b",
+        dir.to_str().unwrap(),
+        "--scratch",
+        scratch.path().to_str().unwrap(),
+    ]);
+    if let Some(format) = format {
+        cmd.args(["--wal-format", &format.to_string()]);
+    }
+    let out = cmd
         .env_remove("TUBER_WAL_SKIP_CORRUPT")
+        .env_remove("TUBER_WAL_FORMAT")
         .output()
         .await
         .unwrap();

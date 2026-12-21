@@ -95,6 +95,12 @@ pub struct CheckArgs {
     #[arg(long, env = "TUBER_PROMOTE", hide = true)]
     pub promote: bool,
 
+    /// As for `tuber server`: the WAL version the start writes, which an
+    /// older WAL needs --migrate-wal for.
+    // Hidden as the server's is.
+    #[arg(long, env = "TUBER_WAL_FORMAT", hide = true, value_parser = crate::cli::parse_wal_format)]
+    pub wal_format: Option<u32>,
+
     /// A running server whose `stats` to put beside the counts, e.g. the
     /// one whose snapshot this is.
     #[arg(long)]
@@ -201,10 +207,11 @@ fn check(args: &CheckArgs, report: &mut Report) -> Result<i32, String> {
     }
     let lock = share_lock(source)?;
 
+    let wal_format = args.wal_format.unwrap_or(WAL_VERSION);
     report.line(
         "Binary",
         format!(
-            "tuber {}, writes WAL v{WAL_VERSION} (reads v{WAL_VERSION_MIN}-v{WAL_VERSION_MAX}) and \
+            "tuber {}, writes WAL v{wal_format} (reads v{WAL_VERSION_MIN}-v{WAL_VERSION_MAX}) and \
              TOAST v{TOAST_VERSION} (reads v{TOAST_VERSION_NO_HEADER_CRC}-v{TOAST_VERSION})",
             env!("CARGO_PKG_VERSION")
         ),
@@ -268,7 +275,7 @@ fn check(args: &CheckArgs, report: &mut Report) -> Result<i32, String> {
         }
         Err(e) => return stopped(report, &e, &in_source),
     };
-    let needs_migrate = versions.filter(|v| v.newest < WAL_VERSION).map(|v| v.min);
+    let needs_migrate = versions.filter(|v| v.newest < wal_format).map(|v| v.min);
 
     let started = Instant::now();
     let outcome = crate::server::check_startup(CheckConfig {
@@ -278,6 +285,7 @@ fn check(args: &CheckArgs, report: &mut Report) -> Result<i32, String> {
         migrate_wal: args.migrate_wal || needs_migrate.is_some(),
         wal_skip_corrupt: args.wal_skip_corrupt,
         promote: args.promote || is_standbys,
+        wal_format,
     });
     let check = match outcome {
         Ok(check) => check,

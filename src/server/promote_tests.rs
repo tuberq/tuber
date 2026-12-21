@@ -24,7 +24,9 @@
 //! run as they do the crash tests', `TUBER_CRASH_APPLIES` how many applies are
 //! tried, and `TUBER_CRASH_KILLS` how many kills, over all of them.
 
-use super::crash_tests::{Driver, Faults, View, diff, env, put_synced, start_on, view, workload};
+use super::crash_tests::{
+    Driver, Faults, Mode, OTHER_FORMAT, View, diff, env, put_synced, start_on, view, workload,
+};
 use super::*;
 use crate::body_store::{fsync_dir, fsync_file};
 use crate::crash_sim::{CrashPoint, Image, Recorder, Rng, Steps};
@@ -41,7 +43,7 @@ struct Copied {
 }
 
 impl Copied {
-    fn of(image: &Image, strict: bool) -> Copied {
+    fn of(image: &Image, mode: Mode) -> Copied {
         let write = || {
             let dir = tempfile::tempdir().unwrap();
             image.write_to(dir.path());
@@ -61,7 +63,7 @@ impl Copied {
             wal: segments(Store::Wal),
             toast: segments(Store::Toast),
         };
-        let view = view(&start_on(write().path(), strict, false).unwrap());
+        let view = view(&start_on(write().path(), mode, false).unwrap());
         Copied { dir, held, view }
     }
 }
@@ -118,11 +120,11 @@ fn is_refused(started: io::Result<ServerState>) -> bool {
 
 /// Promote the standby `dir`, which lists what had `expected`, and check what
 /// the start found and left.
-fn promote(dir: &Path, strict: bool, expected: &View) -> Result<(), String> {
-    if !is_refused(start_on(dir, strict, false)) {
+fn promote(dir: &Path, mode: Mode, expected: &View) -> Result<(), String> {
+    if !is_refused(start_on(dir, mode, false)) {
         return Err("a start without --promote wasn't refused".into());
     }
-    let s = start_on(dir, strict, true).map_err(|e| format!("the start was refused: {e}"))?;
+    let s = start_on(dir, mode, true).map_err(|e| format!("the start was refused: {e}"))?;
     let got = view(&s);
     if got != *expected {
         return Err(format!(
@@ -134,15 +136,15 @@ fn promote(dir: &Path, strict: bool, expected: &View) -> Result<(), String> {
         return Err("a job was missing its body".into());
     }
     drop(s);
-    serves_as_promoted(dir, strict, expected)
+    serves_as_promoted(dir, mode, expected)
 }
 
 /// Check `dir` is a primary's, promoted once.
-fn serves_as_promoted(dir: &Path, strict: bool, expected: &View) -> Result<(), String> {
+fn serves_as_promoted(dir: &Path, mode: Mode, expected: &View) -> Result<(), String> {
     if is_standbys(dir).unwrap() {
         return Err("the `mirror` file is still there".into());
     }
-    let s = start_on(dir, strict, false).map_err(|e| format!("the restart was refused: {e}"))?;
+    let s = start_on(dir, mode, false).map_err(|e| format!("the restart was refused: {e}"))?;
     let generation = s.wal.as_ref().unwrap().generation();
     if generation != 1 {
         return Err(format!("its WAL is at generation {generation}"));
@@ -160,7 +162,7 @@ fn serves_as_promoted(dir: &Path, strict: bool, expected: &View) -> Result<(), S
 /// promote what that leaves. Returns how many that was, and the points.
 fn crash_promoting(
     image: &Image,
-    strict: bool,
+    mode: Mode,
     expected: &View,
     max: usize,
     rng: &mut Rng,
@@ -168,7 +170,7 @@ fn crash_promoting(
     let dir = tempfile::tempdir().unwrap();
     image.write_to(dir.path());
     let rec = Recorder::start(dir.path());
-    drop(start_on(dir.path(), strict, true).unwrap());
+    drop(start_on(dir.path(), mode, true).unwrap());
     rec.point("the end of the start");
     let mut tried = 0;
     let points = rec.finish();
@@ -178,8 +180,8 @@ fn crash_promoting(
             let dir = tempfile::tempdir().unwrap();
             image.write_to(dir.path());
             let checked = match is_standbys(dir.path()).unwrap() {
-                true => promote(dir.path(), strict, expected),
-                false => serves_as_promoted(dir.path(), strict, expected),
+                true => promote(dir.path(), mode, expected),
+                false => serves_as_promoted(dir.path(), mode, expected),
             };
             checked.unwrap_or_else(|e| {
                 panic!(
@@ -199,7 +201,7 @@ fn crash_promoting(
 /// `mirror` file lists, if it lists anything. Returns how many were tried.
 fn kill_then_crash(
     point: &CrashPoint,
-    strict: bool,
+    mode: Mode,
     expected: &dyn Fn(Option<&Held>) -> View,
     max: usize,
     rng: &mut Rng,
@@ -218,7 +220,7 @@ fn kill_then_crash(
     let failed = |e: String| -> ! {
         panic!("killed at {:?}, then started again: {e}", point.what);
     };
-    let mut s = start_on(dir.path(), strict, promote_it).unwrap_or_else(|e| failed(e.to_string()));
+    let mut s = start_on(dir.path(), mode, promote_it).unwrap_or_else(|e| failed(e.to_string()));
     if view(&s) != before {
         failed(format!(
             "it found something else:\n{}",
@@ -250,15 +252,15 @@ fn kill_then_crash(
                 None => before.clone(),
             };
             let check = |found: &View| match standbys {
-                true => promote(dir.path(), strict, found),
-                false => serves_as_promoted(dir.path(), strict, found),
+                true => promote(dir.path(), mode, found),
+                false => serves_as_promoted(dir.path(), mode, found),
             };
             // Which of the two is there, so a start doesn't have to be tried
             // twice on one directory.
             let probe = tempfile::tempdir().unwrap();
             image.write_to(probe.path());
-            let has_it = start_on(probe.path(), strict, standbys)
-                .is_ok_and(|s| view(&s).len() > before.len());
+            let has_it =
+                start_on(probe.path(), mode, standbys).is_ok_and(|s| view(&s).len() > before.len());
             let checked = match (cut.steps.durable, cut.steps.begun, has_it) {
                 (1, ..) | (_, 1, true) => check(&after),
                 _ => check(&before),
@@ -279,7 +281,7 @@ fn kill_then_crash(
     tried
 }
 
-fn promotion_test(strict: bool) {
+fn promotion_test(mode: Mode) {
     let seed = env("TUBER_CRASH_SEED", 14);
     let steps = env("TUBER_CRASH_STEPS", 160) as usize;
     let per_point = env("TUBER_CRASH_IMAGES", 6) as usize;
@@ -289,7 +291,7 @@ fn promotion_test(strict: bool) {
     let _fast = crate::crash_sim::skip_fsyncs();
 
     let primary = tempfile::tempdir().unwrap();
-    let mut d = Driver::start(primary.path(), strict, Faults::None);
+    let mut d = Driver::start(primary.path(), mode, Faults::None);
     workload(&mut d, &mut rng, steps);
     let manifests: Vec<Image> = d.mirrored.drain(..).map(|(_, image)| image).collect();
     drop(d);
@@ -306,8 +308,8 @@ fn promotion_test(strict: bool) {
             2 => Some(b - 1 - rng.below(8)),
             _ => Some(rng.below(b)),
         };
-        let a = a.map(|a| Copied::of(&manifests[a], strict));
-        let b = Copied::of(&manifests[b], strict);
+        let a = a.map(|a| Copied::of(&manifests[a], mode));
+        let b = Copied::of(&manifests[b], mode);
 
         let standby = tempfile::tempdir().unwrap();
         let held = match &a {
@@ -346,14 +348,14 @@ fn promotion_test(strict: bool) {
                     panic!("an apply doesn't promote");
                 };
                 let checked = if lists == b.held {
-                    promote(dir.path(), strict, &b.view)
+                    promote(dir.path(), mode, &b.view)
                 } else if let Some(a) = &a {
                     assert_eq!(lists, a.held);
                     taken_back += 1;
-                    promote(dir.path(), strict, &a.view)
+                    promote(dir.path(), mode, &a.view)
                 } else {
                     first_copies += 1;
-                    match is_refused(start_on(dir.path(), strict, true)) {
+                    match is_refused(start_on(dir.path(), mode, true)) {
                         true => Ok(()),
                         false => Err("part of a first copy was promoted".into()),
                     }
@@ -378,7 +380,7 @@ fn promotion_test(strict: bool) {
         let mut promoting = Vec::new();
         for k in [1, 2, 3] {
             let (image, expected) = &to_crash_again[(to_crash_again.len() - 1) * k / 3];
-            let (tried, points) = crash_promoting(image, strict, expected, 3, &mut rng);
+            let (tried, points) = crash_promoting(image, mode, expected, 3, &mut rng);
             crashed_again += tried;
             promoting.push((points, *expected));
         }
@@ -398,7 +400,7 @@ fn promotion_test(strict: bool) {
                 _ => older.clone(),
             };
             let point = &points[rng.below(points.len())];
-            after_kills += kill_then_crash(point, strict, &expected, 2, &mut rng);
+            after_kills += kill_then_crash(point, mode, &expected, 2, &mut rng);
         }
     }
     assert!(first_copies > 0 && taken_back > 0 && crashed_again > 0);
@@ -407,19 +409,20 @@ fn promotion_test(strict: bool) {
          during one ({first_copies} of part of a first copy, {taken_back} taken back), \
          {crashed_again} of a crash while promoting, {after_kills} of a power cut after one of \
          {kills} kills",
-        if strict { "strict" } else { "relaxed" },
+        mode,
         manifests.len(),
     );
 }
 
 #[test]
 fn a_standby_can_be_promoted_wherever_it_stopped_in_strict_mode() {
-    promotion_test(true);
+    promotion_test(Mode::STRICT);
 }
 
+// In the WAL version that isn't the default.
 #[test]
 fn a_standby_can_be_promoted_wherever_it_stopped_in_relaxed_mode() {
-    promotion_test(false);
+    promotion_test(Mode::RELAXED.writing(OTHER_FORMAT));
 }
 
 /// A start that's refused before it writes leaves a standby's copy as it was,
@@ -442,7 +445,10 @@ fn a_promotion_refused_at_the_gate_leaves_the_copy_a_standbys() {
     });
     file.write(dir.path()).unwrap();
 
-    let err = start_on(dir.path(), true, true).err().unwrap().to_string();
+    let err = start_on(dir.path(), Mode::STRICT, true)
+        .err()
+        .unwrap()
+        .to_string();
     assert!(err.contains("--migrate-wal"), "{err}");
     assert_eq!(MirrorFile::read(dir.path()).unwrap(), file);
 }

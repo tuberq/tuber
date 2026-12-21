@@ -1314,6 +1314,7 @@ async fn spawn_wal_server(dir: &Path, extra: &[&str]) -> (tokio::process::Child,
             .args(["-b", dir.to_str().unwrap(), "--max-storage-bytes", "1g"])
             .args(extra)
             .env_remove("TUBER_WAL_SKIP_CORRUPT")
+            .env_remove("TUBER_WAL_FORMAT")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true)
@@ -2304,6 +2305,7 @@ async fn server_exit(dir: &Path, extra: &[&str]) -> Option<(std::process::ExitSt
     .args(["--max-storage-bytes", "1g"])
     .args(extra)
     .env_remove("TUBER_WAL_SKIP_CORRUPT")
+    .env_remove("TUBER_WAL_FORMAT")
     .stdout(Stdio::piped())
     .stderr(Stdio::null())
     .kill_on_drop(true);
@@ -3333,6 +3335,7 @@ async fn run_check(dir: &Path, extra: &[&str]) -> (i32, String) {
         .env_remove("TUBER_BINLOG_DIR")
         .env_remove("TUBER_WAL_SKIP_CORRUPT")
         .env_remove("TUBER_MIGRATE_WAL")
+        .env_remove("TUBER_WAL_FORMAT")
         .output()
         .await
         .unwrap();
@@ -4093,9 +4096,9 @@ async fn ck_wal_v10_fixture(c: &mut TestConn) {
 }
 
 /// A session's worker gets its job back from a start on `wal-v10`.
-async fn ck_wal_v10_sessions(srv: &TestServer) {
+async fn ck_wal_v10_sessions(port: u16) {
     for (session, id) in [("worker-1", 11), ("worker-2", 43516)] {
-        let mut w = srv.connect().await;
+        let mut w = TestConn::to(port).await;
         w.mustsend(&format!("session {session}\r\n")).await;
         w.ckresp("SESSION resumed\r\n").await;
         w.mustsend("list-reserved\r\n").await;
@@ -4113,7 +4116,7 @@ async fn test_a_v10_wal_survives_the_upgrade() {
         .unwrap();
     let mut c = srv.connect().await;
     ck_wal_v10_fixture(&mut c).await;
-    ck_wal_v10_sessions(&srv).await;
+    ck_wal_v10_sessions(srv.port).await;
     // Compaction rewrites it all into a segment of this version.
     assert!(
         wal_segment_collected(dir.path(), 2).await,
@@ -4130,7 +4133,7 @@ async fn test_a_v10_wal_survives_the_upgrade() {
         .unwrap();
     let mut c = srv.connect().await;
     ck_wal_v10_fixture(&mut c).await;
-    ck_wal_v10_sessions(&srv).await;
+    ck_wal_v10_sessions(srv.port).await;
 
     // The group still holds job 3 back, and ids carry on from the last.
     c.mustsend("delete 2\r\n").await;
@@ -4138,6 +4141,171 @@ async fn test_a_v10_wal_survives_the_upgrade() {
     ck_stats(&mut c, "stats-job 3", &["state: ready"]).await;
     c.mustsend("put 0 0 60 1\r\na\r\n").await;
     c.ckresp("INSERTED 43518\r\n").await;
+}
+
+// --- --wal-format ---
+
+/// What a refused start must leave of `dir`: all of it, but the lock file it
+/// creates if it's missing.
+fn wal_dir_files(dir: &Path) -> std::collections::BTreeMap<PathBuf, Option<Vec<u8>>> {
+    let mut files = dir_snapshot(dir);
+    files.remove(&dir.join("lock"));
+    files
+}
+
+/// The newest WAL segment's sequence number.
+fn newest_wal_segment(dir: &Path) -> u64 {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| {
+            let name = e.unwrap().file_name().into_string().unwrap();
+            name.strip_prefix("binlog.")?.parse().ok()
+        })
+        .max()
+        .expect("no WAL segment")
+}
+
+/// 0.35.0's v10 WAL, started with `--wal-format 11`: refused without
+/// `--migrate-wal`, as 0.35.0 can't read v11, and with it an upgrade like
+/// any other. Started without the flag after that, it goes back to v10 and
+/// keeps everything; and turning it on again is an upgrade again.
+#[tokio::test]
+async fn test_a_v10_wal_upgrades_to_v11_with_migrate_wal_and_goes_back_without_the_flag() {
+    let dir = wal_fixture("wal-v10");
+    let v11 = ["--wal-format", "11"];
+    let before = wal_dir_files(dir.path());
+    let (status, log) = server_exit(dir.path(), &v11)
+        .await
+        .expect("the server started on a v10 WAL in v11 without --migrate-wal");
+    assert!(!status.success(), "{status:?}\n{log}");
+    assert!(
+        log.contains("WAL contains v10 records, but this binary writes v11"),
+        "{log}"
+    );
+    assert!(log.contains("Re-run with --migrate-wal"), "{log}");
+    assert!(
+        wal_dir_files(dir.path()) == before,
+        "the directory was changed"
+    );
+
+    let (mut server, port) =
+        spawn_wal_server(dir.path(), &[&v11[..], &["--migrate-wal"]].concat()).await;
+    let mut c = TestConn::to(port).await;
+    ck_wal_v10_fixture(&mut c).await;
+    ck_wal_v10_sessions(port).await;
+    // Compaction rewrites it all into a v11 segment.
+    assert!(
+        wal_segment_collected(dir.path(), 2).await,
+        "the v10 segment was never collected"
+    );
+    ck_wal_v10_fixture(&mut c).await;
+    drop(c);
+    sigterm(&mut server).await;
+    assert_eq!(wal_segment_version(dir.path(), 3), 11);
+
+    // In v11 again, which takes nothing more.
+    let (mut server, port) = spawn_wal_server(dir.path(), &v11).await;
+    let mut c = TestConn::to(port).await;
+    ck_wal_v10_fixture(&mut c).await;
+    ck_wal_v10_sessions(port).await;
+    c.mustsend("put 0 0 60 1\r\na\r\n").await;
+    c.ckresp("INSERTED 43518\r\n").await;
+    drop(c);
+    sigterm(&mut server).await;
+
+    // Without the flag: v10 after the v11 segments, and nothing lost.
+    let (mut server, port) = spawn_wal_server(dir.path(), &[]).await;
+    let mut c = TestConn::to(port).await;
+    ck_wal_v10_fixture(&mut c).await;
+    ck_wal_v10_sessions(port).await;
+    ck_peek(&mut c, 43518, "a").await;
+    c.mustsend("put 0 0 60 1\r\nb\r\n").await;
+    c.ckresp("INSERTED 43519\r\n").await;
+    drop(c);
+    sigterm(&mut server).await;
+    assert_eq!(
+        wal_segment_version(dir.path(), newest_wal_segment(dir.path())),
+        10
+    );
+
+    // On again: the newest segment is v10, as for any upgrade.
+    let (status, log) = server_exit(dir.path(), &v11)
+        .await
+        .expect("turning v11 on again didn't ask for --migrate-wal");
+    assert!(!status.success(), "{status:?}\n{log}");
+    assert!(log.contains("Re-run with --migrate-wal"), "{log}");
+}
+
+/// A fresh directory needs no `--migrate-wal`: every segment is v11.
+#[tokio::test]
+async fn test_wal_format_11_on_a_new_directory_writes_v11() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut server, port) = spawn_wal_server(dir.path(), &["--wal-format", "11"]).await;
+    let mut c = TestConn::to(port).await;
+    c.mustsend("put 5 0 60 3 idp:k grp:g\r\nabc\r\n").await;
+    c.ckresp("INSERTED 1\r\n").await;
+    drop(c);
+    sigterm(&mut server).await;
+    assert_eq!(wal_segment_version(dir.path(), 1), 11);
+
+    let (mut server, port) = spawn_wal_server(dir.path(), &["--wal-format", "11"]).await;
+    let mut c = TestConn::to(port).await;
+    ck_peek(&mut c, 1, "abc").await;
+    ck_stats(
+        &mut c,
+        "stats-job 1",
+        &["pri: 5", "idempotency-key: \"k\"", "group: \"g\""],
+    )
+    .await;
+    drop(c);
+    sigterm(&mut server).await;
+}
+
+#[tokio::test]
+async fn test_wal_format_refuses_a_version_this_binary_cannot_write() {
+    for format in ["9", "12", "eleven"] {
+        let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_tuber"))
+            .args(["server", "--wal-format", format])
+            .output()
+            .await
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{format}: {err}");
+        assert!(
+            err.contains("this binary writes WAL v10 to v11"),
+            "{format}: {err}"
+        );
+    }
+    // Hidden until v11 is the default.
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_tuber"))
+        .args(["server", "--help"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("wal-format"));
+}
+
+/// `tuber check --wal-format 11` reports what the start would need.
+#[tokio::test]
+async fn test_check_says_a_v10_wal_needs_migrate_wal_for_v11() {
+    let dir = wal_fixture("wal-v10");
+    let (code, report) = run_check(dir.path(), &["--wal-format", "11"]).await;
+    assert_eq!(code, 1, "{report}");
+    assert!(
+        report_line(&report, "Binary").contains("writes WAL v11"),
+        "{report}"
+    );
+    let startup = report_line(&report, "Startup");
+    assert!(
+        startup.starts_with("refuses: needs --migrate-wal (the WAL holds v10 segments)"),
+        "{report}"
+    );
+
+    let (code, report) = run_check(dir.path(), &["--wal-format", "11", "--migrate-wal"]).await;
+    assert_eq!(code, 0, "{report}");
+    // Without the flag, it opens as it is.
+    let (code, report) = run_check(dir.path(), &[]).await;
+    assert_eq!(code, 0, "{report}");
 }
 
 /// A buried job's time is the one it had before a restart, so a page asked for
