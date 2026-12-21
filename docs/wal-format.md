@@ -1,6 +1,7 @@
 # WAL + TOAST Binary Format Specification
 
-WAL version 10 + TOAST version 2 — Tuber persistence layer.
+WAL version 10, and 11 read but not yet written, + TOAST version 2 — Tuber
+persistence layer.
 
 ## Overview
 
@@ -30,7 +31,8 @@ wal-dir/
     body.000001     # current writable TOAST segment
 ```
 
-All multi-byte integers in both stores are **little-endian**.
+All multi-byte integers in both stores are **little-endian**. WAL v11 makes
+most of them varints: see [v11: varints](#v11-varints).
 
 The two stores are kept consistent by the **TOAST-then-WAL fsync ordering**:
 every WAL fsync is preceded by a TOAST fsync. A crash mid-sync therefore
@@ -59,7 +61,7 @@ Safety").
 | Offset | Size | Field      | Value                                      |
 |--------|------|------------|--------------------------------------------|
 | 0      | 4    | magic      | `TWAL` (`0x5457414C`)                      |
-| 4      | 4    | version    | `10` (u32 LE) — current; v3–v9 still readable |
+| 4      | 4    | version    | `10` (u32 LE) — written; v3–v9 and v11 still readable |
 | 8      | 4    | generation | Replication lineage (u32 LE); `0` for a log never promoted |
 
 **Total: 12 bytes**
@@ -444,6 +446,7 @@ A StateChange's:
 | `2` | bury reason | on a change to Buried: as a FullJob's                  |
 | `3` | session   | on a change to Reserved, in a session: as a FullJob's    |
 | `4` | joined group | the group a duplicate put added the job to: its name, UTF-8. The state is what the put left: the job's own, or Ready or Delayed if it was kicked |
+| `5` | delay     | v11 only: the new delay in nanoseconds, a varint, if not 0. v10 has it in the fixed layout |
 
 A record with no fields is what v9 wrote.
 
@@ -468,6 +471,105 @@ key from the job's FullJob record, so a cooldown was lost once GC
 collected the segment holding that record or the delete itself. Replay
 still rebuilds such cooldowns from v7-and-earlier records, and startup
 rewrites each as a Tombstone record and syncs it.
+
+## v11: varints
+
+v11 holds v10's records in fewer bytes
+([#99](https://github.com/tuberq/tuber/issues/99)): integers are varints,
+and a FullJob leaves out what is 0 or missing. The next release reads v11
+and still writes v10, so that a later one, which writes v11, can be rolled
+back to it. Until a release that reads v11 is out, the layout can change;
+after that, a change needs v12.
+
+Each record is read in its own segment's version, so a WAL can hold
+segments of both.
+
+**Integers.** An unsigned field is LEB128: seven bits a byte, low bits
+first, the top bit set on every byte but the last. A signed one (a time's
+seconds and nanoseconds) is zigzagged first, so 0, -1, 1, -2 are written as
+0, 1, 2, 3. Only the shortest encoding is valid: a longer one, one past 64
+bits, or a value too big for its field is damage. Three stay fixed-width,
+since a varint would be as long or longer: the record's CRC, a TOAST body's
+CRC, and a bury time (`u64` LE nanoseconds since the epoch, which a varint
+takes 9 bytes for).
+
+**Envelope.**
+
+```
++-----------+----------------+--------------------+---------+----------+
+| type (u8) | job_id varint  | payload_len varint | payload | crc (u32)|
++-----------+----------------+--------------------+---------+----------+
+     1           1–10                1–5             variable     4
+```
+
+The CRC covers everything before it, as in v10. A record cut short anywhere
+is a write not yet whole, at the end of the newest segment; a varint in the
+envelope longer than it need be, or a length past a `u32`, is damage.
+
+**Strings and bytes.** Each length is a varint, where v10 has a `u16` or a
+`u32`.
+
+**FullJob.**
+
+```
+priority      varint
+state         u8, as in State Encoding
+flags         u8, a bit for each part that's there only when set:
+                0 delay   1 counters   2 idp: key   3 grp:   4 aft:
+                5 con: key   6 TTR in nanoseconds   7 must be 0
+delay         varint nanoseconds                             (bit 0)
+ttr           varint: seconds, or nanoseconds with bit 6
+created_at    varint UNIX seconds
+counters      5 varints: reserves, timeouts, releases,       (bit 1)
+              buries, kicks
+tube          string
+idp: key      string, then held-after-delete seconds varint  (bit 2)
+grp:          string                                         (bit 3)
+aft:          string                                         (bit 4)
+con: key      string, then limit varint                      (bit 5)
+body          kind u8, then: inline, len varint + bytes;
+              external, body_id varint; external with CRC,
+              body_id varint + crc32 u32 LE
+ext fields    as in v10, with the changes below
+```
+
+A part that's left out is 0, or none. A TTR that's whole seconds, as nearly
+all are, is written in seconds; another is written in nanoseconds with bit 6
+set. A flag says whether a key or group is there, so v10's option_string,
+where an empty string is none, isn't used.
+
+**StateChange.**
+
+```
+state+reason  u8: bits 0–2 the state, bits 3–7 the reason
+priority      varint
+change_epoch  varint UNIX seconds
+ext fields    as in v10, with the changes below
+```
+
+The state is 0–3 as in State Encoding, or 7 for a delete; 4 to 6 are
+damage. The reason is as in StateChangeReason Encoding. `expiry_epoch_secs`
+is gone: nothing has written one but 0 since v8. The delay is extension
+field `5`, written when it isn't 0. There's no fixed length to check, as
+v10's payload has.
+
+**Extension fields.** `id u8 | len varint | value`. A value that's an
+integer is a varint: disconnects, the loss streak, releases since a kick and
+a StateChange's delay. A bury time stays a fixed `u64` LE, and strings and
+the empty `until-reserved` marker are as in v10. Fields are added as in
+v10, without a version bump.
+
+**The other records**, Tombstone, IdMark, ToastMark, ScheduleSet,
+ScheduleFired and Setting, keep v10's fields in v10's order, each integer
+and length a varint.
+
+**Size.** The records the v9 and v10 fixtures hold (`tests/fixtures`),
+written by released tubers, take 4,823 bytes as v10 and 1,885 as v11.
+
+**Writing it.** No release writes v11 yet. One that does will need
+`--migrate-wal` to start on a v10 WAL, as any new version does, since 0.35.0
+and older can't read it. Replication sends v10 records whichever version the
+WAL holds.
 
 ## Replay Semantics
 
@@ -540,7 +642,7 @@ could be gone when a crash before that sync brings its job back.
 
 ### Legacy migration (`--migrate-wal`)
 
-When the newest WAL segment predates the current version, the server
+When the newest WAL segment predates the version the server writes, it
 refuses to start unless `--migrate-wal` is set, since older tuber
 versions can't read the segments the new one writes. Only the newest
 segment counts: a started server opens a current-version segment, so
@@ -560,7 +662,7 @@ quarantines v8 segments as `.corrupt` and starts without them.
 ### A segment from a newer tuber
 
 A segment whose header has the `TWAL` magic and a version above the
-current one, by up to 16 (`wal::NEWER_FORMAT_SPAN`), was written by a newer
+newest this binary reads, by up to 16 (`wal::NEWER_FORMAT_SPAN`), was written by a newer
 tuber, so the directory is being rolled back. That isn't damage: a crash
 leaves a header cut short, not one from the future. The server refuses to
 start, naming the segment and both versions, whether the segment is the
@@ -568,7 +670,7 @@ newest or an older one, and with `--wal-skip-corrupt` too:
 
 ```
 WAL segment /var/lib/tuber/binlog.000412 was written by a newer tuber (WAL
-v11; this binary reads v3-v10). Start the newer version, or restore the
+v12; this binary reads v3-v11). Start the newer version, or restore the
 backup taken before upgrading. If no newer tuber has run on this directory,
 the header is damaged: move the segment aside to start without its records.
 ```
@@ -763,6 +865,7 @@ This prevents multiple tuber instances from writing to the same WAL.
 | 8       | 12 bytes    | Tombstone (0x03) and IdMark (0x04) records. A cooldown no longer depends on its job's FullJob record surviving GC, and job ids never go backwards. Deletes write `expiry_epoch_secs = 0`. Startup on an older WAL needs `--migrate-wal`; an older tuber can't read v8 segments. |
 | 9       | 12 bytes    | ToastMark (0x05) records the TOAST recovery point, so startup tells a torn TOAST tail from corruption. FullJob body kind 0x02 carries the TOAST body's CRC32. ScheduleSet (0x06) and ScheduleFired (0x07) hold the recurring schedules, which were two files beside the WAL. Startup on an older WAL needs `--migrate-wal`. An older tuber sets a v9 newest segment aside as `.corrupt` and starts without it, and refuses an older one. The header's third word, `flags`, was still written as 0 and ignored on read. It later became the replication generation with no version change (see File Header). |
 | 10      | 12 bytes    | FullJob and StateChange can end in extension fields, which a reader that doesn't know them skips. Setting (0x08) records keep a `con:` key's limit, a `rate:` key's interval and a tube's pause over a restart. Startup on an older WAL needs `--migrate-wal`. 0.21.0 to 0.23.0 refuse a v10 segment; older tubers take it for damage (below). |
+| 11      | 12 bytes    | Integers and lengths are varints, and a FullJob leaves out what's 0 or missing, for records 60% smaller (see v11: varints). StateChange loses `expiry_epoch_secs`, and its delay becomes an extension field. Read from the release after 0.35.0, which still writes v10; 0.24.0 to 0.35.0 refuse a v11 segment. |
 
 ## Compatibility
 
@@ -778,10 +881,15 @@ a WAL older than it writes.
 | 0.16        | v8         | v3–v8     | v1, v2 | Sets a newer newest segment aside and starts without it; an older one stops startup as damage |
 | 0.17–0.20   | v9         | v3–v9     | v1, v2 | The same as 0.16                   |
 | 0.21–0.23   | v9         | v3–v9     | v1, v2 | Refuses to start, naming both versions, and changes nothing |
-| Next        | v10        | v3–v10    | v1, v2 | The same as 0.21                   |
+| 0.24–0.35   | v10        | v3–v10    | v1, v2 | The same as 0.21                   |
+| Next        | v10        | v3–v11    | v1, v2 | The same as 0.21                   |
 
 0.16 and later write TOAST v2, and earlier ones v1. 0.15 refuses to start
 once a v2 TOAST segment exists.
+
+The next release reads v11 before any release writes it, so the one that
+does can be rolled back to it without flags: it starts on the v11 segments
+and writes v10 after them.
 
 ---
 

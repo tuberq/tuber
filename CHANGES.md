@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+**This release reads WAL v11, and still writes v10** ([#99](https://github.com/tuberq/tuber/issues/99)). v11 holds the same records in fewer bytes: its integers are varints, and a job's record leaves out what's 0 or missing. The records in tuber's test WALs take 61% less room in it. A later release will write it, and needs `--migrate-wal` to start on a v10 WAL, as for any new version. Reading it first means that release can be rolled back to this one, which starts on what it wrote. Nothing else changes, and going back to 0.35.0 from this one loses nothing. [More](docs/wal-format.md#v11-varints).
+
 **`tuber put` no longer takes a reply it can't read for a job put, or puts a batch twice.** It counted any reply starting `INSERTED ` as a job in, so a put answered `INSERTED one` exited 0. And a `put-batch` answered with anything but `INSERTED_BATCH` or a refusal was taken as refused whole, and its lines put again one at a time: if the batch had gone in, each job went in twice. A reply that isn't one the command has, or a refusal, now stops the run with an error naming it, since what the command did isn't known, and nothing after it on that connection can be read. `tuber work` drops such a connection and connects again, where it read on.
 
 **`http://` addresses are checked before anything is sent.** `tuber put` and `tuber work` sent an address's path as written, so a `#` fragment or a space went into the request line, and a line break started a header of its own. A user, a port outside 1 to 65535, a missing host, or an IPv6 host outside its brackets came to light only on connecting, or for `http://::1:8080` not at all. Each is now refused, saying why, before connecting.
