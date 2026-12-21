@@ -1779,6 +1779,10 @@ async fn test_storage_budget_required_with_binlog() {
     );
 }
 
+/// The encoder the v7 and v8 segments these tests build are written with:
+/// v10 lays out their records as they did.
+const V10: u32 = 10;
+
 /// Hand-craft a v4 WAL file containing one inline-body FullJob record. We
 /// can't go through `serialize_full_job` because that path now requires
 /// External; this mirrors the v4 layout byte-for-byte so the migration
@@ -2533,7 +2537,7 @@ async fn test_a_v8_wal_without_body_crcs_upgrades_and_its_bodies_are_still_serve
     let mut wal = Vec::from(*b"TWAL");
     wal.extend_from_slice(&8u32.to_le_bytes());
     wal.extend_from_slice(&0u32.to_le_bytes());
-    wal.extend_from_slice(&serialize_full_job(&job));
+    wal.extend_from_slice(&serialize_full_job(&job, V10));
     std::fs::write(dir.path().join("binlog.000001"), wal).unwrap();
 
     for _ in 0..2 {
@@ -2737,7 +2741,7 @@ async fn assert_refused_as_newer(dir: &Path, extra: &[&str], segment: &str, form
 
 /// The format a WAL one version ahead of this binary's would be in.
 fn next_wal_format() -> String {
-    let v = tuber::wal::WAL_VERSION;
+    let v = tuber::wal::WAL_VERSION_MAX;
     format!("WAL v{}; this binary reads v3-v{v}", v + 1)
 }
 
@@ -2747,7 +2751,7 @@ async fn test_server_refuses_a_newest_wal_segment_a_newer_tuber_wrote() {
     // damage, it was quarantined and the server came up without its records.
     let dir = tempfile::tempdir().unwrap();
     write_wal_one_record_per_segment(dir.path());
-    set_wal_segment_version(dir.path(), 4, tuber::wal::WAL_VERSION + 1);
+    set_wal_segment_version(dir.path(), 4, tuber::wal::WAL_VERSION_MAX + 1);
 
     assert_refused_as_newer(dir.path(), &[], "binlog.000004", &next_wal_format()).await;
 }
@@ -2758,7 +2762,7 @@ async fn test_server_refuses_an_older_wal_segment_a_newer_tuber_wrote() {
     // suggested --wal-skip-corrupt, which would start without it.
     let dir = tempfile::tempdir().unwrap();
     write_wal_one_record_per_segment(dir.path());
-    set_wal_segment_version(dir.path(), 3, tuber::wal::WAL_VERSION + 1);
+    set_wal_segment_version(dir.path(), 3, tuber::wal::WAL_VERSION_MAX + 1);
 
     assert_refused_as_newer(dir.path(), &[], "binlog.000003", &next_wal_format()).await;
 }
@@ -2768,7 +2772,7 @@ async fn test_wal_skip_corrupt_still_refuses_a_wal_segment_a_newer_tuber_wrote()
     // The switch is for damage, and this isn't damage.
     let dir = tempfile::tempdir().unwrap();
     write_wal_one_record_per_segment(dir.path());
-    set_wal_segment_version(dir.path(), 4, tuber::wal::WAL_VERSION + 1);
+    set_wal_segment_version(dir.path(), 4, tuber::wal::WAL_VERSION_MAX + 1);
 
     assert_refused_as_newer(
         dir.path(),
@@ -2799,7 +2803,7 @@ async fn test_refusing_a_newer_wal_segment_leaves_toast_untouched() {
         .unwrap();
     let segment = format!("binlog.{:06}", newest + 1);
     let mut header = Vec::from(*b"TWAL");
-    header.extend_from_slice(&(tuber::wal::WAL_VERSION + 1).to_le_bytes());
+    header.extend_from_slice(&(tuber::wal::WAL_VERSION_MAX + 1).to_le_bytes());
     header.extend_from_slice(&0u32.to_le_bytes());
     std::fs::write(dir.path().join(&segment), header).unwrap();
 
@@ -2813,7 +2817,7 @@ async fn test_a_newest_wal_segment_shorter_than_its_header_is_still_removed() {
     let dir = tempfile::tempdir().unwrap();
     write_wal_one_record_per_segment(dir.path());
     let mut partial = Vec::from(*b"TWAL");
-    partial.extend_from_slice(&(tuber::wal::WAL_VERSION + 1).to_le_bytes());
+    partial.extend_from_slice(&(tuber::wal::WAL_VERSION_MAX + 1).to_le_bytes());
     let seg = dir.path().join("binlog.000005");
     std::fs::write(&seg, partial).unwrap();
 
@@ -2834,7 +2838,7 @@ async fn test_a_wal_version_no_tuber_could_have_written_is_damage() {
     // damage path, which --wal-skip-corrupt can get past.
     let dir = tempfile::tempdir().unwrap();
     write_wal_one_record_per_segment(dir.path());
-    let version = tuber::wal::WAL_VERSION + tuber::wal::NEWER_FORMAT_SPAN + 1;
+    let version = tuber::wal::WAL_VERSION_MAX + tuber::wal::NEWER_FORMAT_SPAN + 1;
     set_wal_segment_version(dir.path(), 3, version);
 
     let (status, log) = server_exit(dir.path(), &[])
@@ -3023,12 +3027,15 @@ fn write_v7_wal_with_cooldown(dir: &Path, id: u64) {
     let mut file = Vec::from(*b"TWAL");
     file.extend_from_slice(&7u32.to_le_bytes());
     file.extend_from_slice(&0u32.to_le_bytes());
-    file.extend_from_slice(&serialize_full_job(&job));
-    file.extend_from_slice(&serialize_state_change(&StateChange {
-        job_id: id,
-        expiry_epoch_secs: expiry,
-        ..StateChange::default()
-    }));
+    file.extend_from_slice(&serialize_full_job(&job, V10));
+    file.extend_from_slice(&serialize_state_change(
+        &StateChange {
+            job_id: id,
+            expiry_epoch_secs: expiry,
+            ..StateChange::default()
+        },
+        V10,
+    ));
     std::fs::create_dir_all(dir).unwrap();
     std::fs::write(dir.join("binlog.000001"), file).unwrap();
 }
@@ -3084,19 +3091,22 @@ async fn test_restart_after_migrate_wal_needs_no_flag_while_a_v7_segment_remains
     let mut v7 = Vec::from(*b"TWAL");
     v7.extend_from_slice(&7u32.to_le_bytes());
     v7.extend_from_slice(&0u32.to_le_bytes());
-    v7.extend_from_slice(&tuber::wal::serialize_full_job(&tuber::job::Job::new(
-        1,
-        0,
-        Duration::ZERO,
-        Duration::from_secs(60),
-        b"a".to_vec(),
-        "default",
-    )));
+    v7.extend_from_slice(&tuber::wal::serialize_full_job(
+        &tuber::job::Job::new(
+            1,
+            0,
+            Duration::ZERO,
+            Duration::from_secs(60),
+            b"a".to_vec(),
+            "default",
+        ),
+        V10,
+    ));
     std::fs::write(dir.path().join("binlog.000001"), v7).unwrap();
     let mut v8 = Vec::from(*b"TWAL");
     v8.extend_from_slice(&tuber::wal::WAL_VERSION.to_le_bytes());
     v8.extend_from_slice(&0u32.to_le_bytes());
-    v8.extend_from_slice(&tuber::wal::serialize_id_mark(1));
+    v8.extend_from_slice(&tuber::wal::serialize_id_mark(1, tuber::wal::WAL_VERSION));
     std::fs::write(dir.path().join("binlog.000002"), v8).unwrap();
 
     let srv = match TestServer::try_start_with_migrate_wal(dir.path(), false).await {
@@ -3545,7 +3555,7 @@ async fn test_check_reports_a_crash_s_torn_tail_but_opens_cleanly() {
 async fn test_check_says_a_newer_tuber_s_directory_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     write_wal_one_record_per_segment(dir.path());
-    set_wal_segment_version(dir.path(), 4, tuber::wal::WAL_VERSION + 1);
+    set_wal_segment_version(dir.path(), 4, tuber::wal::WAL_VERSION_MAX + 1);
 
     let (code, report) = run_check(dir.path(), &[]).await;
     assert_eq!(code, 1, "{report}");
@@ -3562,7 +3572,7 @@ async fn test_check_calls_a_version_no_tuber_wrote_damage() {
     // Past NEWER_FORMAT_SPAN: damage, which loses data either way.
     let dir = tempfile::tempdir().unwrap();
     write_wal_one_record_per_segment(dir.path());
-    let version = tuber::wal::WAL_VERSION + tuber::wal::NEWER_FORMAT_SPAN + 1;
+    let version = tuber::wal::WAL_VERSION_MAX + tuber::wal::NEWER_FORMAT_SPAN + 1;
     set_wal_segment_version(dir.path(), 3, version);
 
     let (code, report) = run_check(dir.path(), &[]).await;
