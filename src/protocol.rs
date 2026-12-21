@@ -859,9 +859,32 @@ pub enum Trailer {
     /// This many bytes, a body or a frame, to discard before the next
     /// command, so they aren't read as commands.
     Bytes(u64),
-    /// A `put-batch` frame whose length the line doesn't give, so there's no
-    /// way to find where the next command starts.
+    /// Something with no telling where the next command starts, so the
+    /// connection closes: a `put-batch` frame whose length the line doesn't
+    /// give, or the rest of an HTTP request ([`is_http`]).
     Unknown,
+}
+
+/// Whether a refused line is an HTTP request's: its request line, or its
+/// `Host:`. What follows is then headers and a body, and a web page can have a
+/// browser POST a body of its choosing to any address it can reach, so none of
+/// it may run as commands. The method is looked for first, as a request line
+/// with a line break smuggled into its path has commands before its `Host:`.
+/// `Host:` is for the methods not named here: a page that DNS rebinding gives
+/// the server's own origin can send any word as one. Every HTTP/1.1 request
+/// has it, before the body, and no page can leave it out.
+///
+/// No command of tuber's or beanstalkd's has a capital letter or a colon in
+/// its verb.
+fn is_http(raw: &[u8]) -> bool {
+    const METHODS: [&[u8]; 9] = [
+        b"GET", b"HEAD", b"POST", b"PUT", b"DELETE", b"CONNECT", b"OPTIONS", b"TRACE", b"PATCH",
+    ];
+    let word = raw.split(|&b| b == b' ').next().unwrap_or(raw);
+    METHODS.contains(&word)
+        || raw
+            .get(..5)
+            .is_some_and(|start| start.eq_ignore_ascii_case(b"host:"))
 }
 
 /// What follows the verb of a line a client meant as `put-batch`: the word,
@@ -878,8 +901,12 @@ fn put_batch_verb_args(raw: &[u8]) -> Option<&[u8]> {
 
 /// What a refused command line has coming after it: a `put` line its body
 /// and CRLF, if it gives a length ([`put_declared_body_len`]); a `put-batch`
-/// line its frame, if it gives one, whatever else is wrong with it.
+/// line its frame, if it gives one, whatever else is wrong with it; a line of
+/// an HTTP request the rest of the request.
 pub fn refused_line_trailer(raw: &[u8]) -> Trailer {
+    if is_http(raw) {
+        return Trailer::Unknown;
+    }
     if let Some(args) = put_batch_verb_args(raw) {
         // The frame length is the second field, if whitespace parts the verb
         // from its fields. Run into anything else, the verb gives none.
@@ -2554,6 +2581,19 @@ mod tests {
         assert_eq!(refused_line_trailer(b"put-batch_x 1 1"), None);
         assert_eq!(refused_line_trailer(b"put-batch9 1 1"), None);
         assert_eq!(refused_line_trailer(b"\xff"), None);
+        // An HTTP request's lines: what follows isn't commands.
+        assert_eq!(refused_line_trailer(b"POST / HTTP/1.1"), Unknown);
+        assert_eq!(refused_line_trailer(b"GET /tuber HTTP/1.1"), Unknown);
+        // Its path cut short by a line break smuggled into it.
+        assert_eq!(refused_line_trailer(b"GET /"), Unknown);
+        assert_eq!(refused_line_trailer(b"GET"), Unknown);
+        assert_eq!(refused_line_trailer(b"Host: q:11300"), Unknown);
+        assert_eq!(refused_line_trailer(b"host:q"), Unknown);
+        assert_eq!(refused_line_trailer(b"x / HTTP/1.1"), None);
+        assert_eq!(refused_line_trailer(b"get x"), None);
+        assert_eq!(refused_line_trailer(b"POSTS x"), None);
+        assert_eq!(refused_line_trailer(b"host"), None);
+        assert_eq!(refused_line_trailer(b"hosts: x"), None);
     }
 
     #[test]

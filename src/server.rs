@@ -7615,7 +7615,8 @@ async fn handle_connection<R, W>(
                 // commands. Mirrors the JOB_TOO_BIG drain path below. A
                 // `put-batch` line's frame is drained the same way; one that
                 // doesn't say how long its frame is can't be, so the
-                // connection closes, as for EXPECTED_CRLF.
+                // connection closes, as for EXPECTED_CRLF. So it does on an
+                // HTTP request, whose body may be a web page's.
                 let to_drain = match protocol::refused_line_trailer(line) {
                     protocol::Trailer::None => None,
                     protocol::Trailer::Bytes(n) => Some(n),

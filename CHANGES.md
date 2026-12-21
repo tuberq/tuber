@@ -12,6 +12,8 @@
 
 **`http://` addresses are checked before anything is sent.** `tuber put` and `tuber work` sent an address's path as written, so a `#` fragment or a space went into the request line, and a line break started a header of its own. A user, a port outside 1 to 65535, a missing host, or an IPv6 host outside its brackets came to light only on connecting, or for `http://::1:8080` not at all. Each is now refused, saying why, before connecting.
 
+**A web page can no longer put jobs through a visitor's browser.** The queue's port answered each line of an HTTP request `UNKNOWN_COMMAND` and went on to the next, so the lines of a POST's body ran as commands. A page can have a browser send a POST to any address it can reach, `localhost:11300` included, and `tuber work` runs a job's body as a shell command. The connection now closes at the request's first line, or at its `Host:` if the method isn't one of HTTP's own, before any of the body is read. The first line is still answered `UNKNOWN_COMMAND`, so a client given the queue's port as an `http://` address can still tell. Anything else that can reach the port can still use it, as there is no authentication. [More](docs/protocol.md).
+
 ## v0.35.0
 
 **Upgrading from 0.34.1: a busy server may want `--threads`.** The server now runs on one thread unless `--threads` says more, where it ran one per core. In tests on a 4-core VM, one thread took about 20,000 jobs a second, each put, reserved and deleted. A server whose `threads-busy-percent` stays over 70 wants `--threads 2`. The WAL and TOAST formats are unchanged, and going back to 0.34.1 loses nothing but the new fields below. 0.34.1 refuses a flag it doesn't know, so to keep the way back open, set `TUBER_THREADS` rather than `--threads`.

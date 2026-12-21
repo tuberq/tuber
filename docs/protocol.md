@@ -16,6 +16,12 @@ commands sent without its argument is `BAD_FORMAT\r\n`, as with a bad one; up to
 0.30.0, most answered `UNKNOWN_COMMAND` to that too. Beanstalkd's commands still
 do, `pause-tube` aside.
 
+An HTTP request sent as commands is answered `UNKNOWN_COMMAND\r\n`, and the
+connection closes, before any of its body is read: at its request line, or at its
+`Host:` if the method isn't one of HTTP's own. A web page can have a browser POST
+to any address it can reach. Up to 0.35.0, and in beanstalkd, each line of the
+body runs as a command.
+
 ## Producer Commands
 
 ### put \<pri\> \<delay\> \<ttr\> \<bytes\> [tags...]\r\n\<body\>\r\n
