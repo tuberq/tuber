@@ -566,10 +566,16 @@ and length a varint.
 **Size.** The records the v9 and v10 fixtures hold (`tests/fixtures`),
 written by released tubers, take 4,823 bytes as v10 and 1,885 as v11.
 
-**Writing it.** No release writes v11 yet. One that does will need
-`--migrate-wal` to start on a v10 WAL, as any new version does, since 0.35.0
-and older can't read it. Replication sends v10 records whichever version the
-WAL holds.
+**Writing it.** v10 is still written by default. `--wal-format 11` (env
+`TUBER_WAL_FORMAT`), hidden from `--help` until v11 is the default, writes
+v11, for tests and for trying it. On a v10 WAL it needs `--migrate-wal`, as
+any new version does, since 0.35.0 and older can't read v11. Started without
+the flag after that, the server writes v10 again after the v11 segments and
+keeps everything, so turning it off is a rollback that loses nothing; turning
+it on again then needs `--migrate-wal` again, as the newest segment is v10.
+`tuber check` takes the flag too, to say whether a start with it would need
+`--migrate-wal`. Replication sends v10 records whichever version the WAL
+holds.
 
 ## Replay Semantics
 
