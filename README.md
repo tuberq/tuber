@@ -130,6 +130,7 @@ Tuber has two independent budgets — RAM and disk — and both gate **only `put
 - **Prometheus metrics** — `/metrics` endpoint with gauges for queue depth, memory/storage budgets, and per-tube counters.
 - **Drain mode** — `drain` (or `SIGUSR1`) rejects new puts with `DRAINING` while letting workers finish in-flight jobs. `undrain` resumes.
 - **Check before switching versions** — `tuber check` runs a binary's startup on a copy of a WAL directory and reports whether it opens, what it would cut or set aside, and the jobs that come back, so an upgrade, or a rollback, is tried before production starts on it. See [Check](#check).
+- **Read a WAL segment** — `tuber wal dump` prints each record of a segment, going on past damage, so the jobs and deletes a start lost when it cut a segment can be found in the `.corrupt` copy it kept. See [WAL dump](#wal-dump).
 
 ### Readiness & Health Checks
 
@@ -1135,7 +1136,47 @@ Tubes      3
 Bodies     0 missing (their jobs dropped), 0 of deleted jobs and 0 of no job reclaimed
 ```
 
-`Changes` lists each segment the start cuts, sets aside or removes, and marks what a crash leaves (a torn tail, an empty newest segment) as such. For a WAL segment cut at damage it says how many bytes went, not how many jobs: those records can't be read.
+`Changes` lists each segment the start cuts, sets aside or removes, and marks what a crash leaves (a torn tail, an empty newest segment) as such. For a WAL segment cut at damage it says how many bytes went, not how many jobs: those records can't be read. [WAL dump](#wal-dump) reads them from the copy the start keeps.
+
+### WAL dump
+
+Print what WAL segments hold, a record a line: a WAL directory's segments, or the `.corrupt` copy a start keeps when it cuts a segment at damage. It only reads, so it can run on a running server's WAL.
+
+```bash
+tuber wal dump <segment>... [--json] [--wal-version <n>]
+```
+
+| Option | Default | Description |
+|---|---|---|
+| `--json` | off | A JSON object a line, in place of text. Its keys are the text's with `_` for `-`; times are RFC 3339, durations are seconds, and a body CRC is a number |
+| `--wal-version` | the header's | Read the records in this WAL version. Without it, a segment whose header is bad is read in the newest version its first record reads in |
+
+At a record it can't read, it says where and why, then looks for the next record that reads, a byte at a time, and goes on from there. Every record after the damage is marked `recovered`. The start cut the segment at the damage, so none of them are in the WAL now:
+
+```
+$ tuber wal dump /data/binlog.000001.corrupt
+# /data/binlog.000001.corrupt: 2540 bytes, WAL v9, generation 0
+12 id-mark high-water=0
+...
+1356 state-change id=8 state=ready reason=timeout pri=72 changed=2026-12-10T08:38:27Z
+1403 damaged bytes=103 error=bad-crc
+1506 tombstone id=9 tube=gone idempotency-key=paid-9 expires=2153-09-11T15:45:08Z recovered
+1545 state-change id=9 state=deleted pri=0 changed=2026-12-10T08:38:28Z recovered
+1592 full-job id=10 tube=gone state=ready pri=0 ttr=60s created=2026-12-10T08:38:28Z body-id=1 body-crc=09d8de99 recovered
+1693 state-change id=10 state=deleted pri=0 changed=2026-12-10T08:38:28Z recovered
+1740 full-job id=11 tube=gone state=ready pri=0 ttr=60s created=2026-12-10T08:38:28Z body=doomed recovered
+...
+# /data/binlog.000001.corrupt: 35 records, 14 of them recovered past 1 damaged span (103 bytes in all)
+```
+
+What to do about a recovered record:
+
+- **A delete** (`state=deleted`): its job came back, and may run again. Job ids aren't reused, so `stats-job <id>` says whether it's back, and `cancel <id>` deletes it.
+- **A job** (`full-job`): it was lost, unless a later record deletes it, which a dump of the newer segments shows. To run it, `tuber put` it again. A body of 256 bytes or less is in the record (`body`); a larger one is in TOAST (`body-id`), where it may be gone by now.
+
+A session's ID is left out, as it is from `stats` and the log, since whoever has it can take the session's jobs: a record in one says `in-session`. The newest segment can end in a record the server is still writing, which is shown as `unfinished`, not as damage. To compare two dumps, of the same records written in two WAL versions say, leave out the offsets: `cut -d' ' -f2-`.
+
+It exits 0 if every record reads, 1 if it found damage (a bad header, or records that don't read), and 2 if a segment couldn't be read at all: a file that won't open, one a newer tuber wrote, or one with a bad header whose first record no version reads.
 
 ## Protocol Reference
 

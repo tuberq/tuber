@@ -740,6 +740,13 @@ damage are; once the copy can be written, the same flag gets past it. A
 torn tail in the newest segment is truncated either way, since appends
 continue past it.
 
+`tuber wal dump` reads a `.corrupt` copy, or any segment, past the
+damage: at a record that doesn't read it looks for the next one whose CRC
+verifies, a byte at a time, and marks the records from there on as
+recovered. Each frame's CRC covers its type, job id and length as well
+as its payload, so with the type and length checked first, a false match
+is about one in 4 billion a byte. See the README's WAL dump section.
+
 ## Durability
 
 Writes pass through a 64 KiB userland `BufWriter` to amortise syscall
