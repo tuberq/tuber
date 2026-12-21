@@ -370,3 +370,38 @@ fn check_usage_errors_exit_3_not_would_lose_data() {
     assert_eq!(run(&["check", "--help"]), Some(0));
     assert_eq!(run(&["server", "--no-such-flag"]), Some(2));
 }
+
+/// `tuber wal dump` exits 0 when every record reads, 1 for damage, and 2
+/// for a segment it can't read, as for a usage error.
+#[test]
+fn wal_dump_exits_by_what_it_found() {
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/wal-v10/binlog.000002"
+    );
+    let dump = |args: &[&str]| {
+        let out = Command::new(bin())
+            .arg("wal")
+            .arg("dump")
+            .args(args)
+            .stderr(Stdio::null())
+            .output()
+            .unwrap();
+        (out.status.code(), String::from_utf8(out.stdout).unwrap())
+    };
+    let (code, text) = dump(&[fixture]);
+    assert_eq!(code, Some(0));
+    assert!(text.ends_with(": 31 records\n"), "{text}");
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut data = std::fs::read(fixture).unwrap();
+    data[680] ^= 0x10;
+    let corrupt = dir.path().join("binlog.000002.corrupt");
+    std::fs::write(&corrupt, data).unwrap();
+    let (code, text) = dump(&["--json", corrupt.to_str().unwrap()]);
+    assert_eq!(code, Some(1));
+    assert!(text.contains(r#","offset":628,"type":"damaged","bytes":99,"error":"bad-crc"}"#));
+
+    assert_eq!(dump(&["/nonexistent/binlog.000001"]).0, Some(2));
+    assert_eq!(dump(&[]).0, Some(2), "no segment");
+}

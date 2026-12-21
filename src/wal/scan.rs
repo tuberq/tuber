@@ -1,0 +1,353 @@
+//! A WAL segment's records, read one after another past damage, for `tuber
+//! wal dump` (#100). Replay stops at the first record it can't read; this
+//! goes on, to show what a cut segment's `.corrupt` copy holds past it.
+//!
+//! At a record it can't read, a [`Scan`] looks for the next one it can, a
+//! byte at a time. A record's CRC covers all of it, its type, job id and
+//! length too ([`Payload::frame`]), and a byte is tried only once its type
+//! and length are sane, so a false match is about one in 4 billion a byte.
+
+use super::*;
+
+/// What a segment's header says.
+#[derive(Debug)]
+pub(crate) enum Header {
+    /// Whole and good.
+    Good { version: u32, generation: u32 },
+    /// Shorter than a header, which a crash just after the segment was
+    /// created leaves. It holds no records.
+    Short,
+    /// Written by a newer tuber, whose records this one can't read.
+    Newer { version: u32 },
+    /// Bad: the magic, or a version no tuber wrote.
+    Bad(WalError),
+}
+
+/// Read a segment's header.
+pub(crate) fn header(data: &[u8]) -> Header {
+    match read_header(data) {
+        Ok((version, generation)) => Header::Good {
+            version,
+            generation,
+        },
+        Err(WalError::Truncated) => Header::Short,
+        Err(WalError::BadVersion(version))
+            if written_by_a_newer_tuber(version, WAL_VERSION_MAX) =>
+        {
+            Header::Newer { version }
+        }
+        Err(e) => Header::Bad(e),
+    }
+}
+
+/// The version to read a segment with a bad header in: the newest that
+/// reads its first record, or `None` if none does. Up to v10 the framing is
+/// the same, so this picks v10 for a v6 to v9 segment, which v10 reads as
+/// they do. One older can be misread, as v5 and v6 each changed a job's
+/// body field: `--wal-version` says which to read it in.
+pub(crate) fn guess_version(data: &[u8]) -> Option<u32> {
+    let first = data.get(HEADER_SIZE..)?;
+    (WAL_VERSION_MIN..=WAL_VERSION_MAX)
+        .rev()
+        .find(|&version| read_record(first, version).is_ok())
+}
+
+/// What a [`Scan`] finds, in the order it's in the segment. Offsets are from
+/// the start of the file, its header included.
+#[derive(Debug)]
+pub(crate) enum Scanned {
+    Record {
+        at: usize,
+        record: WalRecord,
+        /// A `FullJob`'s state as its record has it ([`read_record`]).
+        written_state: Option<JobState>,
+        /// Whether damage comes before it in the segment, so replay cut
+        /// the segment before it.
+        recovered: bool,
+    },
+    /// Bytes that don't read as a record: from one that couldn't be read to
+    /// the next that can, or the end. `error` is why the first couldn't.
+    Damaged {
+        at: usize,
+        len: usize,
+        error: WalError,
+    },
+    /// The end of the segment cuts a record short, and nothing past its
+    /// start reads as one: the record the server was writing, in the newest
+    /// segment, or after a crash.
+    Unfinished { at: usize, len: usize },
+}
+
+/// A segment's records, from the first, and the damage between them.
+pub(crate) struct Scan<'a> {
+    data: &'a [u8],
+    version: u32,
+    at: usize,
+    past_damage: bool,
+}
+
+impl<'a> Scan<'a> {
+    /// Scan the segment `data`, its header included, reading its records
+    /// in `version`.
+    pub(crate) fn new(data: &'a [u8], version: u32) -> Self {
+        Scan {
+            data,
+            version,
+            at: HEADER_SIZE.min(data.len()),
+            past_damage: false,
+        }
+    }
+
+    /// Where the next record that reads starts, from `from` on.
+    fn next_readable(&self, from: usize) -> Option<usize> {
+        (from..self.data.len()).find(|&at| read_record(&self.data[at..], self.version).is_ok())
+    }
+}
+
+impl Iterator for Scan<'_> {
+    type Item = Scanned;
+
+    fn next(&mut self) -> Option<Scanned> {
+        let at = self.at;
+        if at >= self.data.len() {
+            return None;
+        }
+        match read_record(&self.data[at..], self.version) {
+            Ok((record, len, written_state)) => {
+                self.at += len;
+                Some(Scanned::Record {
+                    at,
+                    record,
+                    written_state,
+                    recovered: self.past_damage,
+                })
+            }
+            Err(error) => {
+                let next = self.next_readable(at + 1);
+                self.at = next.unwrap_or(self.data.len());
+                let len = self.at - at;
+                if next.is_none() && matches!(error, WalError::Truncated) {
+                    return Some(Scanned::Unfinished { at, len });
+                }
+                self.past_damage = true;
+                Some(Scanned::Damaged { at, len, error })
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A segment of `records`, in `version`.
+    fn segment(version: u32, records: &[Vec<u8>]) -> Vec<u8> {
+        let mut data = Vec::new();
+        write_header(&mut data, version, 0).unwrap();
+        for record in records {
+            data.extend_from_slice(record);
+        }
+        data
+    }
+
+    fn put(id: u64, version: u32) -> Vec<u8> {
+        let mut job = Job::new(
+            id,
+            100,
+            Duration::ZERO,
+            Duration::from_secs(60),
+            b"body".to_vec(),
+            "tube".to_string(),
+        );
+        job.created_at_epoch = 1_700_000_000;
+        serialize_full_job(&job, version)
+    }
+
+    fn delete(id: u64, version: u32) -> Vec<u8> {
+        serialize_state_change(
+            &StateChange {
+                job_id: id,
+                new_state: None,
+                change_epoch_secs: 1_700_000_001,
+                ..Default::default()
+            },
+            version,
+        )
+    }
+
+    /// What a scan finds, in brief: `R<id>` for a job's record (`r` once
+    /// recovered), `D<id>` for a delete, `M` an id mark, `X<len>` damage,
+    /// `U<len>` an unfinished record.
+    fn brief(data: &[u8], version: u32) -> Vec<String> {
+        Scan::new(data, version)
+            .map(|found| match found {
+                Scanned::Record {
+                    record, recovered, ..
+                } => {
+                    let (tag, id) = match record {
+                        WalRecord::FullJob(job) => ('R', job.id),
+                        WalRecord::StateChange(change) => ('D', change.job_id),
+                        WalRecord::IdMark { high_water } => ('M', high_water),
+                        other => panic!("{other:?}"),
+                    };
+                    let tag = if recovered {
+                        tag.to_ascii_lowercase()
+                    } else {
+                        tag
+                    };
+                    format!("{tag}{id}")
+                }
+                Scanned::Damaged { len, .. } => format!("X{len}"),
+                Scanned::Unfinished { len, .. } => format!("U{len}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_whole_segment_reads_record_by_record_in_each_version() {
+        for version in [10, WAL_VERSION_MAX] {
+            let data = segment(
+                version,
+                &[
+                    serialize_id_mark(7, version),
+                    put(8, version),
+                    delete(8, version),
+                ],
+            );
+            assert_eq!(brief(&data, version), ["M7", "R8", "D8"], "v{version}");
+        }
+    }
+
+    #[test]
+    fn damage_is_skipped_and_what_follows_is_recovered() {
+        for version in [10, WAL_VERSION_MAX] {
+            let bad = put(2, version);
+            let mut data = segment(version, &[put(1, version)]);
+            let at = data.len();
+            data.extend_from_slice(&bad);
+            data.extend_from_slice(&put(3, version));
+            data.extend_from_slice(&delete(1, version));
+            // A bit flipped in job 2's payload: its CRC fails.
+            data[at + bad.len() / 2] ^= 0x10;
+            assert_eq!(
+                brief(&data, version),
+                [
+                    "R1".to_string(),
+                    format!("X{}", bad.len()),
+                    "r3".into(),
+                    "d1".into()
+                ],
+                "v{version}"
+            );
+            let damage = Scan::new(&data, version)
+                .find_map(|found| match found {
+                    Scanned::Damaged { at, error, .. } => Some((at, error)),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(damage.0, at);
+            assert!(matches!(damage.1, WalError::BadCrc), "{:?}", damage.1);
+        }
+    }
+
+    /// A length that runs past the end isn't the end when records follow.
+    #[test]
+    fn a_damaged_length_with_records_after_it_is_damage() {
+        let mut data = segment(10, &[put(1, 10)]);
+        let at = data.len();
+        data.extend_from_slice(&put(2, 10));
+        data.extend_from_slice(&put(3, 10));
+        // Job 2's length, the 4 bytes after its type and id.
+        data[at + 9..at + 13].copy_from_slice(&u32::MAX.to_le_bytes());
+        let found: Vec<_> = Scan::new(&data, 10).collect();
+        assert!(
+            matches!(found[1], Scanned::Damaged { at: a, error: WalError::Truncated, .. } if a == at),
+            "{found:?}"
+        );
+        assert_eq!(brief(&data, 10)[2], "r3");
+    }
+
+    #[test]
+    fn a_record_cut_short_at_the_end_is_unfinished_not_damage() {
+        for version in [10, WAL_VERSION_MAX] {
+            let last = put(2, version);
+            for keep in [1, 5, last.len() - 1] {
+                let mut data = segment(version, &[put(1, version)]);
+                data.extend_from_slice(&last[..keep]);
+                assert_eq!(
+                    brief(&data, version),
+                    ["R1".to_string(), format!("U{keep}")],
+                    "v{version}, {keep} bytes"
+                );
+            }
+        }
+    }
+
+    /// Zeros past the last record, as a file extended but not written can
+    /// hold after a crash, aren't a record cut short: replay calls them
+    /// damage too.
+    #[test]
+    fn bytes_at_the_end_that_are_no_record_are_damage() {
+        let mut data = segment(10, &[put(1, 10)]);
+        data.extend_from_slice(&[0; 40]);
+        assert_eq!(brief(&data, 10), ["R1", "X40"]);
+    }
+
+    #[test]
+    fn a_reserved_job_keeps_its_written_state() {
+        let mut job = Job::new(
+            1,
+            0,
+            Duration::ZERO,
+            Duration::from_secs(1),
+            b"x".to_vec(),
+            "t".to_string(),
+        );
+        job.state = JobState::Reserved;
+        let data = segment(10, &[serialize_full_job(&job, 10)]);
+        let Some(Scanned::Record {
+            record: WalRecord::FullJob(replayed),
+            written_state,
+            ..
+        }) = Scan::new(&data, 10).next()
+        else {
+            panic!()
+        };
+        // Replay puts it back; the record says reserved.
+        assert_eq!(replayed.state, JobState::Ready);
+        assert_eq!(written_state, Some(JobState::Reserved));
+    }
+
+    #[test]
+    fn headers() {
+        let data = segment(10, &[]);
+        assert!(matches!(
+            header(&data),
+            Header::Good {
+                version: 10,
+                generation: 0
+            }
+        ));
+        assert!(matches!(header(&data[..5]), Header::Short));
+        let mut newer = data.clone();
+        newer[4..8].copy_from_slice(&(WAL_VERSION_MAX + 1).to_le_bytes());
+        assert!(
+            matches!(header(&newer), Header::Newer { version } if version == WAL_VERSION_MAX + 1)
+        );
+        let mut bad = data.clone();
+        bad[0] = b'X';
+        assert!(matches!(header(&bad), Header::Bad(WalError::BadMagic)));
+    }
+
+    #[test]
+    fn a_bad_header_is_read_in_the_version_its_first_record_reads_in() {
+        for version in [10, WAL_VERSION_MAX] {
+            let mut data = segment(version, &[serialize_id_mark(5, version), put(6, version)]);
+            data[..4].copy_from_slice(b"XXXX");
+            assert_eq!(guess_version(&data), Some(version));
+        }
+        let mut nothing = segment(10, &[]);
+        nothing.extend_from_slice(&[0xEE; 30]);
+        assert_eq!(guess_version(&nothing), None);
+    }
+}

@@ -19,6 +19,11 @@ use crate::job::{BodyId, BodyRef, Bury, HeldUntil, Job, JobExt, JobState};
 use crate::progress::{Progress, percent};
 use crate::session::SessionId;
 
+pub(crate) mod scan;
+/// For other modules' tests that build segments.
+#[cfg(test)]
+pub(crate) use tests::serialize_record;
+
 // --- Constants ---
 
 const WAL_MAGIC: &[u8; 4] = b"TWAL";
@@ -1645,13 +1650,27 @@ pub fn estimate_full_job_size_raw(
 
 /// Deserialize a single record from `data`. Returns (record, bytes_consumed).
 pub fn deserialize_record(data: &[u8], version: u32) -> Result<(WalRecord, usize), WalError> {
+    let (record, len, _) = read_record(data, version)?;
+    Ok((record, len))
+}
+
+/// [`deserialize_record`], and a `FullJob`'s state as its record has it.
+/// The job it reads is ready to replay, which changes the state of one
+/// reserved outside a session to ready. For `tuber wal dump`.
+pub(crate) fn read_record(
+    data: &[u8],
+    version: u32,
+) -> Result<(WalRecord, usize, Option<JobState>), WalError> {
     if data.is_empty() {
         return Err(WalError::Truncated);
     }
 
     let record_type = data[0];
-    match record_type {
-        RECORD_TYPE_FULL_JOB => deserialize_full_job(data, version),
+    if record_type == RECORD_TYPE_FULL_JOB {
+        let (job, len, written) = deserialize_full_job(data, version)?;
+        return Ok((WalRecord::FullJob(job), len, Some(written)));
+    }
+    let (record, len) = match record_type {
         RECORD_TYPE_STATE_CHANGE => deserialize_state_change(data, version),
         RECORD_TYPE_TOMBSTONE if version >= WAL_VERSION_TOMBSTONES => {
             deserialize_tombstone(data, version)
@@ -1672,7 +1691,8 @@ pub fn deserialize_record(data: &[u8], version: u32) -> Result<(WalRecord, usize
             deserialize_setting(data, version)
         }
         _ => Err(WalError::UnknownRecordType(record_type)),
-    }
+    }?;
+    Ok((record, len, None))
 }
 
 /// Check a framed record's length and CRC. Returns its job-id field, its
@@ -1796,7 +1816,12 @@ fn deserialize_setting(data: &[u8], version: u32) -> Result<(WalRecord, usize), 
     Ok((WalRecord::Setting(setting), total_len))
 }
 
-fn deserialize_full_job(data: &[u8], version: u32) -> Result<(WalRecord, usize), WalError> {
+/// A `FullJob`'s job, ready to replay, its size, and its state as the record
+/// has it.
+fn deserialize_full_job(
+    data: &[u8],
+    version: u32,
+) -> Result<(Box<Job>, usize, JobState), WalError> {
     let (job_id, payload, total_len) = unframe_record(data, version)?;
     let mut r = PayloadReader::new(payload, version);
     let priority = r.u32()?;
@@ -2000,7 +2025,7 @@ fn deserialize_full_job(data: &[u8], version: u32) -> Result<(WalRecord, usize),
         && (reserve_ct, kick_ct) == (0, 0);
     job.state_since = if ready_since_put { job.created_at } else { now };
 
-    Ok((WalRecord::FullJob(Box::new(job)), total_len))
+    Ok((Box::new(job), total_len, state))
 }
 
 /// A session's ID, from an extension field.
@@ -8651,7 +8676,7 @@ mod tests {
     }
 
     /// `record` as the serializers write it.
-    fn serialize_record(record: &WalRecord, version: u32) -> Vec<u8> {
+    pub(crate) fn serialize_record(record: &WalRecord, version: u32) -> Vec<u8> {
         match record {
             WalRecord::FullJob(job) => serialize_full_job(job, version),
             WalRecord::StateChange(change) => serialize_state_change(change, version),

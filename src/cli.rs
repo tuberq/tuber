@@ -436,6 +436,9 @@ enum Commands {
     /// it would lose data, 3 if the check couldn't run.
     Check(crate::cmd_check::CheckArgs),
 
+    /// Read WAL segments
+    Wal(crate::cmd_wal::WalArgs),
+
     /// Worker mode - reserve and execute jobs as shell commands
     Work {
         /// Tube to watch
@@ -728,6 +731,9 @@ where
         }
         Commands::Check(args) => {
             std::process::exit(crate::cmd_check::run(args).await);
+        }
+        Commands::Wal(args) => {
+            std::process::exit(crate::cmd_wal::run(args));
         }
         Commands::Work {
             tube,
