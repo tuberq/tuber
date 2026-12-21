@@ -4576,6 +4576,110 @@ mod tests {
         }
     }
 
+    /// A FullJob whose frame and CRC are whole but whose fields end early
+    /// was miswritten or damaged, not cut off by a crash, so it's
+    /// `InvalidData`. `Truncated` would have a reader on the newest segment
+    /// take it for a tail the writer hasn't flushed yet, and stop there
+    /// without saying so.
+    #[test]
+    fn a_full_job_whose_fields_end_early_is_damage() {
+        let ttr = Duration::from_secs(60);
+        let mut job = Job::new(7, 1, Duration::ZERO, ttr, Vec::new(), "t".to_string());
+        external_body(&mut job);
+        // No extension fields, so every byte is a fixed field's.
+        let record = serialize_full_job(&job);
+        let (job_id, payload, _) = unframe_record(&record).unwrap();
+        let cut = |len: usize| {
+            let mut p = Payload::with_capacity(len);
+            p.0.extend_from_slice(&payload[..len]);
+            p.frame(RECORD_TYPE_FULL_JOB, job_id)
+        };
+        for len in 0..payload.len() {
+            assert!(
+                matches!(
+                    deserialize_record(&cut(len), WAL_VERSION),
+                    Err(WalError::InvalidData)
+                ),
+                "cut to {len} of {}",
+                payload.len()
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut segment = Vec::new();
+        write_header(&mut segment, 0).unwrap();
+        segment.extend_from_slice(&cut(payload.len() - 1));
+        fs::write(segment_path(dir.path(), 1), segment).unwrap();
+        let mut reader = WalReader::open(dir.path(), Position::ZERO).unwrap();
+        assert!(matches!(reader.next_record(), Err(WalError::InvalidData)));
+    }
+
+    /// A FullJob as v3 to v5 wrote it, built by hand: the fixed fields, then
+    /// `body`, with no body kind (v6) before it.
+    fn pre_v6_full_job(job_id: u64, body: &[u8]) -> Vec<u8> {
+        fn str16(payload: &mut Vec<u8>, s: &str) {
+            payload.extend_from_slice(&(s.len() as u16).to_le_bytes());
+            payload.extend_from_slice(s.as_bytes());
+        }
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&7u32.to_le_bytes()); // priority
+        payload.extend_from_slice(&0u64.to_le_bytes()); // delay
+        payload.extend_from_slice(&60_000_000_000u64.to_le_bytes()); // TTR
+        payload.extend_from_slice(&1_700_000_000u64.to_le_bytes()); // put at
+        payload.push(0); // ready
+        for count in 1..=5u32 {
+            payload.extend_from_slice(&count.to_le_bytes()); // reserves to kicks
+        }
+        str16(&mut payload, "tube");
+        str16(&mut payload, "idp");
+        payload.extend_from_slice(&600u32.to_le_bytes()); // its cooldown
+        str16(&mut payload, ""); // no grp:
+        str16(&mut payload, ""); // no aft:
+        str16(&mut payload, "con");
+        payload.extend_from_slice(&2u32.to_le_bytes()); // its limit
+        payload.extend_from_slice(body);
+
+        let mut record = vec![RECORD_TYPE_FULL_JOB];
+        record.extend_from_slice(&job_id.to_le_bytes());
+        record.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        record.extend_from_slice(&payload);
+        let crc = crc32fast::hash(&record);
+        record.extend_from_slice(&crc.to_le_bytes());
+        record
+    }
+
+    /// v3 and v4 kept a body inline as `len:u32 + bytes`, and v5 its TOAST
+    /// id, with no kind before either. No fixture has one.
+    #[test]
+    fn full_jobs_from_before_v6_are_read() {
+        let inline = [&5u32.to_le_bytes()[..], b"hello"].concat();
+        let toast = 9u64.to_le_bytes();
+        for (version, body) in [(3, &inline[..]), (4, &inline), (5, &toast)] {
+            let record = pre_v6_full_job(version.into(), body);
+            let (WalRecord::FullJob(job), consumed) = deserialize_record(&record, version).unwrap()
+            else {
+                panic!("v{version}: expected a FullJob");
+            };
+            assert_eq!(consumed, record.len());
+            assert_eq!(job.id, u64::from(version));
+            assert_eq!(job.priority, 7);
+            assert_eq!(job.ttr, Duration::from_secs(60));
+            assert_eq!(job.created_at_epoch, 1_700_000_000);
+            let counts = (job.reserve_ct, job.timeout_ct, job.release_ct);
+            assert_eq!((counts, job.bury_ct, job.kick_ct), ((1, 2, 3), 4, 5));
+            assert_eq!(&*job.tube_name, "tube");
+            let idp = ("idp".to_string(), HeldUntil::Deleted(600));
+            assert_eq!(job.idempotency_key(), Some(&idp));
+            assert_eq!((job.group(), job.after_group()), (None, None));
+            assert_eq!(job.concurrency_key(), Some(&("con".to_string(), 2)));
+            match (version, &job.body) {
+                (5, BodyRef::External(BodyId(9), None)) => {}
+                (3 | 4, body) if body.as_inline_bytes() == Some(b"hello") => {}
+                (_, body) => panic!("v{version}: {body:?}"),
+            }
+        }
+    }
+
     // --- Corruption / edge-case tests ---
 
     #[test]
@@ -5289,6 +5393,32 @@ mod tests {
                 deserialize_record(&record, 9),
                 Err(WalError::UnknownRecordType(RECORD_TYPE_SETTING))
             ));
+        }
+    }
+
+    /// A cleared setting is its kind, its key and a 0 flag, the bytes tuber
+    /// 0.35.0 wrote for each, which no fixture has. A kind this tuber
+    /// doesn't know is written as no kind.
+    #[test]
+    fn cleared_settings_are_the_bytes_a_release_wrote() {
+        let cleared_pause = StoredSetting::TubePause {
+            tube: "emails".into(),
+            pause: None,
+        };
+        for (setting, payload) in [
+            (
+                con_limit("shopify", None),
+                [&[1, 7, 0][..], b"shopify", &[0]].concat(),
+            ),
+            (
+                rate_interval("shopify", None),
+                [&[3, 7, 0][..], b"shopify", &[0]].concat(),
+            ),
+            (cleared_pause, [&[2, 6, 0][..], b"emails", &[0]].concat()),
+            (StoredSetting::Unknown, vec![0]),
+        ] {
+            let record = serialize_setting(&setting);
+            assert_eq!(unframe_record(&record).unwrap().1, payload, "{setting:?}");
         }
     }
 
