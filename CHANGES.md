@@ -1,6 +1,6 @@
 # Changes
 
-## Unreleased
+## v0.36.0
 
 **This release reads WAL v11, and still writes v10** ([#99](https://github.com/tuberq/tuber/issues/99)). v11 holds the same records in fewer bytes: its integers are varints, and a job's record leaves out what's 0 or missing. The records in tuber's test WALs take 61% less room in it. A later release will write it, and needs `--migrate-wal` to start on a v10 WAL, as for any new version. Reading it first means that release can be rolled back to this one, which starts on what it wrote. To try it now, start with `--wal-format 11` (env `TUBER_WAL_FORMAT`; hidden from `--help` until it's the default). On an existing WAL that needs `--migrate-wal`, and 0.35.0 can't then start on the directory; starting this release without the flag goes back to v10, keeping everything. Without the flag nothing changes, and going back to 0.35.0 from this one loses nothing. [More](docs/wal-format.md#v11-varints).
 
