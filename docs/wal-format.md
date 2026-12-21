@@ -183,23 +183,25 @@ trailer (the body always lived in TOAST). v6 introduces the discriminant
 so small bodies ride inside the WAL record itself, eliminating TOAST
 overhead and compaction contention for small-body workloads.
 
-### 0x02 — StateChange (v4+)
+### 0x02 — StateChange (v7+)
 
-Written on `reserve`, `delete`, `bury`, `release`, `kick`, a timeout, and
-a disconnect (v10+). Fixed-size payload (22 bytes in v4+; v3 was 21 bytes —
-see version history).
+Written on `reserve`, `delete`, `cancel`, `bury`, `release`, `kick`, a
+flush, a timeout, a disconnect (v10+), an `aft:` job its group lets go,
+and a duplicate `idp:` put that raises a job's priority, kicks it or adds
+it to a group. The payload is 30 fixed bytes, and from v10 extension
+fields can follow them.
 
 ```
-+------+----------+-------------+----------------------+-----+
-| 0x02 | job_id   | payload_len |       payload        | crc |
-|  1B  |   8B     |  4B (= 22) |        22B           | 4B  |
-+------+----------+-------------+----------------------+-----+
-                                 |                      |
-                                 v                      |
-                   +-------+-----+-----------+--------+----+
-                   | state | pri | delay_ns  | expiry | rsn |
-                   |  1B   | 4B  |    8B     |   8B   | 1B  |
-                   +-------+-----+-----------+--------+-----+
++------+----------+-------------+-------------------------------+-----+
+| 0x02 | job_id   | payload_len |            payload            | crc |
+|  1B  |   8B     | 4B (>= 30)  |    30B + extension fields     | 4B  |
++------+----------+-------------+-------------------------------+-----+
+                                 |
+                                 v
+      +-------+-----+----------+--------+-----+--------------+------------+
+      | state | pri | delay_ns | expiry | rsn | change_epoch | ext fields |
+      |  1B   | 4B  |    8B    |   8B   | 1B  |      8B      | 0+B (v10+) |
+      +-------+-----+----------+--------+-----+--------------+------------+
 ```
 
 | Offset* | Size | Field              | Notes                                   |
@@ -207,23 +209,43 @@ see version history).
 | 0       | 1    | state              | New state, or `0xFF` for deleted        |
 | 1       | 4    | new_priority       | Updated priority (u32)                  |
 | 5       | 8    | new_delay_nanos    | Updated delay in nanoseconds (u64)      |
-| 13      | 8    | expiry_epoch_secs  | Idempotency tombstone expiry (u64), 0 = none |
-| 21      | 1    | reason             | StateChangeReason (see below) — v4+ only |
+| 13      | 8    | expiry_epoch_secs  | Pre-v8 idempotency cooldown expiry on a delete (u64), 0 = none. Always 0 from v8 |
+| 21      | 1    | reason             | StateChangeReason (see below), v4+      |
+| 22      | 8    | change_epoch_secs  | UNIX second the change was written (u64), v7+ |
+| 30      | rest | extension fields   | v10+: see Extension fields below        |
 
 *Offsets relative to payload start.
 
-**Total record size: 39 bytes** (1 + 8 + 4 + 22 + 4)
+**Total record size: 47 bytes** (1 + 8 + 4 + 30 + 4), more with extension
+fields.
+
+Older payloads are shorter, and a reader tells them apart by length:
+
+| Payload     | Written by | Holds                                         |
+|-------------|------------|-----------------------------------------------|
+| 21 bytes    | v3         | offsets 0–20: no `reason`, no `change_epoch_secs` |
+| 22 bytes    | v4–v6      | offsets 0–21: no `change_epoch_secs`          |
+| 30 bytes    | v7+        | the fixed fields                              |
+| over 30     | v10+       | the fixed fields, then extension fields       |
+
+Any other length is damage, and so is a payload over 30 bytes in a segment
+older than v10.
 
 The `reason` byte was added in v4 so replay can reconstruct per-job
-counters (`reserve_ct`, `release_ct`, `bury_ct`, `kick_ct`, `timeout_ct`).
-v3 records replay with `reason = None` and don't increment counters.
+counters (`reserve_ct`, `release_ct`, `bury_ct`, `kick_ct`, `timeout_ct`,
+and `disconnect_ct` from v10). v3 records replay with `reason = None` and
+don't increment counters.
 
-v7 appended `change_epoch_secs` (u64) to the payload (30 bytes, record
-47 bytes): the wall-clock second the change was applied, so a delayed
-job replays with its remaining delay. From v8 a delete writes
-`expiry_epoch_secs = 0`; a cooldown gets a Tombstone record of its own.
-From v10 extension fields can follow; before it, a payload of any length
-but these three is damage.
+`change_epoch_secs` (v7) is the wall-clock second the change was written.
+Replay uses it to give a delayed job its remaining delay instead of the
+full one, to date when the job entered its state, and as the bury time of
+a job buried before v10, which has no `buried at` field. A record from
+before v7 reads it as 0: a delayed job gets its full delay again, and the
+job's time in its state starts from the replay.
+
+From v8 a delete writes `expiry_epoch_secs = 0`; a cooldown gets a
+Tombstone record of its own. Replay still honours the field in older
+records (see Idempotency Tombstones below).
 
 ### 0x03 — Tombstone (v8+)
 
