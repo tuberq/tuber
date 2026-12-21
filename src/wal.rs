@@ -188,37 +188,6 @@ fn u8_to_state(v: u8) -> Option<JobState> {
     }
 }
 
-// --- Serialization helpers ---
-
-fn write_option_string(buf: &mut Vec<u8>, s: Option<&str>) {
-    match s {
-        None => buf.extend_from_slice(&0u16.to_le_bytes()),
-        Some(s) => {
-            let bytes = s.as_bytes();
-            buf.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
-            buf.extend_from_slice(bytes);
-        }
-    }
-}
-
-fn read_option_string(data: &[u8], offset: &mut usize) -> Result<Option<String>, WalError> {
-    if *offset + 2 > data.len() {
-        return Err(WalError::Truncated);
-    }
-    let len = u16::from_le_bytes([data[*offset], data[*offset + 1]]) as usize;
-    *offset += 2;
-    if len == 0 {
-        return Ok(None);
-    }
-    if *offset + len > data.len() {
-        return Err(WalError::Truncated);
-    }
-    let s = String::from_utf8(data[*offset..*offset + len].to_vec())
-        .map_err(|_| WalError::InvalidData)?;
-    *offset += len;
-    Ok(Some(s))
-}
-
 // --- Error type ---
 
 #[derive(Debug)]
@@ -892,108 +861,86 @@ pub fn serialize_full_job(job: &Job) -> Vec<u8> {
     // What a lost or buried job adds (`bury` and so on) isn't counted:
     // it's rewritten seldom, and the buffer grows.
     let mut p = Payload::with_capacity(estimate_full_job_size(job) - Payload::HEADER - 4);
-    let payload = &mut p.0;
+    p.u32(job.priority);
+    p.u64(nanos(job.delay));
+    p.u64(nanos(job.ttr));
+    p.u64(job.created_at_epoch);
+    p.u8(state_to_u8(job.state));
+    for count in [
+        job.reserve_ct,
+        job.timeout_ct,
+        job.release_ct,
+        job.bury_ct,
+        job.kick_ct,
+    ] {
+        p.u32(count);
+    }
+    p.str16(&job.tube_name);
+    // The `idp:` key and how long it's held after a delete, the groups, and
+    // the `con:` key and its limit.
+    p.opt_str16(job.idempotency_key().map(|(k, _)| k.as_str()));
+    p.u32(job.idempotency_key().map_or(0, |(_, until)| until.cooldown()));
+    p.opt_str16(job.group().map(String::as_str));
+    p.opt_str16(job.after_group());
+    p.opt_str16(job.concurrency_key().map(|(k, _)| k.as_str()));
+    p.u32(job.concurrency_key().map_or(0, |(_, l)| *l));
 
-    // priority, delay_nanos, ttr_nanos, created_at_epoch_secs
-    payload.extend_from_slice(&job.priority.to_le_bytes());
-    payload.extend_from_slice(&job.delay.as_nanos().min(u64::MAX as u128).to_le_bytes()[..8]);
-    payload.extend_from_slice(&job.ttr.as_nanos().min(u64::MAX as u128).to_le_bytes()[..8]);
-    payload.extend_from_slice(&job.created_at_epoch.to_le_bytes());
-
-    // state
-    payload.push(state_to_u8(job.state));
-
-    // counters
-    payload.extend_from_slice(&job.reserve_ct.to_le_bytes());
-    payload.extend_from_slice(&job.timeout_ct.to_le_bytes());
-    payload.extend_from_slice(&job.release_ct.to_le_bytes());
-    payload.extend_from_slice(&job.bury_ct.to_le_bytes());
-    payload.extend_from_slice(&job.kick_ct.to_le_bytes());
-
-    // tube_name
-    let tn = job.tube_name.as_bytes();
-    payload.extend_from_slice(&(tn.len() as u16).to_le_bytes());
-    payload.extend_from_slice(tn);
-
-    // extension fields (grouped: key + its associated value)
-    // idempotency_key + ttl
-    write_option_string(payload, job.idempotency_key().map(|(k, _)| k.as_str()));
-    payload.extend_from_slice(
-        &job.idempotency_key()
-            .map_or(0u32, |(_, until)| until.cooldown())
-            .to_le_bytes(),
-    );
-
-    // group, after_group
-    write_option_string(payload, job.group().map(String::as_str));
-    write_option_string(payload, job.after_group());
-
-    // concurrency_key + limit
-    write_option_string(payload, job.concurrency_key().map(|(k, _)| k.as_str()));
-    payload.extend_from_slice(
-        &job.concurrency_key()
-            .map_or(0u32, |(_, l)| *l)
-            .to_le_bytes(),
-    );
-
-    // body — v6: `body_kind` discriminant + variant payload.
-    //   inline       → kind=0x00, then `body_len (u32 LE)` then `len` bytes.
-    //   external     → kind=0x01, then `body_id (u64 LE)`.
-    //   external+crc → kind=0x02, then `body_id (u64 LE)`, `crc32 (u32 LE)` (v9).
-    if let Some(bytes) = job.body.as_inline_bytes() {
-        payload.push(BODY_KIND_INLINE);
-        payload.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-        payload.extend_from_slice(bytes);
-    } else {
-        let BodyRef::External(id, crc) = &job.body else {
-            unreachable!("as_inline_bytes returned None ⇒ External");
-        };
-        match crc {
-            Some(crc) => {
-                payload.push(BODY_KIND_EXTERNAL_CRC);
-                payload.extend_from_slice(&id.0.to_le_bytes());
-                payload.extend_from_slice(&crc.to_le_bytes());
-            }
-            None => {
-                payload.push(BODY_KIND_EXTERNAL);
-                payload.extend_from_slice(&id.0.to_le_bytes());
-            }
+    // The body (v6): a kind, then inline bytes, or a TOAST body's id and
+    // (v9) its CRC.
+    match (&job.body, job.body.as_inline_bytes()) {
+        (_, Some(bytes)) => {
+            p.u8(BODY_KIND_INLINE);
+            p.bytes(bytes);
         }
+        (BodyRef::External(id, Some(crc)), _) => {
+            p.u8(BODY_KIND_EXTERNAL_CRC);
+            p.u64(id.0);
+            p.crc32(*crc);
+        }
+        (BodyRef::External(id, None), _) => {
+            p.u8(BODY_KIND_EXTERNAL);
+            p.u64(id.0);
+        }
+        _ => unreachable!("as_inline_bytes returned None ⇒ External"),
     }
 
-    // extension fields (v10)
+    // Extension fields (v10)
     if let Some(key) = job.rate_key() {
-        p.ext_field(EXT_RATE_KEY, key.as_bytes());
+        p.ext(EXT_RATE_KEY, |p| p.raw(key.as_bytes()));
     }
     if let Some(bury) = &job.bury {
-        p.ext_field(EXT_BURIED_AT, &bury.at.to_le_bytes());
+        p.ext(EXT_BURIED_AT, |p| p.u64(bury.at));
         if let Some(reason) = &bury.reason {
-            p.ext_field(EXT_BURY_REASON, reason.as_bytes());
+            p.ext(EXT_BURY_REASON, |p| p.raw(reason.as_bytes()));
         }
     }
     if job.disconnect_ct != 0 {
-        p.ext_field(EXT_DISCONNECTS, &job.disconnect_ct.to_le_bytes());
+        p.ext(EXT_DISCONNECTS, |p| p.u32(job.disconnect_ct));
     }
     if job.loss_streak != 0 {
-        p.ext_field(EXT_LOSS_STREAK, &job.loss_streak.to_le_bytes());
+        p.ext(EXT_LOSS_STREAK, |p| p.u32(job.loss_streak));
     }
     if job.state == JobState::Reserved
         && let Some(session) = &job.session
     {
-        p.ext_field(EXT_SESSION, session.as_bytes());
+        p.ext(EXT_SESSION, |p| p.raw(session.as_bytes()));
     }
     for group in job.joined_groups() {
-        p.ext_field(EXT_JOINED_GROUP, group.as_bytes());
+        p.ext(EXT_JOINED_GROUP, |p| p.raw(group.as_bytes()));
     }
     if let Some((_, HeldUntil::Reserved)) = job.idempotency_key() {
-        p.ext_field(EXT_IDP_UNTIL_RESERVED, &[]);
+        p.ext(EXT_IDP_UNTIL_RESERVED, |_| {});
     }
     if job.releases_since_kick != unsaid_releases_since_kick(job.release_ct, job.kick_ct) {
-        let count = job.releases_since_kick.to_le_bytes();
-        p.ext_field(EXT_RELEASES_SINCE_KICK, &count);
+        p.ext(EXT_RELEASES_SINCE_KICK, |p| p.u32(job.releases_since_kick));
     }
 
     p.frame(RECORD_TYPE_FULL_JOB, job.id)
+}
+
+/// A duration in nanoseconds, as a `u64` holds it: up to 584 years.
+fn nanos(d: Duration) -> u64 {
+    d.as_nanos().min(u64::MAX.into()) as u64
 }
 
 /// What a FullJob without the field has for `Job::releases_since_kick`: every
@@ -1008,27 +955,23 @@ pub fn serialize_state_change(change: &StateChange) -> Vec<u8> {
     // payload (v7): state + priority + delay_nanos + expiry_epoch_secs + reason
     //             + change_epoch_secs, then extension fields (v10)
     let mut p = Payload::with_capacity(STATE_CHANGE_PAYLOAD_LEN as usize);
-    let state_byte = match change.new_state {
-        Some(s) => state_to_u8(s),
-        None => STATE_DELETED,
-    };
-    p.0.push(state_byte);
-    p.0.extend_from_slice(&change.new_priority.to_le_bytes());
-    p.0.extend_from_slice(&change.new_delay_nanos.to_le_bytes());
-    p.0.extend_from_slice(&change.expiry_epoch_secs.to_le_bytes());
-    p.0.push(reason_to_u8(change.reason));
-    p.0.extend_from_slice(&change.change_epoch_secs.to_le_bytes());
+    p.u8(change.new_state.map_or(STATE_DELETED, state_to_u8));
+    p.u32(change.new_priority);
+    p.u64(change.new_delay_nanos);
+    p.u64(change.expiry_epoch_secs);
+    p.u8(reason_to_u8(change.reason));
+    p.u64(change.change_epoch_secs);
     if change.buried_at != 0 {
-        p.ext_field(STATE_CHANGE_EXT_BURIED_AT, &change.buried_at.to_le_bytes());
+        p.ext(STATE_CHANGE_EXT_BURIED_AT, |p| p.u64(change.buried_at));
     }
     if let Some(reason) = &change.bury_reason {
-        p.ext_field(STATE_CHANGE_EXT_BURY_REASON, reason.as_bytes());
+        p.ext(STATE_CHANGE_EXT_BURY_REASON, |p| p.raw(reason.as_bytes()));
     }
     if let Some(session) = &change.session {
-        p.ext_field(STATE_CHANGE_EXT_SESSION, session.as_bytes());
+        p.ext(STATE_CHANGE_EXT_SESSION, |p| p.raw(session.as_bytes()));
     }
     if let Some(group) = &change.joined_group {
-        p.ext_field(STATE_CHANGE_EXT_JOINED_GROUP, group.as_bytes());
+        p.ext(STATE_CHANGE_EXT_JOINED_GROUP, |p| p.raw(group.as_bytes()));
     }
     p.frame(RECORD_TYPE_STATE_CHANGE, change.job_id)
 }
@@ -1036,7 +979,7 @@ pub fn serialize_state_change(change: &StateChange) -> Vec<u8> {
 /// A v8 tombstone record. `expires_epoch_secs == 0` clears the cooldown.
 pub fn serialize_tombstone(job_id: u64, tube: &str, key: &str, expires_epoch_secs: u64) -> Vec<u8> {
     let mut p = Payload::with_capacity(8 + 2 + tube.len() + 2 + key.len());
-    p.0.extend_from_slice(&expires_epoch_secs.to_le_bytes());
+    p.u64(expires_epoch_secs);
     p.str16(tube);
     p.str16(key);
     p.frame(RECORD_TYPE_TOMBSTONE, job_id)
@@ -1051,7 +994,7 @@ pub fn serialize_id_mark(high_water: u64) -> Vec<u8> {
 /// offset as its payload.
 pub fn serialize_toast_mark(point: DurablePoint) -> Vec<u8> {
     let mut p = Payload::with_capacity(8);
-    p.0.extend_from_slice(&point.offset.to_le_bytes());
+    p.u64(point.offset);
     p.frame(RECORD_TYPE_TOAST_MARK, point.seq)
 }
 
@@ -1059,7 +1002,7 @@ pub fn serialize_toast_mark(point: DurablePoint) -> Vec<u8> {
 pub fn serialize_schedule_set<B: AsRef<[u8]>>(owner: &str, entries: &[ScheduleRecord<B>]) -> Vec<u8> {
     let mut p = Payload::with_capacity(schedule_set_size(owner, entries));
     p.bytes(owner.as_bytes());
-    p.0.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    p.u32(entries.len() as u32);
     for e in entries {
         p.bytes(e.line.as_bytes());
         p.bytes(e.body.as_ref());
@@ -1099,30 +1042,26 @@ pub fn serialize_setting(setting: &StoredSetting) -> Vec<u8> {
     let mut p = Payload::with_capacity(0);
     match setting {
         StoredSetting::ConLimit { key, limit } => {
-            p.0.push(SETTING_CON_LIMIT);
+            p.u8(SETTING_CON_LIMIT);
             p.str16(key);
-            p.opt(*limit, |p, limit| {
-                p.0.extend_from_slice(&limit.to_le_bytes())
-            });
+            p.opt(*limit, Payload::u32);
         }
         StoredSetting::RateInterval { key, interval } => {
-            p.0.push(SETTING_RATE_INTERVAL);
+            p.u8(SETTING_RATE_INTERVAL);
             p.str16(key);
             // At most a day.
-            p.opt(*interval, |p, interval| {
-                p.0.extend_from_slice(&(interval.as_millis() as u32).to_le_bytes());
-            });
+            p.opt(*interval, |p, interval| p.u32(interval.as_millis() as u32));
         }
         StoredSetting::TubePause { tube, pause } => {
-            p.0.push(SETTING_TUBE_PAUSE);
+            p.u8(SETTING_TUBE_PAUSE);
             p.str16(tube);
             p.opt(*pause, |p, pause| {
                 // A pause is set in whole seconds, as a u32.
-                p.0.extend_from_slice(&(pause.length.as_secs() as u32).to_le_bytes());
+                p.u32(pause.length.as_secs() as u32);
                 p.time(pause.ends_at);
             });
         }
-        StoredSetting::Unknown => p.0.push(SETTING_UNKNOWN),
+        StoredSetting::Unknown => p.u8(SETTING_UNKNOWN),
     }
     p.frame(RECORD_TYPE_SETTING, 0)
 }
@@ -1130,9 +1069,13 @@ pub fn serialize_setting(setting: &StoredSetting) -> Vec<u8> {
 /// Builds a record: type(1) + job_id(8) + payload_len(4) + payload +
 /// crc(4), the CRC covering everything before it. The payload is written
 /// after room for the header [`Payload::frame`] fills in, so it is copied
-/// once. Little-endian; bytes are `len:u32 + bytes` (`len:u16` for
-/// [`Payload::str16`]), a time `seconds:i64 nanos:i32`, an optional time a
-/// flag byte and then the time if the flag is 1.
+/// once.
+///
+/// Every field of every record is written by one of its methods, and read
+/// by [`PayloadReader`]'s of the same name, so how a field is encoded is
+/// decided here and nowhere else. Little-endian; bytes are `len:u32 + bytes`
+/// (`len:u16` for [`Payload::str16`]), a time `seconds:i64 nanos:i32`, an
+/// optional value a flag byte and then the value if the flag is 1.
 struct Payload(Vec<u8>);
 
 impl Payload {
@@ -1157,27 +1100,70 @@ impl Payload {
         self.0
     }
 
-    fn bytes(&mut self, b: &[u8]) {
-        self.0.extend_from_slice(&(b.len() as u32).to_le_bytes());
+    fn u8(&mut self, v: u8) {
+        self.0.push(v);
+    }
+
+    fn u16(&mut self, v: u16) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn u32(&mut self, v: u32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn u64(&mut self, v: u64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn i32(&mut self, v: i32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn i64(&mut self, v: i64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+
+    /// A CRC32, which is the same size whatever its value.
+    fn crc32(&mut self, crc: u32) {
+        self.0.extend_from_slice(&crc.to_le_bytes());
+    }
+
+    /// Bytes with no length, for the end of an extension field, whose own
+    /// length bounds them.
+    fn raw(&mut self, b: &[u8]) {
         self.0.extend_from_slice(b);
     }
 
-    fn str16(&mut self, s: &str) {
-        self.0.extend_from_slice(&(s.len() as u16).to_le_bytes());
-        self.0.extend_from_slice(s.as_bytes());
+    fn bytes(&mut self, b: &[u8]) {
+        self.u32(b.len() as u32);
+        self.raw(b);
     }
 
-    /// One of the extension fields (v10) a payload ends in.
-    fn ext_field(&mut self, id: u8, value: &[u8]) {
-        self.0.push(id);
-        self.0
-            .extend_from_slice(&(value.len() as u16).to_le_bytes());
-        self.0.extend_from_slice(value);
+    fn str16(&mut self, s: &str) {
+        self.u16(s.len() as u16);
+        self.raw(s.as_bytes());
+    }
+
+    /// A string, or none as an empty one.
+    fn opt_str16(&mut self, s: Option<&str>) {
+        self.str16(s.unwrap_or(""));
+    }
+
+    /// One of the extension fields (v10) a payload ends in: its id, the
+    /// length of its value, and the value as `value` writes it.
+    fn ext(&mut self, id: u8, value: impl FnOnce(&mut Self)) {
+        self.u8(id);
+        let at = self.0.len();
+        self.u16(0);
+        value(self);
+        let len = (self.0.len() - at - 2) as u16;
+        self.0[at..at + 2].copy_from_slice(&len.to_le_bytes());
     }
 
     fn time(&mut self, t: Timestamp) {
-        self.0.extend_from_slice(&t.as_second().to_le_bytes());
-        self.0.extend_from_slice(&t.subsec_nanosecond().to_le_bytes());
+        self.i64(t.as_second());
+        self.i32(t.subsec_nanosecond());
     }
 
     fn opt_time(&mut self, t: Option<Timestamp>) {
@@ -1187,14 +1173,14 @@ impl Payload {
     /// A flag byte, 1 if there's a value, and then the value as `write` writes
     /// it.
     fn opt<T>(&mut self, value: Option<T>, write: impl FnOnce(&mut Self, T)) {
-        self.0.push(value.is_some().into());
+        self.u8(value.is_some().into());
         if let Some(value) = value {
             write(self, value);
         }
     }
 }
 
-/// Reads a payload [`Payload`] built.
+/// Reads a payload [`Payload`] built, a method for each of its own.
 struct PayloadReader<'a>(&'a [u8]);
 
 impl<'a> PayloadReader<'a> {
@@ -1207,25 +1193,46 @@ impl<'a> PayloadReader<'a> {
         Ok(head)
     }
 
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], WalError> {
+        Ok(self.take(N)?.try_into().unwrap())
+    }
+
     fn u8(&mut self) -> Result<u8, WalError> {
         Ok(self.take(1)?[0])
     }
 
     fn u16(&mut self) -> Result<u16, WalError> {
-        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+        self.array().map(u16::from_le_bytes)
     }
 
     fn u32(&mut self) -> Result<u32, WalError> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+        self.array().map(u32::from_le_bytes)
     }
 
     fn u64(&mut self) -> Result<u64, WalError> {
-        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+        self.array().map(u64::from_le_bytes)
     }
 
-    fn str16(&mut self) -> Result<String, WalError> {
-        let len = self.u16()?;
-        String::from_utf8(self.take(len as usize)?.to_vec()).map_err(|_| WalError::InvalidData)
+    fn i32(&mut self) -> Result<i32, WalError> {
+        self.array().map(i32::from_le_bytes)
+    }
+
+    fn i64(&mut self) -> Result<i64, WalError> {
+        self.array().map(i64::from_le_bytes)
+    }
+
+    fn crc32(&mut self) -> Result<u32, WalError> {
+        self.array().map(u32::from_le_bytes)
+    }
+
+    /// The rest of the payload: an extension field's value.
+    fn raw(self) -> &'a [u8] {
+        self.0
+    }
+
+    /// The rest of the payload, as text.
+    fn text(self) -> Result<&'a str, WalError> {
+        std::str::from_utf8(self.raw()).map_err(|_| WalError::InvalidData)
     }
 
     fn bytes(&mut self) -> Result<&'a [u8], WalError> {
@@ -1234,12 +1241,22 @@ impl<'a> PayloadReader<'a> {
     }
 
     fn string(&mut self) -> Result<String, WalError> {
-        String::from_utf8(self.bytes()?.to_vec()).map_err(|_| WalError::InvalidData)
+        Ok(PayloadReader(self.bytes()?).text()?.to_owned())
+    }
+
+    fn str16(&mut self) -> Result<String, WalError> {
+        let len = self.u16()? as usize;
+        Ok(PayloadReader(self.take(len)?).text()?.to_owned())
+    }
+
+    /// A string, or none if it's empty.
+    fn opt_str16(&mut self) -> Result<Option<String>, WalError> {
+        Ok(Some(self.str16()?).filter(|s| !s.is_empty()))
     }
 
     fn time(&mut self) -> Result<Timestamp, WalError> {
-        let secs = i64::from_le_bytes(self.take(8)?.try_into().unwrap());
-        let nanos = i32::from_le_bytes(self.take(4)?.try_into().unwrap());
+        let secs = self.i64()?;
+        let nanos = self.i32()?;
         Timestamp::new(secs, nanos).map_err(|_| WalError::InvalidData)
     }
 
@@ -1260,14 +1277,26 @@ impl<'a> PayloadReader<'a> {
     }
 
     /// The next of the extension fields (v10) a payload ends in, as its id
-    /// and value: `id u8 + len u16 + bytes`. `None` at the payload's end.
-    fn ext_field(&mut self) -> Result<Option<(u8, &'a [u8])>, WalError> {
+    /// and a reader of its value: `id u8 + len u16 + bytes`. `None` at the
+    /// payload's end.
+    fn ext_field(&mut self) -> Result<Option<(u8, PayloadReader<'a>)>, WalError> {
         if self.0.is_empty() {
             return Ok(None);
         }
         let id = self.u8()?;
         let len = self.u16()?;
-        Ok(Some((id, self.take(len as usize)?)))
+        Ok(Some((id, PayloadReader(self.take(len as usize)?))))
+    }
+
+    /// The one value `read` takes, which must be all there is: an extension
+    /// field's.
+    fn all<T>(
+        mut self,
+        read: impl FnOnce(&mut Self) -> Result<T, WalError>,
+    ) -> Result<T, WalError> {
+        let value = read(&mut self)?;
+        self.finish()?;
+        Ok(value)
     }
 
     /// The payload must be used up: anything left over is damage.
@@ -1407,7 +1436,7 @@ fn deserialize_id_mark(data: &[u8]) -> Result<(WalRecord, usize), WalError> {
 
 fn deserialize_toast_mark(data: &[u8]) -> Result<(WalRecord, usize), WalError> {
     let (seq, payload, total_len) = unframe_record(data)?;
-    let offset = u64::from_le_bytes(payload.try_into().map_err(|_| WalError::InvalidData)?);
+    let offset = PayloadReader(payload).all(PayloadReader::u64)?;
     Ok((
         WalRecord::ToastMark(DurablePoint { seq, offset }),
         total_len,
@@ -1478,90 +1507,28 @@ fn deserialize_setting(data: &[u8]) -> Result<(WalRecord, usize), WalError> {
 
 fn deserialize_full_job(data: &[u8], version: u32) -> Result<(WalRecord, usize), WalError> {
     let (job_id, payload, total_len) = unframe_record(data)?;
-    let mut off = 0;
+    let mut r = PayloadReader(payload);
+    let priority = r.u32()?;
+    let delay_nanos = r.u64()?;
+    let ttr_nanos = r.u64()?;
+    let created_at_epoch = r.u64()?;
+    let state = u8_to_state(r.u8()?).ok_or(WalError::InvalidData)?;
+    let reserve_ct = r.u32()?;
+    let timeout_ct = r.u32()?;
+    let release_ct = r.u32()?;
+    let bury_ct = r.u32()?;
+    let kick_ct = r.u32()?;
+    let tube_name = r.str16()?;
 
-    macro_rules! read_u32 {
-        () => {{
-            if off + 4 > payload.len() {
-                return Err(WalError::Truncated);
-            }
-            let v = u32::from_le_bytes(
-                payload[off..off + 4]
-                    .try_into()
-                    .map_err(|_| WalError::Truncated)?,
-            );
-            off += 4;
-            v
-        }};
-    }
-    macro_rules! read_u64 {
-        () => {{
-            if off + 8 > payload.len() {
-                return Err(WalError::Truncated);
-            }
-            let v = u64::from_le_bytes(
-                payload[off..off + 8]
-                    .try_into()
-                    .map_err(|_| WalError::Truncated)?,
-            );
-            off += 8;
-            v
-        }};
-    }
-    macro_rules! read_u16 {
-        () => {{
-            if off + 2 > payload.len() {
-                return Err(WalError::Truncated);
-            }
-            let v = u16::from_le_bytes(
-                payload[off..off + 2]
-                    .try_into()
-                    .map_err(|_| WalError::Truncated)?,
-            );
-            off += 2;
-            v
-        }};
-    }
-
-    let priority = read_u32!();
-    let delay_nanos = read_u64!();
-    let ttr_nanos = read_u64!();
-    let created_at_epoch = read_u64!();
-
-    if off >= payload.len() {
-        return Err(WalError::Truncated);
-    }
-    let state_byte = payload[off];
-    off += 1;
-    let state = u8_to_state(state_byte).ok_or(WalError::InvalidData)?;
-
-    let reserve_ct = read_u32!();
-    let timeout_ct = read_u32!();
-    let release_ct = read_u32!();
-    let bury_ct = read_u32!();
-    let kick_ct = read_u32!();
-
-    let tube_name_len = read_u16!() as usize;
-    if off + tube_name_len > payload.len() {
-        return Err(WalError::Truncated);
-    }
-    let tube_name = String::from_utf8(payload[off..off + tube_name_len].to_vec())
-        .map_err(|_| WalError::InvalidData)?;
-    off += tube_name_len;
-
-    // Extension fields (grouped: key + associated value)
-    // idempotency_key + ttl
-    let idempotency_key_str = read_option_string(payload, &mut off)?;
-    let idempotency_ttl = read_u32!();
+    // The `idp:` key and how long it's held after a delete, the groups, and
+    // the `con:` key and its limit.
+    let idempotency_key_str = r.opt_str16()?;
+    let idempotency_ttl = r.u32()?;
     let mut idempotency_key = idempotency_key_str.map(|k| (k, HeldUntil::Deleted(idempotency_ttl)));
-
-    // group, after_group
-    let group = read_option_string(payload, &mut off)?;
-    let after_group = read_option_string(payload, &mut off)?;
-
-    // concurrency_key + limit
-    let concurrency_key_str = read_option_string(payload, &mut off)?;
-    let concurrency_limit = read_u32!();
+    let group = r.opt_str16()?;
+    let after_group = r.opt_str16()?;
+    let concurrency_key_str = r.opt_str16()?;
+    let concurrency_limit = r.u32()?;
     let concurrency_key = concurrency_key_str.map(|k| (k, concurrency_limit.max(1)));
 
     // body — v6 records carry a body_kind discriminant + variant payload.
@@ -1569,43 +1536,19 @@ fn deserialize_full_job(data: &[u8], version: u32) -> Result<(WalRecord, usize),
     // raw inline bytes that the legacy migration step promotes into the
     // appropriate tier.
     let body_ref = if version >= 6 {
-        if off >= payload.len() {
-            return Err(WalError::Truncated);
-        }
-        let kind = payload[off];
-        off += 1;
-        match kind {
-            BODY_KIND_INLINE => {
-                let body_len = read_u32!() as usize;
-                if off + body_len > payload.len() {
-                    return Err(WalError::Truncated);
-                }
-                let body = payload[off..off + body_len].to_vec();
-                off += body_len;
-                BodyRef::new_inline(body)
-            }
-            BODY_KIND_EXTERNAL => {
-                let body_id = read_u64!();
-                BodyRef::External(crate::job::BodyId(body_id), None)
-            }
+        match r.u8()? {
+            BODY_KIND_INLINE => BodyRef::new_inline(r.bytes()?.to_vec()),
+            BODY_KIND_EXTERNAL => BodyRef::External(BodyId(r.u64()?), None),
             BODY_KIND_EXTERNAL_CRC if version >= WAL_VERSION_TOAST_MARKS => {
-                let body_id = read_u64!();
-                let crc = read_u32!();
-                BodyRef::External(crate::job::BodyId(body_id), Some(crc))
+                let body_id = r.u64()?;
+                BodyRef::External(BodyId(body_id), Some(r.crc32()?))
             }
             _ => return Err(WalError::InvalidData),
         }
     } else if version == 5 {
-        let body_id = read_u64!();
-        BodyRef::External(crate::job::BodyId(body_id), None)
+        BodyRef::External(BodyId(r.u64()?), None)
     } else {
-        let body_len = read_u32!() as usize;
-        if off + body_len > payload.len() {
-            return Err(WalError::Truncated);
-        }
-        let body = payload[off..off + body_len].to_vec();
-        off += body_len;
-        BodyRef::new_inline(body)
+        BodyRef::new_inline(r.bytes()?.to_vec())
     };
 
     // Extension fields (v10). One it doesn't know is skipped, but one that
@@ -1620,16 +1563,15 @@ fn deserialize_full_job(data: &[u8], version: u32) -> Result<(WalRecord, usize),
     let mut session = None;
     let mut joined: Vec<&str> = Vec::new();
     if version >= WAL_VERSION_EXT_FIELDS {
-        let mut ext = PayloadReader(&payload[off..]);
-        while let Some((id, value)) = ext.ext_field()? {
+        while let Some((id, value)) = r.ext_field()? {
             match id {
-                EXT_RATE_KEY => rate_key = Some(ext_str(value)?),
-                EXT_BURY_REASON => bury_reason = Some(ext_str(value)?),
-                EXT_BURIED_AT => buried_at = u64::from_le_bytes(ext_bytes(value)?),
-                EXT_DISCONNECTS => disconnect_ct = u32::from_le_bytes(ext_bytes(value)?),
-                EXT_LOSS_STREAK => loss_streak = u32::from_le_bytes(ext_bytes(value)?),
+                EXT_RATE_KEY => rate_key = Some(value.text()?.into()),
+                EXT_BURY_REASON => bury_reason = Some(value.text()?.into()),
+                EXT_BURIED_AT => buried_at = value.all(PayloadReader::u64)?,
+                EXT_DISCONNECTS => disconnect_ct = value.all(PayloadReader::u32)?,
+                EXT_LOSS_STREAK => loss_streak = value.all(PayloadReader::u32)?,
                 EXT_RELEASES_SINCE_KICK => {
-                    releases_since_kick = u32::from_le_bytes(ext_bytes(value)?);
+                    releases_since_kick = value.all(PayloadReader::u32)?;
                 }
                 EXT_SESSION => session = Some(ext_session(value)?),
                 EXT_IDP_UNTIL_RESERVED => {
@@ -1637,9 +1579,7 @@ fn deserialize_full_job(data: &[u8], version: u32) -> Result<(WalRecord, usize),
                         *until = HeldUntil::Reserved;
                     }
                 }
-                EXT_JOINED_GROUP => {
-                    joined.push(std::str::from_utf8(value).map_err(|_| WalError::InvalidData)?);
-                }
+                EXT_JOINED_GROUP => joined.push(value.text()?),
                 _ => {}
             }
         }
@@ -1734,19 +1674,9 @@ fn deserialize_full_job(data: &[u8], version: u32) -> Result<(WalRecord, usize),
     Ok((WalRecord::FullJob(Box::new(job)), total_len))
 }
 
-/// The value of an extension field that's always `N` bytes.
-fn ext_bytes<const N: usize>(value: &[u8]) -> Result<[u8; N], WalError> {
-    value.try_into().map_err(|_| WalError::InvalidData)
-}
-
-fn ext_str(value: &[u8]) -> Result<Box<str>, WalError> {
-    let text = std::str::from_utf8(value).map_err(|_| WalError::InvalidData)?;
-    Ok(text.into())
-}
-
 /// A session's ID, from an extension field.
-fn ext_session(value: &[u8]) -> Result<SessionId, WalError> {
-    SessionId::new(value).ok_or(WalError::InvalidData)
+fn ext_session(value: PayloadReader) -> Result<SessionId, WalError> {
+    SessionId::new(value.raw()).ok_or(WalError::InvalidData)
 }
 
 fn deserialize_state_change(data: &[u8], version: u32) -> Result<(WalRecord, usize), WalError> {
@@ -1790,10 +1720,10 @@ fn deserialize_state_change(data: &[u8], version: u32) -> Result<(WalRecord, usi
     let mut joined_group = None;
     while let Some((id, value)) = r.ext_field()? {
         match id {
-            STATE_CHANGE_EXT_BURIED_AT => buried_at = u64::from_le_bytes(ext_bytes(value)?),
-            STATE_CHANGE_EXT_BURY_REASON => bury_reason = Some(ext_str(value)?),
+            STATE_CHANGE_EXT_BURIED_AT => buried_at = value.all(PayloadReader::u64)?,
+            STATE_CHANGE_EXT_BURY_REASON => bury_reason = Some(value.text()?.into()),
             STATE_CHANGE_EXT_SESSION => session = Some(ext_session(value)?),
-            STATE_CHANGE_EXT_JOINED_GROUP => joined_group = Some(ext_str(value)?),
+            STATE_CHANGE_EXT_JOINED_GROUP => joined_group = Some(value.text()?.into()),
             // As in a `FullJob`, one it doesn't know is skipped.
             _ => {}
         }
@@ -4424,27 +4354,18 @@ mod tests {
 
     #[test]
     fn test_option_string_encoding() {
-        let mut buf = Vec::new();
-
-        // None
-        write_option_string(&mut buf, None);
-        let mut off = 0;
-        assert_eq!(read_option_string(&buf, &mut off).unwrap(), None);
-
-        // Some("")
-        buf.clear();
-        write_option_string(&mut buf, Some(""));
-        off = 0;
-        assert_eq!(read_option_string(&buf, &mut off).unwrap(), None); // empty = len 0 = None
-
-        // Some("abc")
-        buf.clear();
-        write_option_string(&mut buf, Some("abc"));
-        off = 0;
-        assert_eq!(
-            read_option_string(&buf, &mut off).unwrap(),
-            Some("abc".to_string())
-        );
+        for (s, bytes, back) in [
+            (None, &[0, 0][..], None),
+            (Some(""), &[0, 0], None), // empty = len 0 = None
+            (Some("abc"), &[3, 0, b'a', b'b', b'c'], Some("abc")),
+        ] {
+            let mut p = Payload(Vec::new());
+            p.opt_str16(s);
+            assert_eq!(p.0, bytes);
+            let mut r = PayloadReader(&p.0);
+            assert_eq!(r.opt_str16().unwrap().as_deref(), back);
+            r.finish().unwrap();
+        }
     }
 
     #[test]
