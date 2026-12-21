@@ -5423,6 +5423,8 @@ struct StateConfig<'a> {
     migrate_wal: bool,
     wal_skip_corrupt: bool,
     promote: bool,
+    /// The WAL version to write (`--wal-format`).
+    wal_format: u32,
     loss_policy: LossPolicy,
     name: Option<String>,
     fd_budget: Arc<FdBudget>,
@@ -5464,6 +5466,7 @@ impl Default for StateConfig<'_> {
             migrate_wal: false,
             wal_skip_corrupt: false,
             promote: false,
+            wal_format: crate::wal::WAL_VERSION,
             loss_policy: LossPolicy::default(),
             name: None,
             // `Some(0)` is the unlimited sentinel: tests must not inherit
@@ -5487,6 +5490,7 @@ pub struct CheckConfig<'a> {
     pub migrate_wal: bool,
     pub wal_skip_corrupt: bool,
     pub promote: bool,
+    pub wal_format: u32,
 }
 
 /// What a start on a WAL directory gave, for `tuber check`.
@@ -5526,6 +5530,7 @@ pub fn check_startup(cfg: CheckConfig<'_>) -> io::Result<StartupCheck> {
         migrate_wal: cfg.migrate_wal,
         wal_skip_corrupt: cfg.wal_skip_corrupt,
         promote: cfg.promote,
+        wal_format: cfg.wal_format,
         ..StateConfig::default()
     })?;
     let mut changes = Vec::new();
@@ -5573,6 +5578,7 @@ fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
         migrate_wal,
         wal_skip_corrupt,
         promote,
+        wal_format,
         loss_policy,
         name,
         fd_budget,
@@ -5623,7 +5629,7 @@ fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
                 max_file_size: Some(segment_sizes.wal),
                 sync_interval,
                 skip_corrupt: wal_skip_corrupt,
-                ..crate::wal::WalConfig::default()
+                format: wal_format,
             },
             lock,
         )?;
@@ -5971,6 +5977,9 @@ pub struct ServerConfig {
     /// (`--promote`, [`crate::standby`]). Nothing changes for a directory
     /// that isn't one.
     pub promote: bool,
+    /// The WAL version to write (`--wal-format`), [`crate::wal::WAL_VERSION`]
+    /// by default.
+    pub wal_format: u32,
     /// What happens to a job its workers keep losing.
     pub loss_policy: LossPolicy,
     /// Serve Prometheus metrics on this port; `None` = disabled.
@@ -6015,6 +6024,7 @@ impl Default for ServerConfig {
             migrate_wal: false,
             wal_skip_corrupt: false,
             promote: false,
+            wal_format: crate::wal::WAL_VERSION,
             loss_policy: LossPolicy::default(),
             metrics_port: None,
             metrics_listen: None,
@@ -6063,6 +6073,7 @@ pub async fn run(config: ServerConfig) -> io::Result<()> {
         migrate_wal,
         wal_skip_corrupt,
         promote,
+        wal_format,
         loss_policy,
         metrics_port,
         metrics_listen,
@@ -6133,6 +6144,7 @@ pub async fn run(config: ServerConfig) -> io::Result<()> {
         migrate_wal,
         wal_skip_corrupt,
         promote,
+        wal_format,
         loss_policy,
         name: name.clone(),
         fd_budget: Arc::clone(&fd_budget),

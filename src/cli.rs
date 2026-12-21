@@ -28,6 +28,21 @@ pub(crate) fn parse_max_job_size(s: &str) -> Result<u32, String> {
     Ok(n)
 }
 
+/// `--wal-format`: a WAL version this binary can write.
+pub(crate) fn parse_wal_format(s: &str) -> Result<u32, String> {
+    let written = crate::wal::WAL_VERSIONS_WRITTEN;
+    s.parse()
+        .ok()
+        .filter(|v| written.contains(v))
+        .ok_or_else(|| {
+            format!(
+                "this binary writes WAL v{} to v{}",
+                written.start(),
+                written.end()
+            )
+        })
+}
+
 /// `--name` comes back as one quoted line of `stats`, which sends a character
 /// it can't carry as `?` (`server::unquotable`): a control character, `"`, `\`,
 /// and a few Unicode line breaks and noncharacters. Refused at startup
@@ -270,6 +285,14 @@ pub struct ServerArgs {
     // Hidden until a standby can be run (`ee/docs/replication.md`).
     #[arg(long, env = "TUBER_PROMOTE", hide = true)]
     pub promote: bool,
+
+    /// The WAL version to write: 10, or 11, whose records take about 60%
+    /// less room (#99). Starting with 11 on a WAL that 10 wrote needs
+    /// --migrate-wal, as tuber 0.35.0 and older can't read 11; this
+    /// release reads both, so starting it without the flag goes back.
+    // Hidden until 11 is the default: for tests and trying it out.
+    #[arg(long, env = "TUBER_WAL_FORMAT", hide = true, value_parser = parse_wal_format)]
+    pub wal_format: Option<u32>,
 
     /// Threads that serve connections and run the queue.
     ///
@@ -534,6 +557,7 @@ fn server_config(args: ServerArgs, server: &ArgMatches) -> ServerConfig {
         migrate_wal,
         wal_skip_corrupt,
         promote,
+        wal_format,
         threads: _,
         verbose: _,
         metrics_port,
@@ -576,6 +600,11 @@ fn server_config(args: ServerArgs, server: &ArgMatches) -> ServerConfig {
                 "--promote / TUBER_PROMOTE is ignored without --binlog-dir (running in-memory)"
             );
         }
+        if wal_format.is_some() {
+            tracing::warn!(
+                "--wal-format / TUBER_WAL_FORMAT is ignored without --binlog-dir (running in-memory)"
+            );
+        }
         if max_storage_bytes.is_some() {
             tracing::warn!(
                 "--max-storage-bytes / TUBER_MAX_STORAGE_BYTES is ignored without --binlog-dir (running in-memory)"
@@ -611,6 +640,7 @@ fn server_config(args: ServerArgs, server: &ArgMatches) -> ServerConfig {
         migrate_wal,
         wal_skip_corrupt,
         promote,
+        wal_format: wal_format.unwrap_or(crate::wal::WAL_VERSION),
         loss_policy: LossPolicy {
             max_losses,
             delay: Duration::from_secs(loss_delay),
