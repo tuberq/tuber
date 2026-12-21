@@ -130,7 +130,7 @@ Tuber has two independent budgets — RAM and disk — and both gate **only `put
 - **Prometheus metrics** — `/metrics` endpoint with gauges for queue depth, memory/storage budgets, and per-tube counters.
 - **Drain mode** — `drain` (or `SIGUSR1`) rejects new puts with `DRAINING` while letting workers finish in-flight jobs. `undrain` resumes.
 - **Check before switching versions** — `tuber check` runs a binary's startup on a copy of a WAL directory and reports whether it opens, what it would cut or set aside, and the jobs that come back, so an upgrade, or a rollback, is tried before production starts on it. See [Check](#check).
-- **Read a WAL segment** — `tuber wal dump` prints each record of a segment, going on past damage, so the jobs and deletes a start lost when it cut a segment can be found in the `.corrupt` copy it kept. See [WAL dump](#wal-dump).
+- **Read a WAL segment** — `tuber wal dump` prints each record of a segment, going on past damage, so the jobs and deletes a start lost when it cut a segment can be found in the `.corrupt` copy it kept, with the bodies of the lost jobs. See [WAL dump](#wal-dump).
 
 ### Readiness & Health Checks
 
@@ -718,7 +718,7 @@ tuber server [OPTIONS]
 | `-b`, `--binlog-dir` | `TUBER_BINLOG_DIR` | — | WAL + body-store directory (enables persistence) |
 | `-s`, `--max-storage-bytes` | `TUBER_MAX_STORAGE_BYTES` | — | Combined cap on WAL + body-store disk usage. **Mandatory** when `-b` is set. PUT returns `OUT_OF_STORAGE` when the projected footprint would exceed this; state changes (reserve/release/bury/kick/delete) always succeed. Accepts suffixes: `k`, `m`, `g`, `t` (e.g. `100g`). |
 | `-i`, `--sync-interval` | `TUBER_SYNC_INTERVAL` | `100ms` | How often the WAL and body store fsync to disk. Lower = less data loss on crash, more I/O. `0` is strict mode: no reply goes out until what it reports is on disk. Accepts `ms`, `s`, `m`, `h`. See [Durability & fsync](#durability--fsync). |
-| `--wal-skip-corrupt` | `TUBER_WAL_SKIP_CORRUPT` | off | Start even when an older WAL or TOAST segment is damaged or a WAL segment can't be read, using what remains and keeping the segment as `<segment>.corrupt`. Once that copy is written the damage is cut away, so a later start doesn't need this again; if it can't be written (a full disk, say), the server still refuses, leaving the segment whole. Without this the server refuses to start, since replaying past a lost delete brings its job back. See [WAL format: corruption handling](docs/wal-format.md#corruption-handling). |
+| `--wal-skip-corrupt` | `TUBER_WAL_SKIP_CORRUPT` | off | Start even when an older WAL or TOAST segment is damaged or a WAL segment can't be read, using what remains and keeping the segment as `<segment>.corrupt`, and the TOAST bodies of the jobs past the damage as `<segment>.corrupt.bodies`. Once those are written the damage is cut away, so a later start doesn't need this again; if they can't be written (a full disk, say), the server still refuses, leaving the segment whole. Without this the server refuses to start, since replaying past a lost delete brings its job back. See [WAL format: corruption handling](docs/wal-format.md#corruption-handling). |
 | `--migrate-wal` | `TUBER_MIGRATE_WAL` | off | Opt in to upgrading a WAL written by an older tuber on startup. Without it the server refuses to start on one, since older versions can't read the files this one writes. Needed once: later starts find a current segment and don't ask again. |
 | `-z`, `--max-job-size` | `TUBER_MAX_JOB_SIZE` | `1m` | Max size of a single job body. **Bodies pass through RAM in full on both `put` and `reserve`** — see [Sizing `--max-job-size`](#sizing---max-job-size) before raising it. Accepts suffixes: `k`, `m`, `g`, `t` (e.g. `64k`). |
 | `--max-jobs-size` | `TUBER_MAX_JOBS_SIZE` | `1g` | Max total in-memory footprint of jobs. With persistence enabled, bodies live on disk and don't count — this caps job *metadata* (~512 B/job) plus `idp:` cooldown tombstones (256 B plus the key), so 1 GiB is roughly 2M resident jobs. Without persistence, bodies are in RAM and counted. PUT returns `OUT_OF_MEMORY` when exceeded; reserve/release/bury/kick/delete always succeed. Pass `0` for unlimited. Accepts suffixes: `k`, `m`, `g`, `t` (e.g. `2g`, `500M`). |
@@ -1140,7 +1140,7 @@ Bodies     0 missing (their jobs dropped), 0 of deleted jobs and 0 of no job rec
 
 ### WAL dump
 
-Print what WAL segments hold, a record a line: a WAL directory's segments, or the `.corrupt` copy a start keeps when it cuts a segment at damage. It only reads, so it can run on a running server's WAL.
+Print what WAL segments hold, a record a line: a WAL directory's segments, or the `.corrupt` copy a start keeps when it cuts a segment at damage, with the bodies it kept beside it. It only reads, so it can run on a running server's WAL.
 
 ```bash
 tuber wal dump <segment>... [--json] [--wal-version <n>]
@@ -1172,7 +1172,7 @@ $ tuber wal dump /data/binlog.000001.corrupt
 What to do about a recovered record:
 
 - **A delete** (`state=deleted`): its job came back, and may run again. Job ids aren't reused, so `stats-job <id>` says whether it's back, and `cancel <id>` deletes it.
-- **A job** (`full-job`): it was lost, unless a later record deletes it, which a dump of the newer segments shows. To run it, `tuber put` it again. A body of 256 bytes or less is in the record (`body`); a larger one is in TOAST (`body-id`), where it may be gone by now.
+- **A job** (`full-job`): it was lost, unless a later record deletes it, which a dump of the newer segments shows. To run it, `tuber put` it again. A body of 256 bytes or less is in the record (`body`). A larger one is in TOAST (`body-id`), which drops it once no record names it, so the start that cut the segment keeps the bodies of the jobs it cut beside the copy, as `<copy>.bodies`. The dump shows each of those as the job's `body`, after its `body-id` (or `kept-body-error=bad-crc` if its bytes aren't the record's). A body TOAST had already lost, or one a tuber before this release dropped, has only its `body-id`.
 
 A session's ID is left out, as it is from `stats` and the log, since whoever has it can take the session's jobs: a record in one says `in-session`. The newest segment can end in a record the server is still writing, which is shown as `unfinished`, not as damage. To compare two dumps, of the same records written in two WAL versions say, leave out the offsets: `cut -d' ' -f2-`.
 

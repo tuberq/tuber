@@ -4368,6 +4368,204 @@ fn a_crash_that_kept_a_job_without_its_body_cuts_it_off_with_what_came_after() {
     }
 }
 
+/// Jobs 1 to 5 in the newest WAL segment of `dir`, each with a 300-byte
+/// TOAST body of its own digit, and job 5's delete. Their bodies' ids.
+fn five_jobs_in_toast(dir: &std::path::Path) -> Vec<crate::job::BodyId> {
+    let mut s = reopen(dir);
+    let c = register(&mut s);
+    let mut bodies = Vec::new();
+    for id in 1..=5u8 {
+        s.handle_command(c, put_cmd(0, 0, 60, 300), Some(vec![b'0' + id; 300]));
+        bodies.push(toast_body(&s, id.into()));
+    }
+    s.handle_command(c, Command::Delete { id: 5 }, None);
+    assert!(s.sync_wal());
+    bodies
+}
+
+fn newest_segment(dir: &std::path::Path) -> std::path::PathBuf {
+    let seqs = crate::wal::list_segment_seqs(dir).unwrap();
+    crate::wal::segment_path(dir, *seqs.last().unwrap())
+}
+
+/// Damage job `id`'s record in the WAL segment `path`.
+fn damage_record(path: &std::path::Path, id: u64) {
+    use crate::wal::scan::{Header, Scan, Scanned};
+    let mut data = std::fs::read(path).unwrap();
+    let Header::Good { version, .. } = crate::wal::scan::header(&data) else {
+        panic!("{path:?}'s header");
+    };
+    let at = Scan::new(&data, version)
+        .find_map(|found| match found {
+            Scanned::Record {
+                at,
+                record: crate::wal::WalRecord::FullJob(job),
+                ..
+            } if job.id == id => Some(at),
+            _ => None,
+        })
+        .unwrap();
+    data[at + 20] ^= 0xFF;
+    std::fs::write(path, data).unwrap();
+}
+
+/// The bodies kept in `path` of jobs 3 and 4 of [`five_jobs_in_toast`].
+fn assert_kept_three_and_four(path: &std::path::Path, bodies: &[crate::job::BodyId]) {
+    let file = crate::body_store::KeptFile::open(path).unwrap();
+    assert_eq!(file.len(), 2);
+    assert_eq!(file.read(bodies[2], None).unwrap(), Some(vec![b'3'; 300]));
+    assert_eq!(file.read(bodies[3], None).unwrap(), Some(vec![b'4'; 300]));
+}
+
+#[test]
+fn a_start_that_cuts_a_segment_keeps_the_toast_bodies_of_the_jobs_it_drops() {
+    // Job 2's record is damaged, so the start cuts the segment there, and
+    // jobs 3 and 4 go with it. Nothing names their bodies then, and TOAST
+    // drops them, but a copy is kept beside the segment's (#100). Job 2's
+    // body can't be known, and job 5 was deleted.
+    let dir = tempfile::tempdir().unwrap();
+    let bodies = five_jobs_in_toast(dir.path());
+    let seg = newest_segment(dir.path());
+    damage_record(&seg, 2);
+
+    let s = reopen(dir.path());
+    assert_eq!(s.jobs.keys().copied().collect::<Vec<_>>(), [1]);
+    let kept = (s.wal.as_ref().unwrap().startup_changes().iter())
+        .find_map(|c| c.kept.clone())
+        .expect("bodies kept");
+    let path = crate::wal::kept_bodies_path(&seg);
+    assert_eq!(
+        kept,
+        crate::wal::KeptBodies {
+            path: path.clone(),
+            bodies: 2,
+            gone: 0
+        }
+    );
+    let bs = s.body_store.as_ref().unwrap();
+    assert!(!bs.contains_body(bodies[2]) && !bs.contains_body(bodies[3]));
+    assert_kept_three_and_four(&path, &bodies);
+    drop(s);
+
+    let s = reopen(dir.path());
+    assert!(s.wal.as_ref().unwrap().startup_changes().is_empty());
+    assert_kept_three_and_four(&path, &bodies);
+}
+
+#[test]
+fn an_older_segment_is_cut_only_once_its_dropped_jobs_bodies_are_kept() {
+    // As with its `.corrupt` copy: once cut, its records past the damage are
+    // the only thing that names those bodies.
+    let dir = tempfile::tempdir().unwrap();
+    let bodies = five_jobs_in_toast(dir.path());
+    let seg = newest_segment(dir.path());
+    drop(reopen(dir.path()));
+    assert_ne!(newest_segment(dir.path()), seg);
+    damage_record(&seg, 2);
+    let damaged = std::fs::read(&seg).unwrap();
+    // Where they'd go is taken.
+    let path = crate::wal::kept_bodies_path(&seg);
+    std::fs::create_dir(&path).unwrap();
+
+    let err = start_on(dir.path(), true).err().unwrap();
+    assert!(
+        err.get_ref().is_some_and(|e| e.is::<crate::wal::Damaged>()),
+        "{err}"
+    );
+    assert!(
+        err.to_string()
+            .contains("couldn't first keep the TOAST bodies"),
+        "{err}"
+    );
+    assert_eq!(std::fs::read(&seg).unwrap(), damaged, "left whole");
+
+    std::fs::remove_dir(&path).unwrap();
+    let s = start_on(dir.path(), true).unwrap();
+    assert_eq!(s.jobs.keys().copied().collect::<Vec<_>>(), [1]);
+    assert_kept_three_and_four(&path, &bodies);
+}
+
+#[test]
+fn the_newest_segment_is_cut_even_if_its_dropped_jobs_bodies_cant_be_kept() {
+    // Appends go on past a torn tail, as when its copy can't be kept.
+    let dir = tempfile::tempdir().unwrap();
+    five_jobs_in_toast(dir.path());
+    let seg = newest_segment(dir.path());
+    damage_record(&seg, 2);
+    std::fs::create_dir(crate::wal::kept_bodies_path(&seg)).unwrap();
+
+    let s = reopen(dir.path());
+    assert_eq!(s.jobs.keys().copied().collect::<Vec<_>>(), [1]);
+    let changes = s.wal.as_ref().unwrap().startup_changes();
+    assert!(
+        changes
+            .iter()
+            .any(|c| matches!(c.action, crate::wal::ChangeAction::Cut { .. })),
+        "{changes:?}"
+    );
+    assert!(changes.iter().all(|c| c.kept.is_none()), "{changes:?}");
+}
+
+#[test]
+fn a_segment_set_aside_for_a_bad_header_keeps_its_jobs_bodies() {
+    // Read in the version its first record reads in, as `tuber wal dump`
+    // reads it.
+    let dir = tempfile::tempdir().unwrap();
+    let bodies = five_jobs_in_toast(dir.path());
+    let seg = newest_segment(dir.path());
+    let mut data = std::fs::read(&seg).unwrap();
+    data[0] ^= 0xFF;
+    std::fs::write(&seg, data).unwrap();
+
+    let s = reopen(dir.path());
+    assert!(s.jobs.is_empty());
+    let changes = s.wal.as_ref().unwrap().startup_changes();
+    let set_aside = (changes.iter())
+        .find(|c| c.action == crate::wal::ChangeAction::SetAside)
+        .unwrap();
+    let kept = set_aside.kept.as_ref().unwrap();
+    assert_eq!((kept.bodies, kept.gone), (4, 0));
+    let file = crate::body_store::KeptFile::open(&kept.path).unwrap();
+    for (i, digit) in (b'1'..=b'4').enumerate() {
+        assert_eq!(file.read(bodies[i], None).unwrap(), Some(vec![digit; 300]));
+    }
+}
+
+#[test]
+fn a_crash_while_a_start_cuts_a_segment_never_loses_the_bodies_it_keeps() {
+    // They're kept before the cut, so a crash anywhere in the start leaves
+    // the damage, for the next start to keep them from, or them kept.
+    let _fast = crate::crash_sim::skip_fsyncs();
+    let dir = tempfile::tempdir().unwrap();
+    let bodies = five_jobs_in_toast(dir.path());
+    let seg = newest_segment(dir.path());
+    damage_record(&seg, 2);
+    let rec = crate::crash_sim::Recorder::start(dir.path());
+    drop(reopen(dir.path()));
+    rec.point("the end of the start");
+
+    let mut rng = crate::crash_sim::Rng::new(100);
+    let mut tried = 0;
+    for point in rec.finish() {
+        for image in point.images(4, &mut rng) {
+            let again = tempfile::tempdir().unwrap();
+            image.write_to(again.path());
+            let s = reopen(again.path());
+            assert_eq!(
+                s.jobs.keys().copied().collect::<Vec<_>>(),
+                [1],
+                "{}",
+                point.what
+            );
+            let path = crate::wal::kept_bodies_path(&again.path().join(seg.file_name().unwrap()));
+            assert!(path.exists(), "after a crash at {}", point.what);
+            assert_kept_three_and_four(&path, &bodies);
+            tried += 1;
+        }
+    }
+    assert!(tried > 10, "{tried} images");
+}
+
 #[test]
 fn an_idp_retry_is_answered_after_the_wal_fails() {
     // A put answered INTERNAL_ERROR was taken back, and this one's job is
@@ -6248,6 +6446,11 @@ fn a_full_memory_budget_does_not_hide_a_schedule_s_buried_job() {
 
 /// A server started on `dir`'s binlog, as at a restart.
 fn reopen(dir: &std::path::Path) -> ServerState {
+    start_on(dir, false).unwrap()
+}
+
+/// A start on `dir`, with `--wal-skip-corrupt` or not.
+fn start_on(dir: &std::path::Path, wal_skip_corrupt: bool) -> std::io::Result<ServerState> {
     build_state(StateConfig {
         max_job_size: 65535,
         max_job_bytes: None,
@@ -6255,7 +6458,7 @@ fn reopen(dir: &std::path::Path) -> ServerState {
         wal_dir: Some(dir),
         sync_interval: Duration::from_millis(100),
         migrate_wal: false,
-        wal_skip_corrupt: false,
+        wal_skip_corrupt,
         promote: false,
         wal_format: crate::wal::WAL_VERSION,
         loss_policy: LossPolicy::default(),
@@ -6266,7 +6469,6 @@ fn reopen(dir: &std::path::Path) -> ServerState {
         mirror: None,
         segment_sizes: SegmentSizes::default(),
     })
-    .unwrap()
 }
 
 /// Copy what's on disk in `from` to `to`, as a crash would leave it: what

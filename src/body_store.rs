@@ -35,7 +35,7 @@ use crate::id_hash::IdMap;
 use crate::job::BodyId;
 use crate::progress::{Progress, percent};
 use crate::wal::{
-    ChangeAction, NewerFormat, StartupChange, format_bytes, written_by_a_newer_tuber,
+    ChangeAction, KeptBodies, NewerFormat, StartupChange, format_bytes, written_by_a_newer_tuber,
 };
 
 // --- Constants ---
@@ -452,6 +452,7 @@ impl BodyStore {
                     found: found.clone(),
                     action: *action,
                     lost: false,
+                    kept: None,
                 });
             }
             if let Some(damage) = &scan.damage {
@@ -487,6 +488,7 @@ impl BodyStore {
                                 found: damage.what.clone(),
                                 action: ChangeAction::SetAside,
                                 lost: true,
+                                kept: None,
                             });
                         }
                         Err(e) => tracing::error!(
@@ -529,6 +531,7 @@ impl BodyStore {
                         dropped: file_len - scan.consumed,
                     },
                     lost: true,
+                    kept: None,
                 });
             } else if let Some(t) = torn_from
                 && scan.consumed < t
@@ -556,6 +559,7 @@ impl BodyStore {
                     ),
                     action: ChangeAction::EndsEarly,
                     lost: true,
+                    kept: None,
                 });
             }
             if newest && scan.version == TOAST_VERSION {
@@ -1167,6 +1171,53 @@ impl BodyStore {
         count
     }
 
+    /// Copy the bodies `ids` names out of TOAST into a new file at `to`,
+    /// in a segment's format, and fsync it, for a start that is about to
+    /// cut the WAL records naming them (#100). Once those records are gone
+    /// nothing points at the bodies, and [`BodyStore::reclaim_stranded`]
+    /// drops them. Each id comes with the CRC its WAL record holds, if it
+    /// does: a body TOAST doesn't have, has other bytes for, or can't read
+    /// is left out and counted. Nothing is written if TOAST has none.
+    pub fn keep(&self, ids: &[(BodyId, Option<u32>)], to: &Path) -> io::Result<KeptBodies> {
+        let held: Vec<(BodyId, Option<u32>)> = ids
+            .iter()
+            .copied()
+            .filter(|&(id, wal_crc)| {
+                self.body_crc(id)
+                    .is_some_and(|crc| wal_crc.is_none_or(|w| w == crc))
+            })
+            .collect();
+        let mut kept = KeptBodies {
+            path: to.to_path_buf(),
+            bodies: 0,
+            gone: (ids.len() - held.len()) as u64,
+        };
+        if held.is_empty() {
+            return Ok(kept);
+        }
+        write_durably(to, |tmp| {
+            use std::io::Write;
+            let mut out = io::BufWriter::new(File::create(tmp)?);
+            out.write_all(&file_header())?;
+            for &(id, wal_crc) in &held {
+                match self.read_body_checked(id, wal_crc) {
+                    Ok(body) => {
+                        let crc = crc32fast::hash(&body);
+                        out.write_all(&encode_body_header(id, body.len() as u32, crc))?;
+                        out.write_all(&body)?;
+                        kept.bodies += 1;
+                    }
+                    Err(e) => {
+                        tracing::warn!("TOAST: body {} not kept: {e}", id.0);
+                        kept.gone += 1;
+                    }
+                }
+            }
+            out.flush()
+        })?;
+        Ok(kept)
+    }
+
     /// Pick a sealed segment (i.e. not the one currently being appended to)
     /// whose live ratio has dropped below `threshold` (in [0.0, 1.0]). The
     /// most-wasted segment wins; ties go to the lowest seq. Returns `None`
@@ -1519,20 +1570,29 @@ pub(crate) fn fsync_file(path: &Path, fsync: impl FnOnce() -> io::Result<()>) ->
 /// copy is written beside `to` and renamed into place once whole, so one
 /// that fails partway (a full disk) leaves nothing that looks like a copy.
 pub(crate) fn copy_durably(from: &Path, to: &Path) -> io::Result<()> {
+    write_durably(to, |tmp| fs::copy(from, tmp).map(drop))
+}
+
+/// Make `to` with `write`, which writes the file it's given, and fsync it
+/// and its directory, as [`copy_durably`] does a copy: what `write` makes is
+/// renamed to `to` only once whole.
+pub(crate) fn write_durably(
+    to: &Path,
+    write: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
     let mut os = to.as_os_str().to_os_string();
     os.push(".tmp");
     let tmp = PathBuf::from(os);
-    let copied = fs::copy(from, &tmp)
-        .and_then(|_| {
-            fsync_file(&tmp, || File::open(&tmp)?.sync_all())?;
-            #[cfg(test)]
-            crate::crash_sim::before("rename", &tmp);
-            fs::rename(&tmp, to)?;
-            #[cfg(test)]
-            crate::crash_sim::renamed(&tmp, to);
-            Ok(())
-        });
-    if let Err(e) = copied {
+    let written = write(&tmp).and_then(|()| {
+        fsync_file(&tmp, || File::open(&tmp)?.sync_all())?;
+        #[cfg(test)]
+        crate::crash_sim::before("rename", &tmp);
+        fs::rename(&tmp, to)?;
+        #[cfg(test)]
+        crate::crash_sim::renamed(&tmp, to);
+        Ok(())
+    });
+    if let Err(e) = written {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
@@ -1572,6 +1632,84 @@ fn file_header() -> [u8; FILE_HEADER_SIZE] {
     buf[0..4].copy_from_slice(TOAST_MAGIC);
     buf[4..8].copy_from_slice(&TOAST_VERSION.to_le_bytes());
     buf
+}
+
+/// A file of bodies a start kept ([`BodyStore::keep`]), read for `tuber wal
+/// dump`: the record headers are read when it's opened, a body when asked.
+pub(crate) struct KeptFile {
+    file: File,
+    /// Each body's offset, length and CRC.
+    index: IdMap<BodyId, (u64, u32, u32)>,
+    damaged_at: Option<u64>,
+}
+
+impl KeptFile {
+    pub(crate) fn open(path: &Path) -> io::Result<KeptFile> {
+        let file = File::open(path)?;
+        let len = file.metadata()?.len();
+        let mut header = [0u8; FILE_HEADER_SIZE];
+        let readable = file.read_exact_at(&mut header, 0).is_ok();
+        if !readable || header[..8] != file_header()[..8] {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "not a file of kept bodies: its header isn't TOAST v2's",
+            ));
+        }
+        let mut index = IdMap::default();
+        let mut at = FILE_HEADER_SIZE as u64;
+        let mut damaged_at = None;
+        while at < len {
+            let mut h = [0u8; BODY_HEADER_SIZE];
+            let read = file.read_exact_at(&mut h, at).is_ok() && body_header_crc_ok(&h);
+            let (id, body_len, crc) = decode_body_header(&h);
+            let body_at = at + BODY_HEADER_SIZE as u64;
+            if !read || body_at + u64::from(body_len) > len {
+                damaged_at = Some(at);
+                break;
+            }
+            index.insert(id, (body_at, body_len, crc));
+            at = body_at + u64::from(body_len);
+        }
+        Ok(KeptFile {
+            file,
+            index,
+            damaged_at,
+        })
+    }
+
+    /// How many bodies it holds.
+    pub(crate) fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    /// Where a record that doesn't read starts, if one does: the bodies
+    /// from there on aren't read.
+    pub(crate) fn damaged_at(&self) -> Option<u64> {
+        self.damaged_at
+    }
+
+    /// Body `id`, if the file has it. `wal_crc` is the CRC the WAL's record
+    /// holds for it, if it does. A body whose CRC isn't its record's, or
+    /// the WAL's, is an `InvalidData` error.
+    pub(crate) fn read(&self, id: BodyId, wal_crc: Option<u32>) -> io::Result<Option<Vec<u8>>> {
+        let Some(&(at, len, crc)) = self.index.get(&id) else {
+            return Ok(None);
+        };
+        let mut body = vec![0u8; len as usize];
+        self.file.read_exact_at(&mut body, at)?;
+        let found = crc32fast::hash(&body);
+        if found != crc || wal_crc.is_some_and(|w| w != crc) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "body {} has CRC {found:08x}, its record {crc:08x}{}",
+                    id.0,
+                    wal_crc.map_or(String::new(), |w| format!(" and the WAL's {w:08x}")),
+                ),
+            ));
+        }
+        Ok(Some(body))
+    }
 }
 
 fn write_file_header(file: &mut File) -> io::Result<()> {
@@ -2332,6 +2470,90 @@ mod tests {
             "only the fresh current segment remains"
         );
         assert_eq!(bs.read_body(id1).unwrap(), vec![0x11; 1000]);
+    }
+
+    #[test]
+    fn keep_copies_the_bodies_toast_has_into_a_file_that_reads_back() {
+        let tmp = TempDir::new().unwrap();
+        let bs = BodyStore::open(&tmp.path().join("toast"), 64 * 1024).unwrap();
+        let (a, a_crc) = bs.write_body_with_crc(&[1; 300]).unwrap();
+        let b = bs.write_body(&[2; 3000]).unwrap();
+        let deleted = bs.write_body(&[3; 300]).unwrap();
+        bs.delete(deleted);
+        let (other, other_crc) = bs.write_body_with_crc(&[4; 300]).unwrap();
+
+        // `other`'s record isn't the body the WAL wrote, by its CRC.
+        let to = tmp.path().join("binlog.000001.corrupt.bodies");
+        let asked = [
+            (a, Some(a_crc)),
+            (b, None),
+            (deleted, None),
+            (other, Some(!other_crc)),
+        ];
+        let kept = bs.keep(&asked, &to).unwrap();
+        assert_eq!(
+            kept,
+            KeptBodies {
+                path: to.clone(),
+                bodies: 2,
+                gone: 2
+            }
+        );
+        assert_eq!(
+            kept.to_string(),
+            format!(
+                "kept 2 of the 4 TOAST bodies the dropped records name as {} (2 had gone)",
+                to.display()
+            )
+        );
+        let mut tmp_name = to.clone().into_os_string();
+        tmp_name.push(".tmp");
+        assert!(!Path::new(&tmp_name).exists());
+
+        let file = KeptFile::open(&to).unwrap();
+        assert_eq!((file.len(), file.damaged_at()), (2, None));
+        assert_eq!(file.read(a, Some(a_crc)).unwrap(), Some(vec![1; 300]));
+        assert_eq!(file.read(b, None).unwrap(), Some(vec![2; 3000]));
+        assert_eq!(file.read(deleted, None).unwrap(), None);
+        let err = file.read(a, Some(!a_crc)).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::InvalidData,
+            "not the WAL's: {err}"
+        );
+
+        // A body whose bytes changed doesn't read, and a file cut short
+        // reads up to the record it cuts.
+        let mut bytes = fs::read(&to).unwrap();
+        bytes[FILE_HEADER_SIZE + BODY_HEADER_SIZE] ^= 0xFF;
+        bytes.truncate(bytes.len() - 1);
+        fs::write(&to, &bytes).unwrap();
+        let file = KeptFile::open(&to).unwrap();
+        let second = (FILE_HEADER_SIZE + BODY_HEADER_SIZE + 300) as u64;
+        assert_eq!((file.len(), file.damaged_at()), (1, Some(second)));
+        assert_eq!(
+            file.read(a, None).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // None held: nothing is written.
+        let none = tmp.path().join("none.bodies");
+        let kept = bs.keep(&[(deleted, None)], &none).unwrap();
+        assert_eq!((kept.bodies, kept.gone), (0, 1));
+        assert!(!none.exists());
+        assert_eq!(
+            kept.to_string(),
+            "the 1 TOAST body the dropped records name had gone"
+        );
+
+        // Nor is a file that isn't one read as one.
+        let err = KeptFile::open(&segment_path(&tmp.path().join("toast"), 99))
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        fs::write(&none, b"TWAL").unwrap();
+        let err = KeptFile::open(&none).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]
