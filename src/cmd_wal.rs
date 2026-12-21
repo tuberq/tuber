@@ -24,7 +24,8 @@ use std::time::Duration;
 use clap::{Args, Subcommand};
 use jiff::Timestamp;
 
-use crate::job::{BodyRef, HeldUntil, JobState};
+use crate::body_store::KeptFile;
+use crate::job::{BodyId, BodyRef, HeldUntil, JobState};
 use crate::wal::scan::{self, Header, Scan, Scanned};
 use crate::wal::{
     StateChange, StateChangeReason, StoredSetting, WAL_VERSION_MAX, WAL_VERSION_MIN, WalError,
@@ -202,6 +203,7 @@ fn dump_segment<W: Write>(
         fields.push(("read-as", Value::Num(forced.into())));
     }
     let version = wal_version.unwrap_or(version);
+    let kept = kept_bodies(path, &mut prose, &mut fields);
     out.note(&file, "segment", &prose, &fields)?;
 
     let mut totals = Totals::default();
@@ -214,7 +216,17 @@ fn dump_segment<W: Write>(
                 recovered,
             } => {
                 totals.records += 1;
+                let body = match &record {
+                    WalRecord::FullJob(job) => match job.body {
+                        BodyRef::External(id, crc) => Some((id, crc)),
+                        _ => None,
+                    },
+                    _ => None,
+                };
                 let (kind, mut fields) = record_fields(record, written_state);
+                if let (Some((id, crc)), Some(kept)) = (body, &kept) {
+                    kept_body(&mut fields, kept, id, crc);
+                }
                 if recovered {
                     totals.recovered += 1;
                     fields.push(("recovered", Value::Flag));
@@ -247,6 +259,54 @@ fn dump_segment<W: Write>(
     }
     out.note(&file, "end", &totals.prose(), &totals.fields())?;
     Ok(status)
+}
+
+/// The bodies a start kept beside a `.corrupt` copy it made of `path`
+/// (`wal::kept_bodies_path`), if there are any: `path`'s name and
+/// `.bodies`. Said in the segment's first line.
+fn kept_bodies(path: &Path, prose: &mut String, fields: &mut Vec<Field>) -> Option<KeptFile> {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".bodies");
+    let kept_path = PathBuf::from(name);
+    match KeptFile::open(&kept_path) {
+        Ok(kept) => {
+            let n = kept.len() as u64;
+            let bodies = if n == 1 { "body" } else { "bodies" };
+            *prose += &format!(", with {n} kept {bodies} in {}", kept_path.display());
+            fields.push(("kept-bodies", Value::Num(n)));
+            if let Some(at) = kept.damaged_at() {
+                *prose += &format!(" (whose records from byte {at} on don't read)");
+                fields.push(("kept-bodies-damaged-at", Value::Num(at)));
+            }
+            Some(kept)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => {
+            *prose += &format!(", and {} doesn't read ({e})", kept_path.display());
+            fields.push(("kept-bodies-error", Value::Text(e.to_string())));
+            None
+        }
+    }
+}
+
+/// A job's body from the kept bodies, after its id and in place of its
+/// CRC, which it was checked against. One the file has that doesn't match
+/// is `kept-body-error`.
+fn kept_body(fields: &mut Vec<Field>, kept: &KeptFile, id: BodyId, wal_crc: Option<u32>) {
+    let field = match kept.read(id, wal_crc) {
+        Ok(None) => return,
+        Ok(Some(body)) => {
+            fields.retain(|(key, _)| *key != "body-crc");
+            ("body", Value::Bytes(body))
+        }
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => ("kept-body-error", text("bad-crc")),
+        Err(e) => ("kept-body-error", text(e.to_string())),
+    };
+    let at = fields
+        .iter()
+        .rposition(|(key, _)| key.starts_with("body-"))
+        .map_or(fields.len(), |i| i + 1);
+    fields.insert(at, field);
 }
 
 /// What a segment held, for its last line.
@@ -1061,5 +1121,108 @@ mod tests {
             json: false,
         };
         assert!(matches!(dump(&args, &mut out), Err(Stop::Closed(CLEAN))));
+    }
+
+    #[test]
+    fn a_copys_kept_bodies_are_shown_as_its_jobs_bodies() {
+        // Job 1's body is text and job 2's isn't. Job 3's is kept with other
+        // bytes than its record says, and job 4's wasn't kept.
+        let dir = tempfile::tempdir().unwrap();
+        let bs = crate::body_store::BodyStore::open(&dir.path().join("toast"), 64 * 1024).unwrap();
+        let bodies: Vec<(BodyId, u32)> = [b'a', 0xFF, b'c', b'd']
+            .into_iter()
+            .map(|byte| bs.write_body_with_crc(&[byte; 300]).unwrap())
+            .collect();
+        let mut data = header(WAL_VERSION);
+        for (i, &(body, crc)) in bodies.iter().enumerate() {
+            let mut job = crate::job::Job::new(
+                i as u64 + 1,
+                1,
+                Duration::ZERO,
+                Duration::from_secs(60),
+                Vec::new(),
+                "t".to_string(),
+            );
+            job.created_at_epoch = 1_700_000_000;
+            let crc = if i == 2 { !crc } else { crc };
+            job.body = BodyRef::External(body, Some(crc));
+            data.extend_from_slice(&crate::wal::serialize_full_job(&job, WAL_VERSION));
+        }
+        let path = write(dir.path(), "binlog.000001.corrupt", &data);
+        let kept = dir.path().join("binlog.000001.corrupt.bodies");
+        let to_keep: Vec<_> = bodies[..3].iter().map(|&(id, _)| (id, None)).collect();
+        bs.keep(&to_keep, &kept).unwrap();
+
+        let (status, text) = run_dump(std::slice::from_ref(&path), false, None);
+        assert_eq!(status, CLEAN);
+        let first = text.lines().next().unwrap();
+        assert!(
+            first.ends_with(&format!(", with 3 kept bodies in {}", kept.display())),
+            "{first}"
+        );
+        let job = |id: u64| {
+            format!(
+                "full-job id={id} tube=t state=ready pri=1 ttr=60s created=2023-11-14T22:13:20Z body-id={}",
+                id - 1
+            )
+        };
+        assert_eq!(
+            records(&text),
+            [
+                format!("{} body={}", job(1), "a".repeat(300)),
+                format!("{} body-hex={}", job(2), "ff".repeat(300)),
+                format!(
+                    "{} body-crc={:08x} kept-body-error=bad-crc",
+                    job(3),
+                    !bodies[2].1
+                ),
+                format!("{} body-crc={:08x}", job(4), bodies[3].1),
+            ]
+        );
+
+        let (_, json) = run_dump(std::slice::from_ref(&path), true, None);
+        let lines: Vec<serde_json::Value> = json
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines[0]["kept_bodies"], 3);
+        assert_eq!(lines[1]["body"], "a".repeat(300));
+        assert!(lines[1].get("body_crc").is_none());
+        assert_eq!(lines[2]["body_hex"], "ff".repeat(300));
+        assert_eq!(lines[3]["kept_body_error"], "bad-crc");
+        assert!(lines[4].get("body").is_none());
+
+        // A file cut short is read up to the record it cuts.
+        let len = fs::metadata(&kept).unwrap().len();
+        fs::File::options()
+            .write(true)
+            .open(&kept)
+            .unwrap()
+            .set_len(len - 1)
+            .unwrap();
+        let (status, text) = run_dump(std::slice::from_ref(&path), false, None);
+        assert_eq!(status, CLEAN);
+        let damaged_at = 16 + 2 * (20 + 300);
+        assert!(
+            text.lines().next().unwrap().ends_with(&format!(
+                ", with 2 kept bodies in {} (whose records from byte {damaged_at} on don't read)",
+                kept.display()
+            )),
+            "{text}"
+        );
+        assert!(records(&text)[2].ends_with(&format!("body-crc={:08x}", !bodies[2].1)));
+
+        // One that isn't a file of bodies says so, and the dump goes on.
+        fs::write(&kept, b"TWAL").unwrap();
+        let (status, text) = run_dump(std::slice::from_ref(&path), false, None);
+        assert_eq!(status, CLEAN);
+        assert!(
+            text.lines()
+                .next()
+                .unwrap()
+                .contains(" doesn't read (not a file of kept bodies"),
+            "{text}"
+        );
+        assert_eq!(records(&text).len(), 4);
     }
 }

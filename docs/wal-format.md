@@ -740,12 +740,31 @@ damage are; once the copy can be written, the same flag gets past it. A
 torn tail in the newest segment is truncated either way, since appends
 continue past it.
 
+With a `.corrupt` copy, the start keeps the TOAST bodies the records past
+the damage name, as `<segment>.corrupt.bodies`: for each job, the body
+its last record there names, unless a later record there deletes it.
+Once those records are cut nothing names the bodies, and the same start
+drops them from TOAST with the other bodies no job points at, so they're
+copied first. The file is a TOAST segment: its file header, then a
+record for each body, holding its id and CRC as TOAST had them. It's
+written beside the copy, fsynced and renamed into place before the cut,
+so a crash leaves either the damage, for the next start to find and keep
+them from, or the bodies kept. If it can't be written, an older segment
+is left whole and the server refuses to start, as when its copy can't
+be; the newest is cut regardless. A body TOAST no longer has is left
+out. The start's log and `tuber check` say how many were kept and how
+many had gone. A segment set aside whole for a bad header keeps its
+jobs' bodies the same way, its records read in the newest version its
+first record reads in.
+
 `tuber wal dump` reads a `.corrupt` copy, or any segment, past the
 damage: at a record that doesn't read it looks for the next one whose CRC
 verifies, a byte at a time, and marks the records from there on as
 recovered. Each frame's CRC covers its type, job id and length as well
 as its payload, so with the type and length checked first, a false match
-is about one in 4 billion a byte. See the README's WAL dump section.
+is about one in 4 billion a byte. A job's body that `<copy>.bodies` holds
+is shown as the job's, once its CRC is checked against the record's. See
+the README's WAL dump section.
 
 ## Durability
 

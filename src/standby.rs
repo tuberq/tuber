@@ -296,6 +296,7 @@ pub fn settle(dir: &Path, held: &Held, skip_corrupt: bool) -> io::Result<Vec<Sta
                     ),
                     action: ChangeAction::Missing,
                     lost: true,
+                    kept: None,
                 });
             }
         }

@@ -404,6 +404,23 @@ pub struct StartupChange {
     /// Whether what went had been durable. False only for what a crash
     /// leaves: a torn tail, or a segment created just before it.
     pub lost: bool,
+    /// The TOAST bodies of the jobs whose records went, kept beside the
+    /// segment's `.corrupt` copy, if any of its dropped records name one.
+    pub kept: Option<KeptBodies>,
+}
+
+/// The TOAST bodies a start kept for the jobs whose records it cut from a
+/// WAL segment (`BodyStore::keep`), so they can still be put again: once
+/// no record names a body, the start drops it from TOAST (#100).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptBodies {
+    /// `<segment>.corrupt.bodies` ([`kept_bodies_path`]), if `bodies`
+    /// isn't 0.
+    pub path: PathBuf,
+    pub bodies: u64,
+    /// The bodies the records named that TOAST didn't have, or couldn't
+    /// read.
+    pub gone: u64,
 }
 
 /// What a start did to a file ([`StartupChange`]).
@@ -448,7 +465,34 @@ impl std::fmt::Display for StartupChange {
         if !self.lost {
             write!(f, " (what a crash leaves)")?;
         }
+        if let Some(kept) = &self.kept {
+            write!(f, "; {kept}")?;
+        }
         Ok(())
+    }
+}
+
+impl std::fmt::Display for KeptBodies {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let named = self.bodies + self.gone;
+        let bodies = if named == 1 { "body" } else { "bodies" };
+        match (self.bodies, self.gone) {
+            (0, gone) => write!(
+                f,
+                "the {gone} TOAST {bodies} the dropped records name had gone"
+            ),
+            (kept, 0) => write!(
+                f,
+                "kept the {kept} TOAST {bodies} the dropped records name as {}",
+                self.path.display()
+            ),
+            (kept, gone) => write!(
+                f,
+                "kept {kept} of the {named} TOAST {bodies} the dropped records name as {} \
+                 ({gone} had gone)",
+                self.path.display()
+            ),
+        }
     }
 }
 
@@ -2118,7 +2162,6 @@ fn deserialize_state_change(data: &[u8], version: u32) -> Result<(WalRecord, usi
     ))
 }
 
-/// Path a corrupt segment is moved/copied aside to: `<path>.corrupt`.
 /// A job a crash kept in the newest segment without its body
 /// ([`Wal::job_without_its_body`]).
 struct LostBody {
@@ -2132,9 +2175,19 @@ struct LostBody {
     max_id: u64,
 }
 
+/// Path a corrupt segment is moved/copied aside to: `<path>.corrupt`.
 pub(crate) fn corrupt_sidecar_path(path: &Path) -> PathBuf {
     let mut os = path.as_os_str().to_os_string();
     os.push(".corrupt");
+    PathBuf::from(os)
+}
+
+/// Path the TOAST bodies a cut strands are kept in, beside the segment's
+/// `.corrupt` copy: `<path>.corrupt.bodies` (#100). Each copy's are
+/// `<copy>.bodies`, which `tuber wal dump` reads.
+pub(crate) fn kept_bodies_path(path: &Path) -> PathBuf {
+    let mut os = corrupt_sidecar_path(path).into_os_string();
+    os.push(".bodies");
     PathBuf::from(os)
 }
 
@@ -2187,6 +2240,23 @@ fn uncopied_segment_error(path: &Path, damage: &str, err: &io::Error) -> io::Err
          --wal-skip-corrupt, or restore the WAL directory from a backup.",
         path.display(),
         corrupt_sidecar_path(path).display(),
+    ))
+    .into()
+}
+
+/// The error that stops a `--wal-skip-corrupt` replay at a damaged older
+/// segment whose records past the damage name TOAST bodies it can't keep.
+/// Once those records are gone nothing names the bodies, and the start
+/// drops them, so the jobs couldn't be put again.
+fn unkept_bodies_error(path: &Path, damage: &str, err: &io::Error) -> io::Error {
+    Damaged(format!(
+        "WAL segment {} {damage}. --wal-skip-corrupt goes on without the records past \
+         the damage, but couldn't first keep the TOAST bodies of their jobs as {} \
+         ({err}): without those records nothing names the bodies, and this start would \
+         drop them. Free some disk space, or fix whatever stopped the copy, and start \
+         again with --wal-skip-corrupt, or restore the WAL directory from a backup.",
+        path.display(),
+        kept_bodies_path(path).display(),
     ))
     .into()
 }
@@ -3389,9 +3459,6 @@ impl Wal {
 
     // --- Replay ---
 
-    /// With `skip_corrupt`, replay goes on without a damaged segment: move
-    /// it aside as `.corrupt`. `found` completes "segment <path> ...". If
-    /// the move fails, it stays where it is, still skipped: lost either way.
     /// The first job in the newest segment whose record a crash kept and
     /// whose body it lost, if one did. Its record and the ones after it were
     /// never synced: the buffer's writes reach the file before a sync (the
@@ -3442,24 +3509,34 @@ impl Wal {
     /// Cut the newest segment at `lost`, a job whose body a crash lost, and
     /// `data`, its bytes, with it. What goes was never synced, as with a torn
     /// tail; unreadable records past it are kept as `.corrupt` first, as
-    /// replay keeps any damage it cuts.
+    /// replay keeps any damage it cuts, with the TOAST bodies the records it
+    /// cuts name.
     fn cut_at_lost_body(
         &mut self,
         path: &Path,
         seq: u64,
         data: &mut Vec<u8>,
+        version: u32,
         lost: LostBody,
     ) -> io::Result<()> {
         let dropped = data.len() - lost.at;
+        let found = format!(
+            "has job {} past its last TOAST recovery point, without its body",
+            lost.job_id
+        );
+        let mut kept = None;
         if lost.damaged {
             let dest = corrupt_sidecar_path(path);
             match crate::body_store::copy_durably(path, &dest) {
-                Ok(()) => tracing::error!(
-                    "WAL: corrupt record in {:?} past job {}; copy kept as {:?}",
-                    path,
-                    lost.job_id,
-                    dest
-                ),
+                Ok(()) => {
+                    tracing::error!(
+                        "WAL: corrupt record in {:?} past job {}; copy kept as {:?}",
+                        path,
+                        lost.job_id,
+                        dest
+                    );
+                    kept = self.keep_dropped_bodies(path, data, lost.at, version, false, &found)?;
+                }
                 Err(e) => tracing::error!(
                     "WAL: corrupt record in {:?} past job {}; failed to keep a copy ({})",
                     path,
@@ -3468,10 +3545,6 @@ impl Wal {
                 ),
             }
         }
-        let found = format!(
-            "has job {} past its last TOAST recovery point, without its body",
-            lost.job_id
-        );
         tracing::warn!(
             "WAL: {:?} {}: a crash came before they were synced; cutting at offset {}, \
              dropping {} bytes",
@@ -3499,11 +3572,54 @@ impl Wal {
                 dropped: dropped as u64,
             },
             lost: false,
+            kept,
         });
         Ok(())
     }
 
-    fn set_aside_damaged(&mut self, path: &Path, found: String) {
+    /// Before a cut or a set-aside drops the records of `data` from `from`
+    /// on, keep the TOAST bodies they name beside the segment's `.corrupt`
+    /// copy (#100): after it, nothing names them, and the start drops them
+    /// from TOAST. As with the copy, an older segment's must be kept, or
+    /// replay stops with the segment left whole; a failure in the newest is
+    /// logged, as appends continue past a torn tail.
+    fn keep_dropped_bodies(
+        &self,
+        path: &Path,
+        data: &[u8],
+        from: usize,
+        version: u32,
+        older: bool,
+        damage: &str,
+    ) -> io::Result<Option<KeptBodies>> {
+        let Some(bs) = &self.body_store else {
+            return Ok(None);
+        };
+        let ids = scan::bodies_named(data, from, version);
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        let dest = kept_bodies_path(path);
+        match bs.keep(&ids, &dest) {
+            Ok(kept) => {
+                tracing::warn!("WAL: segment {path:?}: {kept}");
+                Ok(Some(kept))
+            }
+            Err(e) if older => Err(unkept_bodies_error(path, damage, &e)),
+            Err(e) => {
+                tracing::error!(
+                    "WAL: segment {path:?}: failed to keep the TOAST bodies its dropped \
+                     records name as {dest:?} ({e})"
+                );
+                Ok(None)
+            }
+        }
+    }
+
+    /// With `skip_corrupt`, replay goes on without a damaged segment: move
+    /// it aside as `.corrupt`. `found` completes "segment <path> ...". If
+    /// the move fails, it stays where it is, still skipped: lost either way.
+    fn set_aside_damaged(&mut self, path: &Path, found: String, kept: Option<KeptBodies>) {
         let action = match quarantine_corrupt_segment(path) {
             Ok(dest) => {
                 tracing::error!("WAL: segment {path:?} {found}; quarantined to {dest:?}");
@@ -3519,6 +3635,7 @@ impl Wal {
             found,
             action,
             lost: true,
+            kept,
         });
     }
 
@@ -3618,7 +3735,7 @@ impl Wal {
                             older,
                         ));
                     }
-                    self.set_aside_damaged(path, format!("is unreadable ({e})"));
+                    self.set_aside_damaged(path, format!("is unreadable ({e})"), None);
                     removed_seqs.push(*seq);
                     continue;
                 }
@@ -3687,6 +3804,7 @@ impl Wal {
                                     ),
                                     action: ChangeAction::Removed,
                                     lost: false,
+                                    kept: None,
                                 });
                             }
                             Err(re) => tracing::warn!(
@@ -3705,7 +3823,21 @@ impl Wal {
                             older,
                         ));
                     }
-                    self.set_aside_damaged(path, format!("has a bad header ({e})"));
+                    let damage = format!("has a bad header ({e})");
+                    // Read in the version its first record reads in, as
+                    // `tuber wal dump` reads it.
+                    let kept = match scan::guess_version(&data) {
+                        Some(version) => self.keep_dropped_bodies(
+                            path,
+                            &data,
+                            HEADER_SIZE,
+                            version,
+                            older,
+                            &damage,
+                        )?,
+                        None => None,
+                    };
+                    self.set_aside_damaged(path, damage, kept);
                     removed_seqs.push(*seq);
                     continue;
                 }
@@ -3713,7 +3845,7 @@ impl Wal {
 
             if !older && let Some(lost) = self.job_without_its_body(&data, version) {
                 max_id = max_id.max(lost.max_id);
-                self.cut_at_lost_body(path, *seq, &mut data, lost)?;
+                self.cut_at_lost_body(path, *seq, &mut data, version, lost)?;
             }
 
             let mut offset = HEADER_SIZE;
@@ -4002,28 +4134,38 @@ impl Wal {
                         // only once the copy is kept: without one it is the only
                         // place those records are, so stop rather than cut. The
                         // newest regardless: appends continue past a torn tail.
+                        // The TOAST bodies the records past the damage name go
+                        // with the copy, as the same rule says.
                         let dest = corrupt_sidecar_path(path);
-                        match crate::body_store::copy_durably(path, &dest) {
-                            Ok(()) => tracing::error!(
-                                "WAL: corrupt record in {:?} at offset {}: {}; copy kept as {:?}, \
-                                 truncating",
-                                path,
-                                offset,
-                                e,
-                                dest
-                            ),
+                        let kept = match crate::body_store::copy_durably(path, &dest) {
+                            Ok(()) => {
+                                tracing::error!(
+                                    "WAL: corrupt record in {:?} at offset {}: {}; copy kept as \
+                                     {:?}, truncating",
+                                    path,
+                                    offset,
+                                    e,
+                                    dest
+                                );
+                                self.keep_dropped_bodies(
+                                    path, &data, offset, version, older, &damage,
+                                )?
+                            }
                             Err(ce) if older => {
                                 return Err(uncopied_segment_error(path, &damage, &ce));
                             }
-                            Err(ce) => tracing::error!(
-                                "WAL: corrupt record in {:?} at offset {}: {}; failed to keep a \
-                                 copy ({}), truncating",
-                                path,
-                                offset,
-                                e,
-                                ce
-                            ),
-                        }
+                            Err(ce) => {
+                                tracing::error!(
+                                    "WAL: corrupt record in {:?} at offset {}: {}; failed to keep \
+                                     a copy ({}), truncating",
+                                    path,
+                                    offset,
+                                    e,
+                                    ce
+                                );
+                                None
+                            }
+                        };
                         #[cfg(test)]
                         crate::crash_sim::before("cut", path);
                         match OpenOptions::new().write(true).open(path).and_then(|f| {
@@ -4049,6 +4191,7 @@ impl Wal {
                                 dropped: (data.len() - offset) as u64,
                             },
                             lost: older,
+                            kept,
                         });
                         break;
                     }

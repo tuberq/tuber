@@ -1,6 +1,8 @@
 //! A WAL segment's records, read one after another past damage, for `tuber
 //! wal dump` (#100). Replay stops at the first record it can't read; this
-//! goes on, to show what a cut segment's `.corrupt` copy holds past it.
+//! goes on, to show what a cut segment's `.corrupt` copy holds past it, and
+//! for replay to find the TOAST bodies a cut leaves no record naming
+//! ([`bodies_named`]), which it keeps beside the copy.
 //!
 //! At a record it can't read, a [`Scan`] looks for the next one it can, a
 //! byte at a time. A record's CRC covers all of it, its type, job id and
@@ -52,6 +54,45 @@ pub(crate) fn guess_version(data: &[u8]) -> Option<u32> {
         .find(|&version| read_record(first, version).is_ok())
 }
 
+/// The TOAST bodies of the jobs whose records in the segment `data` start
+/// at `from` or later, past damage too: what a cut at `from` leaves no
+/// record naming (#100). Each job's is its last `FullJob`'s, with the CRC
+/// that holds for it, if any; none if a later record there deletes it. In
+/// body id order.
+pub(crate) fn bodies_named(data: &[u8], from: usize, version: u32) -> Vec<(BodyId, Option<u32>)> {
+    let mut jobs: HashMap<u64, (BodyId, Option<u32>)> = HashMap::new();
+    for found in Scan::starting_at(data, version, from) {
+        match found {
+            Scanned::Record {
+                record: WalRecord::FullJob(job),
+                ..
+            } => match job.body {
+                BodyRef::External(id, crc) => {
+                    jobs.insert(job.id, (id, crc));
+                }
+                _ => {
+                    jobs.remove(&job.id);
+                }
+            },
+            Scanned::Record {
+                record:
+                    WalRecord::StateChange(StateChange {
+                        job_id,
+                        new_state: None,
+                        ..
+                    }),
+                ..
+            } => {
+                jobs.remove(&job_id);
+            }
+            _ => {}
+        }
+    }
+    let mut bodies: Vec<_> = jobs.into_values().collect();
+    bodies.sort_unstable_by_key(|(id, _)| id.0);
+    bodies
+}
+
 /// What a [`Scan`] finds, in the order it's in the segment. Offsets are from
 /// the start of the file, its header included.
 #[derive(Debug)]
@@ -90,10 +131,15 @@ impl<'a> Scan<'a> {
     /// Scan the segment `data`, its header included, reading its records
     /// in `version`.
     pub(crate) fn new(data: &'a [u8], version: u32) -> Self {
+        Self::starting_at(data, version, HEADER_SIZE)
+    }
+
+    /// [`Scan::new`], from the record or damage at `at`.
+    pub(crate) fn starting_at(data: &'a [u8], version: u32, at: usize) -> Self {
         Scan {
             data,
             version,
-            at: HEADER_SIZE.min(data.len()),
+            at: at.max(HEADER_SIZE).min(data.len()),
             past_damage: false,
         }
     }
@@ -349,5 +395,51 @@ mod tests {
         let mut nothing = segment(10, &[]);
         nothing.extend_from_slice(&[0xEE; 30]);
         assert_eq!(guess_version(&nothing), None);
+    }
+
+    /// A job's record naming TOAST body `body`, with a CRC.
+    fn put_toast(id: u64, body: u64) -> Vec<u8> {
+        let mut job = Job::new(
+            id,
+            100,
+            Duration::ZERO,
+            Duration::from_secs(60),
+            Vec::new(),
+            "tube".to_string(),
+        );
+        job.body = BodyRef::External(BodyId(body), Some(body as u32 * 7));
+        serialize_full_job(&job, 10)
+    }
+
+    #[test]
+    fn a_cut_strands_the_bodies_of_the_jobs_it_drops_that_it_doesnt_delete() {
+        // Job 1 is before the cut. Past it, job 2's record is damaged, so
+        // its body is unknown; job 3's body is replaced (a new record, a new
+        // body); job 4 is put and deleted; job 5 is in TOAST and job 6
+        // inline; job 7's delete is all there is of it.
+        let records = [
+            put_toast(1, 10),
+            put_toast(2, 20),
+            put_toast(3, 30),
+            put_toast(4, 40),
+            put_toast(3, 31),
+            put_toast(5, 50),
+            put(6, 10),
+            delete(4, 10),
+            delete(7, 10),
+        ];
+        let mut data = segment(10, &records);
+        let cut = HEADER_SIZE + records[0].len();
+        data[cut + 20] ^= 0xFF;
+        assert_eq!(
+            bodies_named(&data, cut, 10),
+            [(BodyId(31), Some(217)), (BodyId(50), Some(350))]
+        );
+        assert_eq!(bodies_named(&data, data.len(), 10), []);
+        assert_eq!(
+            bodies_named(&data, 0, 10).first(),
+            Some(&(BodyId(10), Some(70))),
+            "from the header is from the first record"
+        );
     }
 }
