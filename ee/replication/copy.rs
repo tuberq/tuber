@@ -6,7 +6,10 @@
 //! ([`tuber::standby`]), and only then removes the segments the manifest leaves
 //! out. So wherever this stops, `standby::settle` can make the directory what
 //! the file lists, which is always some manifest's: a receiver that starts
-//! does, and so does `--promote`.
+//! does, and so does a start that promotes it.
+//!
+//! **Only a `resync` request in the directory empties it** ([`Copy::begin`]),
+//! read again at the last moment.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -17,7 +20,7 @@ use std::path::{Path, PathBuf};
 use jiff::Timestamp;
 use tuber::body_store::{fsync_dir, fsync_file};
 use tuber::mirror::{Durable, Manifest, Store};
-use tuber::standby::{self, Held, MirrorFile, Refused, State};
+use tuber::standby::{self, Ask, DirId, Held, MirrorFile, Refused, Request, State};
 use tuber::wal::{Damaged, DirLock};
 
 use super::wire::{HeldSegment, TAIL};
@@ -43,10 +46,12 @@ impl From<io::Error> for CopyError {
 /// A standby's directory, and its lock.
 pub struct Copy {
     dir: PathBuf,
-    /// The primary it follows, as `--follow` names it.
+    /// The primary it follows, as `--peer` names it.
     from: String,
     _lock: DirLock,
-    /// What the `mirror` file says. `None` until there is one.
+    id: Option<DirId>,
+    /// What the `mirror` file says. `None` until there is one, or if it can't
+    /// be read.
     listed: Option<MirrorFile>,
     /// Every segment there and its length: those listed, as far as they're
     /// listed, and what's been appended since.
@@ -54,9 +59,9 @@ pub struct Copy {
     /// The segment last appended to.
     open: Option<Open>,
     generation: u32,
-    /// The directory has to be emptied before anything is copied into it:
-    /// what's in it isn't the start of this primary's files (`--resync`).
-    to_empty: bool,
+    /// Why what's in the directory isn't the start of this primary's files, if
+    /// it isn't. It has to be emptied before anything is copied into it.
+    unfit: Option<String>,
 }
 
 struct Open {
@@ -68,36 +73,22 @@ struct Open {
 }
 
 impl Copy {
-    /// The copy in `dir`, created if missing, made what its `mirror` file
-    /// lists. [`Refused`] if it holds something other than a standby's copy, or
-    /// one that's damaged, unless `resync`: then it's to be emptied
-    /// ([`Copy::begin`]), once there's a primary to copy it from again.
-    pub fn open(dir: &Path, from: &str, resync: bool) -> io::Result<Copy> {
+    /// The copy in `dir`, which has `lock`, made what its `mirror` file lists.
+    /// One that can't be gone on with is [`Copy::unfit`]. [`Refused`] if it's a
+    /// primary's.
+    pub fn open(lock: DirLock, dir: &Path, from: &str) -> io::Result<Copy> {
         let mut copy = Copy {
-            _lock: DirLock::take(dir)?,
+            _lock: lock,
             dir: dir.to_path_buf(),
             from: from.to_string(),
+            id: DirId::read(dir)?,
             listed: None,
             on_disk: BTreeMap::new(),
             open: None,
             generation: 0,
-            to_empty: false,
+            unfit: None,
         };
-        if let Err(why) = copy.settle()? {
-            let dir = dir.display();
-            if !resync {
-                return Err(Refused(format!(
-                    "{dir} can't follow {from}: {why}. To empty it and copy everything from \
-                     {from} again, start with --resync (env TUBER_RESYNC)"
-                ))
-                .into());
-            }
-            tracing::warn!(
-                "{dir} can't follow {from} as it is: {why}. With --resync, it's emptied once \
-                 {from} answers, and everything copied again"
-            );
-            copy.to_empty = true;
-        }
+        copy.unfit = copy.settle()?.err();
         Ok(copy)
     }
 
@@ -110,24 +101,33 @@ impl Copy {
         if !standby::is_standbys(&self.dir)? {
             for store in [Store::Wal, Store::Toast] {
                 if !store.segments(&self.dir)?.is_empty() {
-                    let why = "it has a WAL, and no `mirror` file to say it's a copy, so it may \
-                               be a primary's";
-                    return Ok(Err(why.into()));
+                    return Err(Refused(format!(
+                        "{} is a primary's: it has a WAL, and no `mirror` file to say otherwise",
+                        self.dir.display()
+                    ))
+                    .into());
                 }
             }
             return Ok(Ok(()));
         }
         let file = match MirrorFile::read(&self.dir) {
-            Ok(file) => file,
+            Ok(file) => self.listed.insert(file).clone(),
             Err(e) if e.get_ref().is_some_and(|e| e.is::<Refused>()) => {
                 return Ok(Err(e.to_string()));
             }
             Err(e) => return Err(e),
         };
-        let State::Following(held) = &file.state else {
-            return Ok(Err(
-                "a start with --promote has begun to make it a primary's".into(),
-            ));
+        let held = match &file.state {
+            State::Following(held) => held,
+            State::Promoting { .. } => {
+                return Ok(Err("a start has begun to make it a primary's".into()));
+            }
+            State::Replaced { generation } => {
+                return Ok(Err(format!(
+                    "it was a primary's until {} replaced it, at generation {generation}",
+                    file.from
+                )));
+            }
         };
         // Whatever stopped the last receiver may have been the disk: go by
         // what's on it, not by pages a failed write left in memory.
@@ -147,15 +147,36 @@ impl Copy {
         }
         // Without the segments that weren't listed.
         self.generation = tuber::wal::generation_in(&self.dir)?;
-        self.listed = Some(file);
         Ok(Ok(()))
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn id(&self) -> Option<DirId> {
+        self.id
+    }
+
+    /// What `/status` calls a server with this directory.
+    pub fn state(&self) -> &'static str {
+        match self.listed.as_ref().map(|file| &file.state) {
+            None if self.unfit.is_none() => "waiting",
+            Some(State::Replaced { .. }) => "replaced",
+            _ => "standby",
+        }
+    }
+
+    /// Why what's in the directory is no use to the primary, if it isn't.
+    pub fn unfit(&self) -> Option<&str> {
+        self.unfit.as_deref()
     }
 
     /// What a start on the copy would have, or `None` until the first copy is
     /// whole.
     pub fn held(&self) -> Option<&Held> {
         match &self.listed.as_ref()?.state {
-            State::Following(held) if held.updated.is_some() => Some(held),
+            State::Following(held) if held.updated.is_some() && self.unfit.is_none() => Some(held),
             _ => None,
         }
     }
@@ -166,16 +187,21 @@ impl Copy {
         self.generation
     }
 
-    /// The copy is no use to this primary: empty it before the next segment
-    /// is sent ([`Copy::begin`]).
-    pub fn give_up(&mut self) {
-        self.to_empty = true;
+    /// The copy is no use to this primary, and `why`.
+    pub fn give_up(&mut self, why: String) {
+        self.unfit = Some(why);
+    }
+
+    /// Whether `tuber resync` has asked for the directory to be emptied.
+    pub fn resync_asked(&self) -> io::Result<bool> {
+        let asked = Request::pending(&self.dir)?;
+        Ok(asked.is_some_and(|r| r.ask == Ask::Resync))
     }
 
     /// Every segment there, for the primary to go on from. None, for a copy
     /// that's to be emptied.
     pub fn segments(&self) -> io::Result<Vec<HeldSegment>> {
-        if self.to_empty {
+        if self.unfit.is_some() {
             return Ok(Vec::new());
         }
         (self.on_disk.iter())
@@ -191,21 +217,50 @@ impl Copy {
             .collect()
     }
 
-    /// A primary has taken what [`Copy::segments`] said, and is about to send
-    /// the rest.
-    pub fn begin(&mut self) -> io::Result<()> {
-        if self.to_empty {
+    /// The primary, whose directory's id is `id`, has taken what
+    /// [`Copy::segments`] said, and is about to send the rest. One that's unfit
+    /// is emptied for it, if that's still asked for.
+    pub fn begin(&mut self, id: DirId) -> Result<(), CopyError> {
+        match self.id {
+            Some(own) if own != id => {
+                return Err(CopyError::Sent(format!(
+                    "its directory's id is {id}, and this one's {own}"
+                )));
+            }
+            Some(_) => {}
+            None => {
+                id.write(&self.dir)?;
+                self.id = Some(id);
+            }
+        }
+        let resync = Request::pending(&self.dir)?.filter(|r| r.ask == Ask::Resync);
+        if self.unfit.is_some() {
+            if resync.is_none() {
+                let why = "this directory would have to be emptied, and nobody asks for that now";
+                return Err(CopyError::Sent(why.into()));
+            }
             // Listing nothing, it's a first copy that hasn't begun, which is
-            // what a crash from here on leaves.
+            // what a crash from here on leaves. So the request is done with.
             self.open = None;
             self.list(Held::default())?;
+            Request::remove(&self.dir)?;
             standby::settle(&self.dir, &Held::default(), false)?;
             self.on_disk.clear();
             self.generation = 0;
-            self.to_empty = false;
+            self.unfit = None;
             tracing::warn!("{}: emptied, to copy everything again", self.dir.display());
         } else if self.listed.is_none() {
             self.list(Held::default())?;
+        } else if let Some(resync) = resync {
+            match self.held() {
+                Some(_) => {
+                    let from = &self.from;
+                    let why = format!("this copy can follow {from} as it is, and does");
+                    resync.fail(&self.dir, &why)?;
+                }
+                // The last receiver emptied it, and was stopped.
+                None => Request::remove(&self.dir)?,
+            }
         }
         Ok(())
     }

@@ -28,6 +28,11 @@ impl Progress {
         *self.0.lock().unwrap() = Some(Step { name, percent });
     }
 
+    /// Nothing again, for another start in the same process.
+    pub fn clear(&self) {
+        *self.0.lock().unwrap() = None;
+    }
+
     pub fn get(&self) -> Option<Step> {
         *self.0.lock().unwrap()
     }

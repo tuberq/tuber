@@ -1,13 +1,11 @@
 # Replication: a standby that mirrors the files
 
-> **Status: built, experimental. 2026-12-22.** The primary's end
-> (`--replication-listen`), the standby (`--follow`) and `--promote` work, but
-> their flags are hidden from `--help`, and nothing has run in production. Not
-> built yet: the hourly check start (Running a standby, below), and what's under
-> Later. Proposed: changing roles without changing flags (below), which would
-> replace `--follow`, `--promote` and `--resync`. Dan agreed the direction on
-> 2026-12-11 and settled its questions on 2026-12-13 (Decisions, below). It
-> replaced a stream of WAL records, whose design is in
+> **Status: built, experimental. 2026-12-22.** `--replication-listen`, `--peer`,
+> `tuber promote` and `tuber resync` work, but are hidden from `--help`, and
+> nothing has run in production. Not built yet: the hourly check start (Running
+> a standby, below), and what's under Later. Dan agreed the direction on
+> 2026-12-11, and settled its questions on 2026-12-13 and 2026-12-22 (Decisions,
+> below). It replaced a stream of WAL records, whose design is in
 > `git show 2517dbe:ee/docs/replication.md`.
 
 ## Summary
@@ -27,7 +25,7 @@ To begin with:
 - one standby per primary (more, and standbys of standbys, can come later:
   below);
 - the primary answers clients without waiting for the standby (asynchronous);
-- a person decides to fail over and runs one command;
+- a person decides to fail over and runs one command, `tuber promote`;
 - the standby serves no jobs and no stats, only `/status`.
 
 ## Why files, not records
@@ -94,7 +92,7 @@ Three things follow:
    so the standby finishes and fsyncs a segment before it creates the next.
 
 The standby's files break it only partway from one manifest to a later one,
-and `--promote` takes that back first (How the standby applies a manifest,
+and promoting it takes that back first (How the standby applies a manifest,
 below).
 
 ## What the primary sends
@@ -179,7 +177,7 @@ have left at each step:
 
 **Wherever it stops, the directory can be made what the `mirror` file lists**
 (`standby::settle`), which is always a manifest's. A receiver that starts does
-that first, and so does `--promote`:
+that first, and so does a start that promotes it:
 
 - Stopped before step 3, the file still lists *a*. Segments newer than *a*'s
   are removed, and those longer than it says are cut. Nothing of *a* has been
@@ -192,9 +190,9 @@ already as listed. A process killed partway may have removed or cut that
 without reaching the fsync, and a power cut could still undo it.
 
 **A listed segment that's missing or short is damage:** it was fsynced before it
-was listed. `--promote` refuses, and so does a receiver. If the primary is gone
-and this copy is all there is, `--promote --wal-skip-corrupt` promotes it
-without what it lacks, and logs each such segment as an error. `tuber check`
+was listed. It isn't promoted, nor followed on with. If the primary is gone and
+this copy is all there is, `tuber promote --wal-skip-corrupt` goes on without
+what it lacks, and logs each such segment as an error. `tuber check --promote`
 says beforehand what that loses.
 
 **A failed write or fsync stops the receiver** (exit 74, as the server does,
@@ -224,28 +222,23 @@ isn't a crash image: an old WAL segment missing its end, or followed by a gap,
 could be missing deletes. It can still be promoted: settling it first takes
 that apply back, and what's left is what it held before the outage. So if the
 primary dies while the standby is catching up, there's an old copy to promote,
-not none. `--promote` logs when the copy last changed.
+not none. `tuber promote` says when the copy last changed.
 
-**A standby that doesn't match** is refused, naming the segment and why. The
-operator restarts its receiver with `--resync`: if the copy can't follow that
-primary, it's emptied and everything copied again. One that can is left as it
-is, so the flag can stay. Nothing is emptied until the primary has answered and
-is ready to send. That covers:
+**A standby that doesn't match** is refused, naming the segment and why. It
+stays as it is until `tuber resync` (below) empties it and everything is copied
+again. That covers:
 
 - an old primary rejoining after a failover, whose newest records were never
-  sent. Its directory has no `mirror` file, so its receiver refuses to start
-  without the flag, before it asks anyone;
+  sent;
 - a standby whose primary started with `--wal-skip-corrupt` and cut fsynced
-  data;
-- a standby pointed at the wrong primary, if their segment numbers overlap
-  (Decisions, below).
+  data.
 
-Two refusals `--resync` doesn't get past, since copying again wouldn't help:
+Three refusals a resync doesn't get past, since copying again wouldn't help:
 
+- **another queue's primary**, by its directory's id (below): `--peer` names the
+  wrong server;
 - **a primary of an older generation than what's in the directory.** Another
-  server has been promoted in its place, and is the one to follow. So a
-  promoted server started with `--follow <old primary> --resync` by mistake
-  isn't emptied;
+  server has been promoted in its place, and is the one to follow;
 - **a primary whose tuber is newer** (below).
 
 **Versions.** The standby writes the bytes as they come, but it has to be able
@@ -260,22 +253,152 @@ and a copy made that way didn't start. Even in this order, a copy can miss a
 body if its job is deleted and its segment compacted away while the copy runs;
 only a stopped server, or a filesystem snapshot, gives an exact copy.
 
-## Running a standby
+## Two servers, and which is the primary
 
 ```
 tuber server -b /data --max-storage-bytes 10g --metrics-port 9100 \
-  --follow primary:11310
+  --replication-listen 10.0.0.5:11310 --peer 10.0.0.6:11310
 ```
 
-`--follow` runs the receiver instead of the server, with the
-same image and flags. It:
+Both servers are given the same two flags, each naming the other, and they never
+change:
+
+- **The directory says what a server is** (`src/standby.rs`), so a restart comes
+  back in the right role.
+- **Promoting and resyncing are commands**, run once.
+- **A server asks the other before it serves**, and while it does, so an old
+  primary that comes back doesn't stay one.
+
+`--replication-listen` is open whichever the server is. It answers `GET /status`,
+which is what the other asks, and `/mirror` while it's the primary. It's
+required with `--peer`, or a promoted server couldn't take the old one as its
+standby. A server given only `--replication-listen` is a primary that never
+asks. `--peer` takes `host:port`, or `http://host[:port][/path]` for one behind
+a proxy.
+
+### What a server does
+
+| The directory is | The peer | The server |
+|---|---|---|
+| A primary's | Has a newer generation | Writes down that it's been replaced, and serves nothing |
+| A primary's | Is starting at a newer generation, so is being promoted | Serves nothing, and asks again every second |
+| A primary's | Is serving at the same generation, as after copying a directory by hand | Serves nothing, logs an error, and asks again every second |
+| A primary's | Anything else, or no answer in 3 s | Serves |
+| A standby's copy | Anything | Follows it, trying again until it's a primary that answers. Never serves |
+| Replaced | Anything | Serves nothing, until `tuber resync` or `tuber promote` |
+| Empty | Is a primary | Follows it |
+| Empty | Anything else | Waits, until the peer is a primary or `tuber promote` makes this one the first |
+
+- **A primary goes on asking**, every 5 seconds. If the peer has a newer
+  generation, it stops serving as cleanly as on a SIGTERM, closes its clients'
+  connections, and is replaced, all in the same process. If the peer serves at
+  the same generation, it logs an error and goes on: neither is the newer.
+- **`replaced` is written down**, in the `mirror` file, so a restart while the
+  peer is away doesn't bring the old jobs back.
+- **An empty directory never serves by itself.** That covers a primary whose
+  volume came back empty: it copies its jobs from the standby once that's
+  promoted, rather than serve none.
+- **`/status` is 503 with state `replaced` or `waiting`** for a server that needs
+  somebody to do something, and `tuber status` exits 1. A primary held back is
+  `starting`, with the step `asking its peer`.
+
+### `tuber promote`
+
+```
+docker exec tuber tuber promote -b /data
+kubectl exec tuber-b-0 -- tuber promote -b /data
+```
+
+It needs the data directory, not a port, so it could come before there's
+authentication. A signal couldn't say why it was refused, and `SIGUSR1` already
+means `drain`.
+
+1. **It checks.** It refuses if the first copy isn't whole, or if the peer still
+   answers: stop that first. The exception is a peer that's `waiting`, which has
+   nothing to serve. If there's no answer, it says that this doesn't prove the
+   peer has stopped, and how old the copy is, and goes on.
+2. **It writes a `request` file** in the directory, fsynced. From here a crash
+   or a restart finishes the job.
+3. **The running server sees it** within a second, asks its peer once more,
+   drops its link, and starts serving in the same process. That start makes the
+   directory what its list says, as a restarted receiver would, and goes on as
+   after a crash. It raises the generation (`Wal::promote_to`), so nothing is
+   answered under the old one, and removes the `mirror` file. Then it opens the
+   queue's port, and last, once it's `primary`, removes the request.
+4. **It waits** until that's done, and says so. If nothing is running on the
+   directory, it says the next start will do it. That can be any
+   `tuber server`, with `--peer` or not.
+
+**If that start crashes**, the next goes on with it. A start changes the
+directory, so before its first write it rewrites the `mirror` file to say that a
+promotion is under way, and to which generation. The next one doesn't go by the
+old list, isn't asked again, and raises the generation only if the last didn't
+get that far.
+
+**If it can't be done**, `tuber promote` says why and exits 1, and the server
+stays up as it was, to be asked again. For a damaged copy that's with
+`--wal-skip-corrupt`.
+
+On a replaced directory it means "go back to this one", as after promoting the
+wrong server. The other must be stopped, and this one's generation is raised
+past it, so the other is then the one replaced. On a primary's directory it does
+nothing.
+
+### `tuber resync`
+
+`tuber resync -b /data` leaves the same kind of request: empty this directory,
+and copy everything from the peer. It's for a server that was replaced, and for
+a standby the primary has refused, or whose copy is damaged.
+
+- It refuses on a primary's directory that hasn't been replaced, and on a copy
+  that can still follow, which only the primary can tell.
+- Nothing is emptied until the primary has answered and is ready to send. The
+  request waits for that, through restarts too.
+- What only that directory had is lost. For an old primary that's the jobs of
+  its last moment, so it isn't done without being asked for.
+
+There's one request at a time, and a later one replaces it.
+
+### The directory's id
+
+A peer's answer can stop a primary, so a mistyped `--peer` could stop a healthy
+one. So a directory has a random id, in the file `id` beside `lock`, made the
+first time it's served from with `--replication-listen`. A standby takes its
+primary's, and a promotion keeps it. The handshake and `/status` carry it. A
+server takes no notice of a peer whose id differs, beyond an error in the log,
+and a primary refuses such a standby, asked to resync or not.
+
+### In Kubernetes
+
+- **Two StatefulSets of one pod each**, alike but for `--peer`. In one of two
+  pods, a rolling update would wait for the standby to be ready, which it never
+  is. Tools that wait for a rollout, as `helm --wait` does, still will.
+- **Clients' Service** selects both pods, with `GET /status` as the readiness
+  probe. Only the primary is ready, so it moves to the promoted one by itself.
+- **Each pod has a Service for its link**, with `publishNotReadyAddresses`, as
+  a primary has to reach a standby that isn't ready.
+- **The liveness probe can't be `/status`**: a standby, or a long start, would
+  be killed for its 503. `GET /live` answers 200 for anything but `stuck`.
+- **When a node is unreachable**, power it off before promoting. That's the
+  fence. Force-deleting its pod isn't: it may still be running.
+- **With a network volume**, Kubernetes can start the one pod on another node
+  with its data, so a standby is mostly for local disks.
+
+## Running a standby
+
+Set one up by starting two servers with the flags above on empty directories,
+and `tuber promote` on one of them. To give a tuber that's already running a
+standby, restart it with the flags. The other needs nothing but an empty
+directory.
+
+A standby runs the receiver instead of the server. It:
 
 - holds the directory's `lock` exclusively, so neither a server nor
   `tuber check` runs on it meanwhile;
 - keeps the queue port closed, so a client with both addresses only ever
   reaches the primary;
-- answers `/status` on the metrics port: 503, state `standby`, its copy's
-  `generation`, and a `mirror` object (below), whose numbers are in
+- answers `/status` on the metrics port, and to its peer: 503, state `standby`,
+  its copy's `generation`, and a `mirror` object (below), whose numbers are in
   `/metrics` too. `/live` is 200 and `tuber status` exits 0, so a supervisor
   that goes by them leaves it running, as the image's health check does where
   `TUBER_METRICS_PORT` is set;
@@ -283,18 +406,19 @@ same image and flags. It:
   holds and their lengths (above), and when they last changed, or that its
   first copy isn't whole yet. It's text, with a CRC.
 
-A start without `--follow` on a directory with a `mirror` file refuses unless
-given `--promote` (Failover, below). A standby restarted with the wrong flags
-can't start handing out old jobs. `tuber check` on such a directory says it
-takes `--promote`, as it does for `--migrate-wal`, and promotes its own copy to
-show the result. It settles that copy before it reads any segment's version,
-as the start does, so a segment an unfinished apply left there doesn't count.
+A start without `--peer` on a directory with a `mirror` file refuses, unless
+`tuber promote` has been asked for (above). A standby restarted with the wrong
+flags can't start handing out old jobs. `tuber check` on such a directory says
+it needs `tuber promote`, as it does `--migrate-wal`, and promotes its own copy
+to show the result; `tuber check --promote` counts it as asked for. It settles
+that copy before it reads any segment's version, as the start does, so a segment
+an unfinished apply left there doesn't count.
 
 Its `mirror` object:
 
 | Field | What it says |
 |---|---|
-| `link` | `connected`, `connecting`, or `refused`: the primary answered, and won't have it |
+| `link` | `connected`, `connecting`, or `refused`: the primary answered, and won't have it, or what's in the directory can't follow it |
 | `trouble` | Why it isn't connected |
 | `whole` | Whether there's a copy to promote: `false` until the first is whole |
 | `changed` | When the copy last changed |
@@ -314,20 +438,16 @@ disk as the data, less where the filesystem can clone. Inside the data
 directory it needs no other mount; a receiver that starts, and a promote,
 remove one a crash left behind.
 
-The mirror copies only segments, `binlog.*` and `toast/body.*`: not `lock`,
-`.corrupt` copies or the `mirror` file.
+The mirror copies only segments, `binlog.*` and `toast/body.*`, and the `id`:
+not `lock`, `.corrupt` copies, or the `mirror` and `request` files.
 
 ## On the primary
 
-```
-tuber server -b /data --max-storage-bytes 10g --metrics-port 9100 \
-  --replication-listen 10.0.0.5:11310
-```
-
 `--replication-listen <addr>` stays hidden while this is experimental. It
 takes one standby at a time (more later: below); another is answered `503`, as
-one is that comes before the primary has read its WAL. The sender runs on a
-thread of its own, so reading files doesn't hold up the server's.
+one is that comes before the primary has read its WAL, or to a server that isn't
+the primary. The sender runs on a thread of its own, so reading files doesn't
+hold up the server's.
 
 **A primary that's stopped waits for its standby**, if one is connected: up to
 5 seconds, for it to have everything the last sync wrote. So promoting the
@@ -348,8 +468,8 @@ connection becomes the line protocol (`docs/auth.md`). The frames don't depend
 on it. It's there so the link comes in through tuber's HTTP front, as clients
 will:
 
-- **TLS** comes from a proxy in front, such as Caddy: `--follow
-  https://primary.example.com` will speak TLS to it once tuber's client does,
+- **TLS** comes from a proxy in front, such as Caddy: `--peer
+  https://b.example.com` will speak TLS to it once tuber's client does,
   and is refused until then. tuber's server does none itself. Tailscale already
   encrypts a link.
 - **Authentication** comes when tuber's HTTP front has it: following becomes a
@@ -368,7 +488,8 @@ the other.
 
 Every server reports its generation, the highest in its WAL's segment
 headers: `generation` in `/status`, `binlog-generation` in `stats`, and
-`tuber_binlog_generation` in `/metrics` (Split brain, below).
+`tuber_binlog_generation` in `/metrics` (Split brain, below). `/status` says it
+of a server that isn't serving too, and has the directory's `id`.
 
 The primary's `/status` stays 200 `primary`, and gains a `mirror` object:
 
@@ -401,30 +522,23 @@ The steps:
 1. **Fence the old primary**: stop it, and keep it stopped. If it can still
    be stopped cleanly, do: it hands the standby the last of its writes first
    (On the primary, above). Its containers use
-   `restart: unless-stopped`, so a host that comes back would start handing
-   out old jobs. If you can't reach it to stop it, fence it from outside:
+   `restart: unless-stopped`, so a host that comes back starts it, and it hands
+   out old jobs if it can't reach the new primary to hear that there is one. If
+   you can't reach it to stop it, fence it from outside:
    power it off, or cut its network, through the hosting provider. **No
    fence, no failover**: a primary you can't reach may still be serving
    clients that can (Split brain, below).
-2. **Promote the standby**: restart it with `--promote` instead of `--follow`.
-   The start refuses if the `mirror` file says the first copy was never whole.
-   Otherwise it makes the directory what the file lists, as a restarted
-   receiver would, and starts on it as after a crash. It bumps the generation
-   (`Wal::promote`) before the queue port opens, so nothing is answered under
-   the old one, removes the `mirror` file, and serves. On a directory without
-   a `mirror` file, `--promote` is an ordinary start, so it can stay in the
-   configuration.
-
-   **If that start crashes**, start it with `--promote` again. A start changes
-   the directory, so before its first write it rewrites the `mirror` file to
-   say that a promotion is under way, and to which generation. The next one
-   doesn't go by the old list, and raises the generation only if the last
-   didn't get that far. A receiver must refuse such a directory: it's no
-   longer the primary's.
+2. **Promote the standby**: `tuber promote -b /data` on its host. It refuses if
+   the old primary still answers it, but no answer proves nothing: step 1 is
+   yours.
 3. **Move the clients** to it, by DNS or configuration. A client with both
    addresses finds it unaided, since a fenced primary's port is closed.
-4. **Make the old primary a standby** once it's fixed:
-   `--follow <new primary> --resync`.
+4. **Make the old primary a standby** once it's fixed: start it as it always is.
+   It finds that it's been replaced, and serves nothing. Then
+   `tuber resync -b /data` there.
+
+To swap them back, do the same the other way round: stop, promote, start,
+resync.
 
 ## What a failover loses
 
@@ -474,14 +588,19 @@ What guards against it:
 - **A person fails over, and fences first** (Failover, above). No fence, no
   failover.
 - **A standby can't serve by mistake.** Its queue port is closed, and a start
-  on its directory refuses without `--promote`.
-- **Generations show it.** `--promote` bumps the generation before the new
+  on its directory refuses until somebody promotes it.
+- **An old primary stops itself** once it can reach the one that replaced it
+  (What a server does, above).
+- **Generations show it.** Promoting raises the generation before the new
   primary answers anything, and every server reports its own (On the primary,
   above). A monitor polling both hosts alerts when both answer `primary`.
 
 **The gap is a partition.** If you, Pedant and the standby can't reach the
 primary, but some clients can, you can't stop it, and a promotion makes two
-primaries. Fence it through the provider, or don't fail over.
+primaries. Fence it through the provider, or don't fail over. An old primary
+that stops itself shortens the time there are two, from until somebody notices
+to a few seconds after they can reach each other again. Puts it answered
+meanwhile are still lost when it's resynced.
 
 **A lease closes the gap** (Later). Three voters, the primary, the standby and
 a small third machine: the primary serves only while two of the three have
@@ -496,178 +615,6 @@ it has seen. That keeps clients from drifting back to an old primary that
 returns, but not from using a cut-off one, since a client sees only its side
 of a partition. Only tuber's own clients would do it (Later).
 
-## Proposed: changing roles without changing flags
-
-> **Proposed 2026-12-22. Its health checks are built, and the rest isn't**
-> (Building it, below). It would change decisions 1, 2 and 4 below, and build
-> two items from Later: promoting by a command, and the `replaced` state.
-
-Failing over now means changing a standby's flags: `--follow` out, `--promote`
-in. Where the flags live in git or a Kubernetes manifest, that's a deploy in an
-emergency, and a flag changed by hand may be put back by the next one. Wrong
-flags mostly just refuse to start. The exception is an old primary that comes
-back with the flags it had: it serves, so there are two.
-
-PostgreSQL keeps the role on disk (`standby.signal`), so a restart comes back in
-the right one. Tuber half does already, in the `mirror` file. This does the
-rest:
-
-- **The directory says what a server is.** Its flags say only who the other
-  one is, and never change.
-- **Promoting and resyncing are commands**, run once, not flags left on.
-- **A server asks the other before it serves**, so an old primary that comes
-  back stays shut.
-
-### Flags
-
-Both servers are given the same two, each naming the other:
-
-```
-tuber server -b /data --max-storage-bytes 10g --metrics-port 9100 \
-  --replication-listen 10.0.0.5:11310 --peer 10.0.0.6:11310
-```
-
-`--peer` replaces `--follow`, which would read wrongly on a primary.
-`--promote` and `--resync` go, but `tuber check --promote` stays, to show
-beforehand what promoting would find. `--replication-listen` is open on a
-standby too: it answers `/status` there, which is what a peer asks, and refuses
-`/mirror`, as a standby has no standby of its own yet. `--peer` needs
-`--replication-listen`, or a promoted server couldn't take the old one as its
-standby. A server given only `--replication-listen` behaves as it does now.
-
-### What a server does
-
-| The directory is | The peer | The server |
-|---|---|---|
-| A primary's | Has a newer generation | Writes down that it's been replaced, and serves nothing |
-| A primary's | Is serving at the same generation, as after copying a directory by hand | Serves nothing, logs an error, and asks again |
-| A primary's | Anything else, or no answer in 3 s | Serves |
-| A standby's copy | Anything | Follows it, trying again until it's a primary that answers. Never serves |
-| Replaced | Anything | Serves nothing, until `tuber resync` or `tuber promote` |
-| Empty | Is a primary | Follows it |
-| Empty | Anything else | Waits, until the peer is a primary or `tuber promote` makes this one the first |
-
-- **A primary goes on asking**, every 5 seconds. If the peer has a newer
-  generation, it stops serving as cleanly as on a SIGTERM, and is replaced.
-- **`replaced` is written down**, in the `mirror` file, so a restart while the
-  peer is away doesn't bring the old jobs back.
-- **An empty directory never serves by itself.** That covers a primary whose
-  volume came back empty: it copies its jobs from the standby once that's
-  promoted, where now it would serve none.
-- `/status` is 503 with state `replaced` or `waiting` for the two new cases.
-
-### `tuber promote`
-
-```
-docker exec tuber tuber promote -b /data
-kubectl exec tuber-b-0 -- tuber promote -b /data
-```
-
-It needs the data directory, not a port, so it can come before there's
-authentication. A signal couldn't say why it was refused, and `SIGUSR1` already
-means `drain`.
-
-1. **It checks.** It refuses if the first copy isn't whole, or if the primary
-   still answers, whatever state that's in: stop it first. If the primary
-   doesn't answer, it says that this doesn't prove it has stopped, and how old
-   the copy is, and goes on.
-2. **It writes a `request` file** in the directory, fsynced. From here a crash
-   or a restart finishes the job.
-3. **The running standby sees it** within a second, drops its link, and starts
-   serving in the same process, by the start `--promote` does now. The request
-   is removed last, after the `mirror` file.
-4. **It waits** until that's done, and says so. If nothing is running on the
-   directory, it says the next start will do it.
-
-On a replaced directory it means "go back to this one", as after promoting the
-wrong server. The other must be stopped, and this one's generation is raised
-past it, so the other is then the one replaced. On a primary's directory it does
-nothing.
-
-A damaged copy stops the start, as now. `tuber promote --wal-skip-corrupt`
-replaces the request with one that goes on without what's missing.
-
-### `tuber resync`
-
-`tuber resync -b /data` leaves the same kind of request: empty this directory,
-and copy everything from the peer. It's for a server that was replaced, and for
-a standby the primary has refused.
-
-- It refuses on a primary's directory that hasn't been replaced, and on a copy
-  that can still follow.
-- As now, nothing is emptied until the primary has answered and is ready to
-  send.
-- What only that directory had is lost. For an old primary that's the jobs of
-  its last moment, so it isn't done without being asked for.
-
-There's one request at a time, and a later one replaces it.
-
-### A directory id
-
-Decision 4 put this off because pointing a standby at the wrong primary cost
-the primary nothing. Now a peer's answer can stop a primary, so a mistyped
-`--peer` could stop a healthy one.
-
-So a directory gets a random id, in a file beside `lock`, when it first starts
-as a primary with `--peer`. A standby takes its primary's, and a promotion keeps
-it. The handshake and the listener's `/status` carry it, and a server takes no
-notice of a peer whose id differs, beyond an error in the log. It also means
-`tuber resync` can't empty a copy to follow some other queue.
-
-### What it doesn't solve
-
-**A primary cut off from its peer still serves**, and has to be fenced. This
-shortens the time there are two, from until somebody notices to a few seconds
-after they can reach each other again. Puts the old primary answered meanwhile
-are still lost when it's resynced. Only a lease closes the gap (Later).
-
-### Kubernetes
-
-- **Two StatefulSets of one pod each**, alike but for `--peer`. In one of two
-  pods, a rolling update would wait for the standby to be ready, which it never
-  is. Tools that wait for a rollout, as `helm --wait` does, still will.
-- **Clients' Service** selects both pods, with `GET /status` as the readiness
-  probe. Only the primary is ready, so it moves to the promoted one by itself.
-- **Each pod has a Service for its link**, with `publishNotReadyAddresses`, as
-  a primary has to reach a standby that isn't ready.
-- **The liveness probe can't be `/status`**: a standby, or a long start, would
-  be killed for its 503. `GET /live` answers 200 for anything but `stuck`.
-- **When a node is unreachable**, power it off before promoting. That's the
-  fence. Force-deleting its pod isn't: it may still be running.
-- **With a network volume**, Kubernetes can start the one pod on another node
-  with its data, so a standby is mostly for local disks.
-
-### Health checks in Docker
-
-In 0.36.0 the image's `HEALTHCHECK` runs `tuber stats` against the queue's port,
-which a standby keeps closed, so Docker always calls one unhealthy. Since then,
-where `TUBER_METRICS_PORT` is set, it runs `tuber status`, which prints what
-`/status` says, and exits 0 for a primary, one that's draining (a restart would
-end the drain) or a standby, and 1 for anything else. It also shows how far
-behind a standby is from inside the image, which has no `curl`.
-
-### Building it
-
-1. **Built:** `tuber status`, `/live` and the `HEALTHCHECK`. These are useful
-   without the rest.
-2. The id, `--peer`, the commands and `replaced`. The link's version goes up, so
-   both servers need the same release.
-
-Tests: each row of the table; every image a crash could leave from the request
-to its removal, and that going on from it ends in the role asked for; real
-binaries that swap roles twice with no flag changed; and an old primary that
-comes back while its peer is unreachable, and stops once it can reach it.
-
-### Settled
-
-Dan, 2026-12-22:
-
-1. **A running primary stops itself** when its peer has a newer generation,
-   rather than only refusing at a start. It's the only case where tuber stops
-   serving on another server's word, and the id is what makes that safe.
-2. **The old flags go at once**: `--follow`, `--promote` and `--resync`. They're
-   hidden and experimental, and nothing runs with them.
-
 ## More standbys, and standbys of standbys
 
 Neither is in the first build, and nothing above rules either out.
@@ -680,22 +627,20 @@ waits for none of them, and a slow standby is dropped without touching the
 others. What changes:
 
 - **`/status`'s `mirror` object** becomes a list, one entry per standby.
-- **Failover promotes the standby furthest ahead**, then restarts the others
-  with `--follow <new primary>`. Each of them holds the start of the promoted
-  one's files, so it joins as after an outage, without `--resync`: a promote
-  start on a whole manifest cuts nothing (the WAL ends on a record boundary at
-  every fsync, and TOAST reaches past every `ToastMark`), and only adds
-  segments after. A standby ahead of the one promoted holds records the new
-  primary never had, so it's refused and needs `--resync`.
+- **`--peer` names each of the others**, and a standby follows whichever is the
+  primary.
+- **Failover promotes the standby furthest ahead**. Each of the others holds the
+  start of the promoted one's files, so it joins as after an outage, without a
+  resync: a promoting start on a whole manifest cuts nothing (the WAL ends on a
+  record boundary at every fsync, and TOAST reaches past every `ToastMark`), and
+  only adds segments after. A standby ahead of the one promoted holds records
+  the new primary never had, so it's refused and needs `tuber resync`.
 - **To find the one furthest ahead**, compare the standbys' `/status`: each
   says how far it has applied, as a WAL segment and offset.
-- **Point the others at the new primary soon.** One still following the old
-  primary would follow it again if it came back.
 
 **Standbys of standbys.** A standby's directory is a crash image each time it
 finishes an apply, and the manifest it just applied describes its files
-exactly. So, given `--replication-listen`, its receiver can publish that
-manifest to a sender of its own, as the engine does on the primary. The sender
+exactly. So its receiver can publish that manifest to a sender of its own, as the engine does on the primary. The sender
 is the same code.
 
 With primary → A → B:
@@ -721,11 +666,16 @@ With primary → A → B:
 - The receiver's fsyncs go through the stores' own helpers
   (`body_store::fsync_file` and `fsync_dir`, made public), so the crash
   simulator records the standby's images too.
-- `--promote`, and refusing a `mirror` file without it, are the start's
-  (`src/standby.rs`: `Promotion`), so `tuber check` runs them too. The receiver
-  uses the same module to write the file (`MirrorFile`, `Held`) and to settle
-  its directory, and takes the directory's lock with `wal::DirLock`. `--promote`
-  is hidden from `--help` while the rest is.
+- **What a directory says of its server** (`src/standby.rs`): the `mirror` file
+  (`MirrorFile`, `Held`), the `request` (`Request`) and the `id` (`DirId`).
+  Promoting, and refusing to serve without it, are the start's (`Promotion`), so
+  `tuber check` runs them too. The receiver settles its directory with the same
+  module, and takes the directory's lock with `wal::DirLock`.
+- `tuber promote` and `tuber resync` (`src/cmd_promote.rs`), and reading another
+  server's `/status` (`cmd_status::ask`).
+- A server that can be stopped without a signal (`ServerConfig::stop`), and
+  whose `/status` outlives it (`ServerConfig::status`), for a process that
+  changes roles.
 - The HTTP upgrade, for any protocol (`src/http.rs`), and a command line whose
   hook can run something other than the server (`cli::Start`).
 - The generation in `/status`, `stats` and `/metrics`.
@@ -733,10 +683,12 @@ With primary → A → B:
 **`ee/` (BUSL).** In `ee/replication/`:
 
 - `mod.rs`: the flags, and what they start.
-- `primary.rs`: the listener, the handshake's checks and the sender.
-- `follower.rs`: the standby's process: connecting, reading the link, and its
-  `/status`. The disk is written on a thread of its own, so a slow fsync
-  doesn't stop the standby saying it's alive.
+- `node.rs`: one of two servers. It runs what the directory calls for, looks for
+  requests, and asks the peer. What an answer means is `Own::hears`.
+- `primary.rs`: the listener (`Door`), the handshake's checks and the sender.
+- `follower.rs`: a standby's connecting, reading the link, and its part of
+  `/status`. The disk is written on a thread of its own, so a slow fsync doesn't
+  stop the standby saying it's alive.
 - `copy.rs`: the standby's directory, and every write to it.
 - `wire.rs`: the frames. Each has a CRC, since nothing reads the copy until
   it's promoted.
@@ -749,41 +701,41 @@ With primary → A → B:
 - **Every image of a standby can be promoted**
   (`src/server/promote_tests.rs`). Apply one of a run's manifests over another,
   the next or a much later one, and at each fsync and removal take what a crash
-  could leave. `--promote` on it finds exactly what the manifest it lists had,
-  raises the generation once, and cuts nothing. So does one after a crash while
-  promoting, and one after a kill, a start that answers a put, and then a power
-  cut. The apply there is the least that keeps to this design, and
-  `ee/tests/crash.rs` runs the same with the receiver's.
+  could leave. Until it's asked, a start refuses; then it finds exactly what the
+  manifest it lists had, raises the generation once, and cuts nothing. So does
+  one after a crash anywhere from the request to its removal, and one after a
+  kill, a start that answers a put, and then a power cut. A replaced server that
+  is gone back to is put through the same. The apply there is the least that
+  keeps to this design, and `ee/tests/crash.rs` runs the same with the
+  receiver's.
 - **A receiver goes on from wherever the last one stopped**
   (`ee/tests/crash.rs`). From every image a crash of it could leave, one
   started again ends with the primary's files, byte for byte, and no others.
+  So does one asked to resync, which empties nothing until it's asked, and is
+  never served from.
+- **What a primary makes of its peer's answers** (`ee/replication/node.rs`),
+  each row of the table.
 - **The link** (`ee/tests/link_test.rs`), both ends in one process. Cut off
   partway through a first copy; away while segments are removed; a segment
-  removed before it was sent; either end silent; and each refusal, with what
-  `--resync` then does.
-- **Real binaries** (`ee/tests/binary_test.rs`). SIGKILL the primary under
-  load, promote the standby, and check its jobs are what the primary had after
-  some number of its steps, within the lag. Stop a primary cleanly and check
-  nothing is lost, then bring it back as the standby, and swap them again.
-  Restart either end. Fail the standby's disk.
+  removed before it was sent; either end silent; a server that stops being the
+  primary; and each refusal, with what a resync then does.
+- **Real binaries** (`ee/tests/binary_test.rs`), whose flags never change.
+  SIGKILL the primary under load, promote the standby, and check its jobs are
+  what the primary had after some number of its steps, within the lag. Swap the
+  two cleanly three times, and check nothing is lost. Bring an old primary back
+  while its peer is out of reach, and check it stops once it isn't. Empty
+  directories, a damaged copy, one directory copied by hand, and another queue's
+  server. Restart either end. Fail the standby's disk.
 
 ## Later
 
-- **The `replaced` state.** A primary given its peers' addresses asks each at
-  startup, through `/status`, for the newest generation it holds. If any
-  holds a newer one than its own, it refuses to serve (`/status`: 503
-  `replaced`). The promoted standby knows, and so does a standby that follows
-  it. If none answers, it starts: otherwise a primary couldn't restart while
-  its standbys were down. Asking every few seconds as well would stop a
-  cut-off primary once the network heals. A backstop for fencing, not a
-  substitute.
-- **A rewind** instead of `--resync`, as `pg_rewind` does. A standby ahead of
+- **A rewind** instead of a resync, as `pg_rewind` does. A standby ahead of
   the promoted one, or the old primary, cuts each segment back to the new
   primary's length where the bytes before match, and removes the segments the
   new primary doesn't have. One with a number the new primary also has, but
   an older generation, is from the old line, and goes too. It discards only
   what the new primary never had, which the failover lost anyway.
-- **`--promote` checks the other standbys**, given their addresses, and
+- **`tuber promote` checks the other standbys**, once there can be some, and
   refuses if one is further ahead, unless forced.
 - **Clients check the generation** (Split brain, above).
 - **Synchronous mode**: answer a put only once the standby has it. Nothing
@@ -792,31 +744,33 @@ With primary → A → B:
   (On the primary, above).
 - **The lease** (Split brain, above), as Patroni does, and with it
   **automatic failover**.
-- **Promoting by a command**, a `POST` through the same HTTP front, allowed
-  to a group, once it has authentication. Until then, anything that could
-  reach the port could promote.
+- **Promoting by a `POST`** through the same HTTP front, allowed to a group,
+  once it has authentication. Until then, anything that could reach the port
+  could promote.
 - **Replay on the standby**, if a start turns out too slow.
 
 ## Decisions
 
-Settled 2026-12-13. The proposal above would change 1, 2 and 4.
+Settled 2026-12-13, but for 1, 2 and 4, which changed on 2026-12-22 when Dan
+settled how two servers change roles:
 
-1. **A flag, not a subcommand.** `tuber server --follow` keeps one image, one
-   set of flags and `/status` on the same port, and promotion is a change of
-   flag. A `tuber mirror` subcommand would have kept the receiver out of the
-   server's code.
-2. **Promote by restarting with `--promote`.** It adds no new way in. A
-   signal or a `POST` would avoid editing the standby's configuration in an
-   emergency, but anything that could reach the port could promote it, so
-   commands wait for authentication (Later).
+1. **Two flags that never change, on `tuber server`.** At first a standby was a
+   server given `--follow`, and failing over meant changing its flags. Where
+   those live in git or a Kubernetes manifest, that's a deploy in an emergency,
+   and one changed by hand may be put back by the next deploy. An old primary
+   that came back with the flags it had served, so there were two. PostgreSQL
+   keeps the role on disk too (`standby.signal`). `--follow`, `--promote` and
+   `--resync` went at once: they were hidden and experimental, and nothing ran
+   with them.
+2. **Promote and resync by commands that need the directory**, not a port, as
+   anything that could reach a port could promote. A `POST` waits for
+   authentication (Later).
 3. **The check start runs hourly**, in `mirror-check/` (Running a standby,
    above).
-4. **No directory id, for now.** Without one, a standby pointed at the wrong
-   primary is refused only where their segment numbers overlap. Otherwise it
-   quietly becomes a copy of that primary. A
-   random id written once beside `lock`, and checked in the handshake, would
-   refuse it. It can wait: the operator names the primary, and nothing is lost
-   on the primary's side.
+4. **A directory has an id**, since a peer's answer can stop a primary. **A
+   running primary stops itself** when its peer has a newer generation, rather
+   than only refuse at a start. It's the only case where tuber stops serving on
+   another server's word, and the id is what makes that safe.
 5. **The link is an HTTP upgrade**, so it gets TLS from a proxy now, and
    authentication, with permissions by group, when tuber's HTTP front does
    (On the primary, above). A raw TCP link would have needed its own of each.

@@ -9,7 +9,7 @@
 //! read, and a serving server's engine is asked.
 
 use std::collections::VecDeque;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 use super::*;
 use crate::mirror::Reports;
@@ -20,15 +20,17 @@ use crate::progress::{Progress, Step};
 /// 2 to 5 seconds, so it's under those.
 const ENGINE_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// What the HTTP endpoints know of the server.
+/// What the HTTP endpoints know of the server. One for the process, whatever it
+/// does in turn: a standby that's promoted starts a server, and one that's
+/// replaced stops it.
 #[derive(Default)]
 pub struct Status {
     /// What the start is doing, until it's done.
     pub progress: Progress,
     phase: Mutex<Phase>,
-    queue_addr: OnceLock<String>,
-    /// What the mirror's link says of itself, on either end of one.
-    mirror: OnceLock<Arc<dyn Reports>>,
+    queue_addr: Mutex<Option<String>>,
+    /// What the server says of its place beside another, if it has one.
+    mirror: Mutex<Option<Arc<dyn Reports>>>,
 }
 
 #[derive(Default)]
@@ -40,8 +42,9 @@ enum Phase {
     /// engine, and the WAL's lock, for good.
     Serving(mpsc::WeakSender<EngineMsg>),
     Stopping,
-    /// A standby's receiver, which serves nothing.
-    Standby,
+    /// Serves nothing until something changes: a standby, or what else its
+    /// [`Reports::state`] says.
+    NotServing,
 }
 
 /// What the engine says of itself.
@@ -182,33 +185,47 @@ impl Report {
 
 impl Status {
     /// Where the queue listens, once it does: `/metrics` gathers from there.
-    pub fn queue_addr(&self) -> Option<&str> {
-        self.queue_addr.get().map(String::as_str)
+    pub fn queue_addr(&self) -> Option<String> {
+        self.queue_addr.lock().unwrap().clone()
     }
 
-    /// Set once; later calls do nothing.
     pub fn set_queue_addr(&self, addr: String) {
-        let _ = self.queue_addr.set(addr);
+        *self.queue_addr.lock().unwrap() = Some(addr);
     }
 
-    /// Have `/status` and `/metrics` say what `reports` does of the mirror's
-    /// link. Set once; later calls do nothing.
+    /// Have `/status` and `/metrics` say what `reports` does from now on.
     pub fn report_mirror(&self, reports: Arc<dyn Reports>) {
-        let _ = self.mirror.set(reports);
+        *self.mirror.lock().unwrap() = Some(reports);
     }
 
-    /// This is a standby's receiver, not a server.
-    pub fn following(&self) {
-        *self.phase.lock().unwrap() = Phase::Standby;
+    fn mirror(&self) -> Option<Arc<dyn Reports>> {
+        self.mirror.lock().unwrap().clone()
     }
 
-    pub fn is_standby(&self) -> bool {
-        matches!(*self.phase.lock().unwrap(), Phase::Standby)
+    /// A server is starting, perhaps not this process's first.
+    pub fn starting(&self) {
+        self.progress.clear();
+        *self.phase.lock().unwrap() = Phase::Starting;
+    }
+
+    /// There's no server for now, and `reports` says why.
+    pub fn not_serving(&self, reports: Arc<dyn Reports>) {
+        self.report_mirror(reports);
+        *self.queue_addr.lock().unwrap() = None;
+        *self.phase.lock().unwrap() = Phase::NotServing;
+    }
+
+    pub fn is_starting(&self) -> bool {
+        matches!(*self.phase.lock().unwrap(), Phase::Starting)
+    }
+
+    pub fn is_not_serving(&self) -> bool {
+        matches!(*self.phase.lock().unwrap(), Phase::NotServing)
     }
 
     /// The link's part of `/metrics`: empty without one.
     pub fn mirror_metrics(&self) -> String {
-        self.mirror.get().map(|m| m.metrics()).unwrap_or_default()
+        self.mirror().map(|m| m.metrics()).unwrap_or_default()
     }
 
     pub(super) fn serving(&self, engine: &mpsc::Sender<EngineMsg>) {
@@ -224,36 +241,43 @@ impl Status {
     pub(super) fn engine(&self) -> Option<mpsc::Sender<EngineMsg>> {
         match &*self.phase.lock().unwrap() {
             Phase::Serving(engine) => engine.upgrade(),
-            Phase::Starting | Phase::Stopping | Phase::Standby => None,
+            Phase::Starting | Phase::Stopping | Phase::NotServing => None,
         }
     }
 
     pub async fn report(&self) -> Report {
-        let mut report = self.state().await;
-        if let Some(mirror) = self.mirror.get() {
-            report.add("mirror", &mirror.status());
+        let mirror = self.mirror();
+        let (mut report, has_generation) = self.state(mirror.as_deref()).await;
+        let Some(mirror) = mirror else {
+            return report;
+        };
+        // Where a serving one has it, so that a monitor, or the other server,
+        // can compare the two.
+        if !has_generation && let Some(generation) = mirror.generation() {
+            report.add("generation", &generation.to_string());
         }
+        if let Some(id) = mirror.id() {
+            report.add("id", &format!(r#""{id}""#));
+        }
+        report.add("mirror", &mirror.status());
         report
     }
 
-    async fn state(&self) -> Report {
+    /// The state, and whether it says the WAL's generation.
+    async fn state(&self, mirror: Option<&dyn Reports>) -> (Report, bool) {
         let engine = match &*self.phase.lock().unwrap() {
-            Phase::Starting => return Report::starting(self.progress.get()),
+            Phase::Starting => return (Report::starting(self.progress.get()), false),
             Phase::Serving(engine) => engine.clone(),
-            Phase::Stopping => return Report::new(NOT_SERVING, "stopping"),
-            Phase::Standby => {
-                let mut report = Report::new(NOT_SERVING, "standby");
-                // Where a primary has it, so a monitor can compare the two.
-                if let Some(generation) = self.mirror.get().and_then(|m| m.generation()) {
-                    report.add("generation", &generation.to_string());
-                }
-                return report;
+            Phase::Stopping => return (Report::new(NOT_SERVING, "stopping"), false),
+            Phase::NotServing => {
+                let state = mirror.map_or("standby", |m| m.state());
+                return (Report::new(NOT_SERVING, state), false);
             }
         };
         match tokio::time::timeout(ENGINE_TIMEOUT, ask(&engine)).await {
-            Ok(Some(health)) => Report::of(health),
+            Ok(Some(health)) => (Report::of(health), health.generation.is_some()),
             // Too slow to answer, or gone.
-            Ok(None) | Err(_) => Report::new(BROKEN, "stuck"),
+            Ok(None) | Err(_) => (Report::new(BROKEN, "stuck"), false),
         }
     }
 }
@@ -427,7 +451,7 @@ mod tests {
 
         status.stopping();
         assert!(live(&status, get).await.starts_with("HTTP/1.1 200 "));
-        status.following();
+        status.not_serving(Arc::new(Link));
         assert!(live(&status, get).await.starts_with("HTTP/1.1 200 "));
     }
 
@@ -436,8 +460,7 @@ mod tests {
     #[tokio::test]
     async fn a_standby_reports_its_link_and_its_copys_generation() {
         let status = Status::default();
-        status.report_mirror(Arc::new(Link));
-        status.following();
+        status.not_serving(Arc::new(Link));
         let json = r#"{"state":"standby","generation":3,"mirror":{"connected":true}}"#;
         let expected = Report {
             code: 503,
@@ -454,8 +477,45 @@ mod tests {
         status.report_mirror(Arc::new(Link));
         assert_eq!(
             status.report().await.json,
-            r#"{"state":"starting","mirror":{"connected":true}}"#
+            r#"{"state":"starting","generation":3,"mirror":{"connected":true}}"#
         );
+    }
+
+    /// One process, which serves nothing, then starts a server, then stops it.
+    #[tokio::test]
+    async fn a_status_follows_the_server_from_one_role_to_the_next() {
+        struct Waiting;
+        impl Reports for Waiting {
+            fn status(&self) -> String {
+                "{}".into()
+            }
+            fn state(&self) -> &'static str {
+                "waiting"
+            }
+            fn id(&self) -> Option<crate::standby::DirId> {
+                Some(crate::standby::DirId([10; 16]))
+            }
+        }
+        let status = Status::default();
+        let waiting = r#"{"state":"waiting","id":"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a","mirror":{}}"#;
+        status.not_serving(Arc::new(Waiting));
+        assert_eq!(status.report().await.json, waiting);
+
+        status.report_mirror(Arc::new(Link));
+        status.starting();
+        status.progress.set("reading");
+        assert!(status.report().await.json.contains(r#""step":"reading""#));
+        let (tx, _rx) = mpsc::channel(8);
+        status.serving(&tx);
+        status.set_queue_addr("127.0.0.1:1".into());
+        assert!(status.engine().is_some());
+
+        status.not_serving(Arc::new(Waiting));
+        assert_eq!(status.report().await.json, waiting);
+        assert!(status.engine().is_none() && status.queue_addr().is_none());
+        // Not what the first start was at.
+        status.starting();
+        assert!(!status.report().await.json.contains("step"));
     }
 
     #[test]

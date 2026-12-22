@@ -1,6 +1,7 @@
-//! Starting the real binary on a standby's copy: refused, unless it's given
-//! `--promote`. What a crash partway through leaves is the crash tests'
-//! business (`src/server/promote_tests.rs`).
+//! Starting the real binary on a standby's copy: refused, until `tuber promote`
+//! has asked for it. What a crash partway through leaves is the crash tests'
+//! business (`src/server/promote_tests.rs`), and a server that's running when
+//! it's asked `ee/tests/binary_test.rs`'s.
 //!
 //! A stopped server's directory stands in for a standby's here, with the
 //! `mirror` file its receiver would have written. The real one's tests are
@@ -13,7 +14,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use tuber::mirror::{Durable, Store};
-use tuber::standby::{CHECK_FOLDER, FILE, Held, MirrorFile, State};
+use tuber::standby::{CHECK_FOLDER, FILE, Held, MirrorFile, REQUEST_FILE, State};
 
 const PATIENCE: Duration = Duration::from_secs(10);
 
@@ -33,9 +34,23 @@ fn command(dir: &Path, args: &[&str]) -> Command {
         .arg(dir.join("wal"))
         .arg("-l")
         .arg(format!("unix:{}", dir.join("sock").display()))
-        .args(args)
-        .env_remove("TUBER_PROMOTE");
+        .args(args);
     cmd
+}
+
+/// `tuber promote` or `tuber resync` on `dir`'s WAL, which nothing is running
+/// on: its exit status, and what it said.
+fn ask(dir: &Path, args: &[&str]) -> (i32, String) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_tuber"));
+    cmd.args(args).arg("-b").arg(dir.join("wal"));
+    let out = cmd.output().unwrap();
+    (out.status.code().unwrap(), said(&out))
+}
+
+fn promote(dir: &Path) {
+    let (code, said) = ask(dir, &["promote"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("the next start"), "{said}");
 }
 
 /// Start it, and connect once it serves.
@@ -111,6 +126,9 @@ impl Client {
     }
 }
 
+/// Where nothing answers.
+const PRIMARY: &str = "127.0.0.1:1";
+
 /// Write the `mirror` file a standby holding all that's in `wal` would have.
 fn make_a_standbys(wal: &Path, whole: bool) {
     let segments = |store: Store| {
@@ -127,7 +145,7 @@ fn make_a_standbys(wal: &Path, whole: bool) {
         toast: segments(Store::Toast),
     };
     let file = MirrorFile {
-        from: "primary:11310".into(),
+        from: PRIMARY.into(),
         state: State::Following(held),
     };
     file.write(wal).unwrap();
@@ -149,7 +167,7 @@ fn standby(dir: &Path) {
 }
 
 #[test]
-fn a_standbys_copy_is_served_only_with_promote() {
+fn a_standbys_copy_is_served_only_once_it_is_promoted() {
     let dir = tempfile::tempdir().unwrap();
     let wal = dir.path().join("wal");
     standby(dir.path());
@@ -157,26 +175,60 @@ fn a_standbys_copy_is_served_only_with_promote() {
     std::fs::write(wal.join(CHECK_FOLDER).join("binlog.000001"), b"x").unwrap();
 
     let said = refused(dir.path(), &[]);
-    assert!(said.contains("standby's copy of primary:11310"), "{said}");
-    assert!(said.contains("--promote"), "{said}");
+    assert!(said.contains("standby's copy of 127.0.0.1:1"), "{said}");
+    assert!(said.contains("tuber promote -b"), "{said}");
     assert!(wal.join(FILE).exists(), "the refusal changed it");
 
-    let (server, mut client) = serve(dir.path(), &["--promote"]);
+    // It can't know that the primary has stopped, and says so, and how old
+    // the copy is.
+    let (code, said) = ask(dir.path(), &["promote"]);
+    assert_eq!(code, 0, "{said}");
+    for text in ["doesn't prove", "2026-12-15T16:37:14Z", "the next start"] {
+        assert!(said.contains(text), "no {text:?} in {said}");
+    }
+    let (server, mut client) = serve(dir.path(), &[]);
     assert_eq!(client.stat("binlog-generation"), 1);
     assert_eq!(client.stat("current-jobs-reserved"), 1);
-    assert!(!wal.join(FILE).exists());
-    assert!(!wal.join(CHECK_FOLDER).exists());
+    for gone in [FILE, REQUEST_FILE, CHECK_FOLDER] {
+        assert!(!wal.join(gone).exists(), "{gone}");
+    }
     // The worker finds the promoted standby, and has its job still.
     client.ck("session w1", "SESSION resumed");
     client.ck("delete 1", "DELETED");
     drop(server);
 
-    // Left set, it does nothing more; nor is it needed.
-    for args in [&["--promote"][..], &[]] {
-        let (_server, mut client) = serve(dir.path(), args);
-        assert_eq!(client.stat("binlog-generation"), 1, "{args:?}");
-        assert_eq!(client.stat("current-jobs-ready"), 1, "{args:?}");
+    // Asked again, there's nothing to do.
+    let (code, said) = ask(dir.path(), &["promote"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("nothing to do"), "{said}");
+    assert!(!wal.join(REQUEST_FILE).exists());
+    let (_server, mut client) = serve(dir.path(), &[]);
+    assert_eq!(client.stat("binlog-generation"), 1);
+    assert_eq!(client.stat("current-jobs-ready"), 1);
+}
+
+/// What `tuber resync` and `tuber promote` won't leave a request for.
+#[test]
+fn what_cannot_be_asked_of_a_directory_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let wal = dir.path().join("wal");
+    for command in ["promote", "resync"] {
+        let (code, said) = ask(dir.path(), &[command]);
+        assert_eq!(code, 1, "{said}");
+        assert!(said.contains("is not a directory"), "{said}");
     }
+    std::fs::create_dir(&wal).unwrap();
+    let (code, said) = ask(dir.path(), &["resync"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("is empty"), "{said}");
+
+    // It would be emptied.
+    let (server, _) = serve(dir.path(), &[]);
+    let (code, said) = ask(dir.path(), &["resync"]);
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains("nothing has replaced it"), "{said}");
+    drop(server);
+    assert!(!wal.join(REQUEST_FILE).exists());
 }
 
 #[test]
@@ -184,8 +236,10 @@ fn a_copy_that_was_never_whole_is_not_promoted() {
     let dir = tempfile::tempdir().unwrap();
     standby(dir.path());
     make_a_standbys(&dir.path().join("wal"), false);
-    let said = refused(dir.path(), &["--promote"]);
+    let (code, said) = ask(dir.path(), &["promote"]);
+    assert_eq!(code, 1, "{said}");
     assert!(said.contains("never finished"), "{said}");
+    refused(dir.path(), &[]);
 }
 
 #[test]
@@ -193,11 +247,10 @@ fn a_copy_whose_mirror_file_is_unreadable_is_not_promoted() {
     let dir = tempfile::tempdir().unwrap();
     standby(dir.path());
     std::fs::write(dir.path().join("wal").join(FILE), b"tuber-mirror 1\n").unwrap();
-    for args in [&[][..], &["--promote"]] {
-        refused(dir.path(), args);
-    }
-    let said = refused(dir.path(), &["--promote"]);
+    let (code, said) = ask(dir.path(), &["promote"]);
+    assert_eq!(code, 1, "{said}");
     assert!(said.contains("can't be read"), "{said}");
+    refused(dir.path(), &[]);
 }
 
 /// `tuber check` on `dir`'s WAL: its exit status and report.
@@ -208,18 +261,17 @@ fn check(dir: &Path, args: &[&str]) -> (i32, String) {
         .arg("--scratch")
         .arg(dir)
         .args(args)
-        .env_remove("TUBER_PROMOTE")
         .output()
         .unwrap();
     (out.status.code().unwrap(), said(&out))
 }
 
 #[test]
-fn tuber_check_says_a_standbys_copy_takes_promote_and_shows_the_result() {
+fn tuber_check_says_a_standbys_copy_needs_promoting_and_shows_the_result() {
     let dir = tempfile::tempdir().unwrap();
     let wal = dir.path().join("wal");
     standby(dir.path());
-    // Appended since the last manifest: a start with --promote cuts it.
+    // Appended since the last manifest: promoting it cuts it.
     let newest = Store::Wal.path(&wal, *Store::Wal.segments(&wal).unwrap().last().unwrap());
     let mut f = std::fs::OpenOptions::new()
         .append(true)
@@ -230,7 +282,7 @@ fn tuber_check_says_a_standbys_copy_takes_promote_and_shows_the_result() {
     let (code, report) = check(dir.path(), &[]);
     assert_eq!(code, 1, "{report}");
     assert!(
-        report.contains("refuses: needs --promote (it's a standby's copy)"),
+        report.contains("refuses: needs tuber promote (it's a standby's copy)"),
         "{report}"
     );
     assert!(report.contains("2 (ready 1, reserved 1,"), "{report}");
@@ -238,9 +290,13 @@ fn tuber_check_says_a_standbys_copy_takes_promote_and_shows_the_result() {
     let (code, report) = check(dir.path(), &["--promote"]);
     assert_eq!(code, 0, "{report}");
     assert!(
-        report.contains("opens cleanly, promoting a standby's copy (--promote)"),
+        report.contains("opens cleanly, promoting a standby's copy (tuber promote)"),
         "{report}"
     );
+    // Asked for already, it needn't be told.
+    promote(dir.path());
+    let (code, report) = check(dir.path(), &[]);
+    assert_eq!(code, 0, "{report}");
     assert!(report.contains("Changes    none"), "{report}");
     assert!(wal.join(FILE).exists(), "checked on a copy");
 
@@ -249,6 +305,36 @@ fn tuber_check_says_a_standbys_copy_takes_promote_and_shows_the_result() {
     let (code, report) = check(dir.path(), &["--promote"]);
     assert_eq!(code, 1, "{report}");
     assert!(report.contains("never finished"), "{report}");
+}
+
+/// The other two a start does something about first: one that another server
+/// replaced, and one whose promotion was cut short, which nobody has to ask for
+/// again.
+#[test]
+fn tuber_check_says_which_kind_of_directory_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    standby(dir.path());
+    let is = |state| {
+        let from = PRIMARY.into();
+        let file = MirrorFile { from, state };
+        file.write(&dir.path().join("wal")).unwrap();
+    };
+    is(State::Replaced { generation: 6 });
+    let (code, report) = check(dir.path(), &[]);
+    assert_eq!(code, 1, "{report}");
+    assert!(
+        report.contains("refuses: needs tuber promote (another server has replaced it)"),
+        "{report}"
+    );
+    let said = refused(dir.path(), &[]);
+    assert!(said.contains("replaced it, at generation 6"), "{said}");
+
+    is(State::Promoting { generation: 7 });
+    let (code, report) = check(dir.path(), &[]);
+    assert_eq!(code, 0, "{report}");
+    assert!(report.contains("finishing a promotion"), "{report}");
+    let (_server, mut client) = serve(dir.path(), &[]);
+    assert_eq!(client.stat("binlog-generation"), 7);
 }
 
 /// A segment file of a WAL version, with no records.
@@ -260,7 +346,7 @@ fn empty_segment(version: u32) -> Vec<u8> {
 }
 
 /// A standby stopped partway through an update holds segments its list
-/// doesn't have, which a start with --promote removes. What they are is no
+/// doesn't have, which promoting it removes. What they are is no
 /// matter to it, so it mustn't be to the check.
 #[test]
 fn tuber_check_goes_by_what_the_copy_lists_not_what_an_update_left() {
@@ -287,9 +373,10 @@ fn tuber_check_goes_by_what_the_copy_lists_not_what_an_update_left() {
         report.contains("refuses: needs --migrate-wal (the WAL holds v9 segments)"),
         "{report}"
     );
-    let said = refused(dir.path(), &["--promote"]);
+    promote(dir.path());
+    let said = refused(dir.path(), &[]);
     assert!(said.contains("--migrate-wal"), "{said}");
-    let (_server, mut client) = serve(dir.path(), &["--promote", "--migrate-wal"]);
+    let (_server, mut client) = serve(dir.path(), &["--migrate-wal"]);
     assert_eq!(client.stat("binlog-generation"), 1);
 }
 
@@ -310,7 +397,8 @@ fn a_damaged_copy_is_promoted_with_wal_skip_corrupt() {
             f.set_len(len - 100).unwrap();
         }
 
-        let said = refused(dir.path(), &["--promote"]);
+        promote(dir.path());
+        let said = refused(dir.path(), &[]);
         assert!(said.contains("body."), "{said}");
         assert!(said.contains("--wal-skip-corrupt"), "{said}");
         assert!(wal.join(FILE).exists(), "the refusal changed it");
@@ -325,8 +413,9 @@ fn a_damaged_copy_is_promoted_with_wal_skip_corrupt() {
         assert!(report.contains("1 (ready 0, reserved 1,"), "{report}");
 
         // The job whose body was there is served, the other is gone.
-        let args = ["--promote", "--wal-skip-corrupt"];
-        let (server, mut client) = serve(dir.path(), &args);
+        let (code, said) = ask(dir.path(), &["promote", "--wal-skip-corrupt"]);
+        assert_eq!(code, 0, "{said}");
+        let (server, mut client) = serve(dir.path(), &[]);
         assert_eq!(client.stat("binlog-generation"), 1, "missing={missing}");
         client.ck("session w1", "SESSION resumed");
         client.ck("delete 1", "DELETED");

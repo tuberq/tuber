@@ -279,14 +279,6 @@ pub struct ServerArgs {
     #[arg(long, env = "TUBER_WAL_SKIP_CORRUPT")]
     pub wal_skip_corrupt: bool,
 
-    /// Make a standby's copy of another tuber's files the primary: serve
-    /// from it. Without this a start on one is refused, since its primary
-    /// may still be running: stop that for good first. Changes nothing for a
-    /// directory that isn't a standby's, so it can stay set.
-    // Hidden until a standby can be run (`ee/docs/replication.md`).
-    #[arg(long, env = "TUBER_PROMOTE", hide = true)]
-    pub promote: bool,
-
     /// The WAL version to write: 10, or 11, whose records take about 40%
     /// less room, or more where names and keys are short (#99). Starting
     /// with 11 on a WAL that 10 wrote needs --migrate-wal, as tuber 0.35.0
@@ -452,6 +444,18 @@ enum Commands {
     /// Read WAL segments
     Wal(crate::cmd_wal::WalArgs),
 
+    /// Make a standby the primary: serve from its copy. Stop the primary
+    /// first, for good. On a server that was replaced, go back to it
+    // Hidden, as is `resync`, while replication's flags are.
+    #[command(hide = true)]
+    Promote(crate::cmd_promote::PromoteArgs),
+
+    /// Empty a server that was replaced, or a standby that can't follow its
+    /// primary, and copy everything from the other server again. What only
+    /// this one has is lost
+    #[command(hide = true)]
+    Resync(crate::cmd_promote::ResyncArgs),
+
     /// Worker mode - reserve and execute jobs as shell commands
     Work {
         /// Tube to watch
@@ -478,8 +482,8 @@ pub type HookError = Box<dyn std::error::Error + Send + Sync>;
 pub enum Start {
     /// The server, with the config as the hook left it.
     Server,
-    /// This in its place: `ee/`'s receiver, given `--follow`. An error from it
-    /// is one from the server.
+    /// This in its place: `ee/`'s, given `--peer`, which runs the server only
+    /// while this is the primary. An error from it is one from the server.
     Instead(Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>>),
 }
 
@@ -582,7 +586,6 @@ fn server_config(args: ServerArgs, server: &ArgMatches) -> ServerConfig {
         max_storage_bytes,
         migrate_wal,
         wal_skip_corrupt,
-        promote,
         wal_format,
         threads: _,
         verbose: _,
@@ -619,11 +622,6 @@ fn server_config(args: ServerArgs, server: &ArgMatches) -> ServerConfig {
         if wal_skip_corrupt {
             tracing::warn!(
                 "--wal-skip-corrupt / TUBER_WAL_SKIP_CORRUPT is ignored without --binlog-dir (running in-memory)"
-            );
-        }
-        if promote {
-            tracing::warn!(
-                "--promote / TUBER_PROMOTE is ignored without --binlog-dir (running in-memory)"
             );
         }
         if wal_format.is_some() {
@@ -665,7 +663,6 @@ fn server_config(args: ServerArgs, server: &ArgMatches) -> ServerConfig {
         sync_interval,
         migrate_wal,
         wal_skip_corrupt,
-        promote,
         wal_format: wal_format.unwrap_or(crate::wal::WAL_VERSION),
         loss_policy: LossPolicy {
             max_losses,
@@ -681,6 +678,8 @@ fn server_config(args: ServerArgs, server: &ArgMatches) -> ServerConfig {
         conn_idle_timeout: (conn_idle_timeout != 0).then(|| Duration::from_secs(conn_idle_timeout)),
         tcp_keepalive: (tcp_keepalive != 0).then(|| Duration::from_secs(tcp_keepalive)),
         mirror: None,
+        status: Default::default(),
+        stop: None,
     }
 }
 
@@ -763,6 +762,12 @@ where
         }
         Commands::Wal(args) => {
             std::process::exit(crate::cmd_wal::run(args));
+        }
+        Commands::Promote(args) => {
+            std::process::exit(crate::cmd_promote::promote(args).await);
+        }
+        Commands::Resync(args) => {
+            std::process::exit(crate::cmd_promote::resync(args).await);
         }
         Commands::Work {
             tube,

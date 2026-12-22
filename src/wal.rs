@@ -2099,6 +2099,19 @@ impl DirLock {
 
         Ok(DirLock(f))
     }
+
+    /// Whether some process has `dir`'s lock. A server that starts just as this
+    /// looks would be refused it, so not to be asked over and over.
+    pub fn is_taken(dir: &Path) -> io::Result<bool> {
+        use std::os::unix::io::AsRawFd;
+        let f = match File::open(dir.join("lock")) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        // Shared, as `tuber check` may have it so.
+        Ok(unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0)
+    }
 }
 
 struct WalFile {
@@ -2222,6 +2235,10 @@ pub struct Wal {
 }
 
 impl Wal {
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     /// Sequence number of the oldest (first) WAL file, or 0 if none.
     pub fn oldest_seq(&self) -> u64 {
         self.files.front().map(|f| f.seq).unwrap_or(0)
@@ -2737,10 +2754,16 @@ impl Wal {
     /// Costs one nearly-empty segment, since a generation cannot change
     /// mid-file.
     pub fn promote(&mut self) -> io::Result<u32> {
+        self.promote_to(self.generation + 1)
+    }
+
+    /// [`Self::promote`], to a generation further on: past that of a server
+    /// that replaced this one.
+    pub fn promote_to(&mut self, generation: u32) -> io::Result<u32> {
         // Everything written under the old lineage goes down first, so the
         // gen-N/gen-N+1 boundary on disk is exactly the segment boundary.
         self.sync()?;
-        self.generation += 1;
+        self.generation = generation;
         self.rotate()?;
         Ok(self.generation)
     }

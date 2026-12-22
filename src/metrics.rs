@@ -132,11 +132,11 @@ where
         writer.write_all(reply.as_bytes()).await?;
     } else if request_line.starts_with("GET /metrics") {
         let gathered = match status.queue_addr() {
-            Some(addr) => gather_metrics(addr)
+            Some(addr) => gather_metrics(&addr)
                 .await
                 .map(|m| m + &status.mirror_metrics()),
             // It has no queue to ask, only its end of the link.
-            None if status.is_standby() => Ok(status.mirror_metrics()),
+            None if status.is_not_serving() => Ok(status.mirror_metrics()),
             // Not just for a better message: until the queue's port is ours,
             // another server may have it, and these would be its metrics.
             None => Err(io::Error::other("the server is starting")),
