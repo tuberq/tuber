@@ -657,14 +657,15 @@ to its removal, and that going on from it ends in the role asked for; real
 binaries that swap roles twice with no flag changed; and an old primary that
 comes back while its peer is unreachable, and stops once it can reach it.
 
-### To settle
+### Settled
 
-1. **Should a running primary stop itself** when its peer has a newer
-   generation, or only refuse at a start? Proposed: stop. It's the only case
-   where tuber would stop serving on another server's word, and the id is what
-   makes that safe.
-2. **Should the old flags go at once?** Proposed: yes. They're hidden and
-   experimental, and nothing runs with them.
+Dan, 2026-12-22:
+
+1. **A running primary stops itself** when its peer has a newer generation,
+   rather than only refusing at a start. It's the only case where tuber stops
+   serving on another server's word, and the id is what makes that safe.
+2. **The old flags go at once**: `--follow`, `--promote` and `--resync`. They're
+   hidden and experimental, and nothing runs with them.
 
 ## More standbys, and standbys of standbys
 
