@@ -846,3 +846,72 @@ fn work_asks_stats_job_where_reserve_meta_is_refused() {
         assert!(seen.contains(&"stats-job 7".to_string()), "{seen:?}");
     }
 }
+
+/// A server that hands `tuber work` job 7, a long sleep, and answers its
+/// release with `answer`. Returns its address and the commands it's been sent.
+fn answering_release(answer: &'static str) -> (String, std::sync::Arc<Mutex<Vec<String>>>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let sent = std::sync::Arc::clone(&seen);
+    std::thread::spawn(move || {
+        let (conn, _) = listener.accept().unwrap();
+        let mut out = conn.try_clone().unwrap();
+        for line in BufReader::new(conn).lines().map_while(Result::ok) {
+            sent.lock().unwrap().push(line.clone());
+            let reply = match line.split(' ').next().unwrap() {
+                "watch" => "WATCHING 2",
+                "ignore" => "WATCHING 1",
+                "reserve-meta" => "RESERVE_META on",
+                "reserve-with-timeout" => {
+                    "RESERVED 7 13 tube=w ttr=120 reserves=1\r\nexec sleep 60"
+                }
+                "touch" => "TOUCHED",
+                "release" => answer,
+                _ => "UNKNOWN_COMMAND",
+            };
+            if out.write_all(format!("{reply}\r\n").as_bytes()).is_err() {
+                break;
+            }
+        }
+    });
+    (addr, seen)
+}
+
+/// A worker stopped partway through a job releases it. "released" is said
+/// only of a job that was: beanstalkd without the memory to queue it buries
+/// it, and nothing runs it until it's kicked.
+#[test]
+fn work_says_what_became_of_the_job_it_was_stopped_in() {
+    for (answer, says) in [
+        ("RELEASED", "released job 7"),
+        ("BURIED", "won't run again until it's kicked"),
+        ("NOT_FOUND", "releasing job 7 was answered NOT_FOUND"),
+    ] {
+        let (addr, seen) = answering_release(answer);
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let mut worker = spawn(
+            &["work", "-a", &addr, "-t", "w"],
+            &[],
+            None,
+            Stdio::null(),
+            log.reopen().unwrap().into(),
+        );
+        let read = || std::fs::read_to_string(log.path()).unwrap();
+        let started = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(50));
+            read().contains("executing job 7")
+        });
+        assert!(started, "{answer}: {}", read());
+        Command::new("kill")
+            .args(["-TERM", &worker.id().to_string()])
+            .status()
+            .unwrap();
+        assert_eq!(worker.wait().unwrap().code(), Some(0), "{answer}");
+        let log = read();
+        assert!(log.contains(says), "{answer}: {log}");
+        assert_eq!(log.contains("released job"), answer == "RELEASED", "{log}");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.last().unwrap(), "release 7 0 0", "{seen:?}");
+    }
+}

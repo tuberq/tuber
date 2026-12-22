@@ -382,6 +382,10 @@ Release a reserved job back to ready (or delayed).
 
 Response: `RELEASED\r\n`, `BURIED\r\n`, or `NOT_FOUND\r\n`
 
+`BURIED` is beanstalkd's, and tuber never sends it: the server couldn't queue the
+job, for want of memory above all, and buried it instead. It runs again only once
+it's kicked, so a client should report it as a failure to release the job.
+
 ### bury \<id\> \<pri\> [reason=\<name\>]\r\n
 
 Bury a reserved job.

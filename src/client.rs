@@ -503,8 +503,9 @@ impl TuberClient {
         reply("bury", line, |w| matches!(w, ["BURIED"]))
     }
 
-    /// `RELEASED`, or a refusal; or `BURIED` from a beanstalkd with no memory
-    /// to queue the job.
+    /// `RELEASED`, or a refusal. `BURIED` is one: beanstalkd couldn't queue
+    /// the job, for want of memory above all, and buried it, so it runs again
+    /// only once it's kicked.
     pub async fn release(&mut self, id: u64, pri: u32, delay: u32) -> io::Result<String> {
         self.send_line(&format!("release {id} {pri} {delay}"))
             .await?;
