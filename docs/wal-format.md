@@ -476,10 +476,9 @@ rewrites each as a Tombstone record and syncs it.
 
 v11 holds v10's records in fewer bytes
 ([#99](https://github.com/tuberq/tuber/issues/99)): integers are varints,
-and a FullJob leaves out what is 0 or missing. The next release reads v11
-and still writes v10, so that a later one, which writes v11, can be rolled
-back to it. Until a release that reads v11 is out, the layout can change;
-after that, a change needs v12.
+and a FullJob leaves out what is 0 or missing. 0.36.0 reads v11 and still
+writes v10, so that a later release, which writes v11, can be rolled back to
+it. Now that a release reads it, a change to the layout needs v12.
 
 Each record is read in its own segment's version, so a WAL can hold
 segments of both.
@@ -897,7 +896,7 @@ This prevents multiple tuber instances from writing to the same WAL.
 | 8       | 12 bytes    | Tombstone (0x03) and IdMark (0x04) records. A cooldown no longer depends on its job's FullJob record surviving GC, and job ids never go backwards. Deletes write `expiry_epoch_secs = 0`. Startup on an older WAL needs `--migrate-wal`; an older tuber can't read v8 segments. |
 | 9       | 12 bytes    | ToastMark (0x05) records the TOAST recovery point, so startup tells a torn TOAST tail from corruption. FullJob body kind 0x02 carries the TOAST body's CRC32. ScheduleSet (0x06) and ScheduleFired (0x07) hold the recurring schedules, which were two files beside the WAL. Startup on an older WAL needs `--migrate-wal`. An older tuber sets a v9 newest segment aside as `.corrupt` and starts without it, and refuses an older one. The header's third word, `flags`, was still written as 0 and ignored on read. It later became the replication generation with no version change (see File Header). |
 | 10      | 12 bytes    | FullJob and StateChange can end in extension fields, which a reader that doesn't know them skips. Setting (0x08) records keep a `con:` key's limit, a `rate:` key's interval and a tube's pause over a restart. Startup on an older WAL needs `--migrate-wal`. 0.21.0 to 0.23.0 refuse a v10 segment; older tubers take it for damage (below). |
-| 11      | 12 bytes    | Integers and lengths are varints, and a FullJob leaves out what's 0 or missing, for records 60% smaller (see v11: varints). StateChange loses `expiry_epoch_secs`, and its delay becomes an extension field. Read from the release after 0.35.0, which still writes v10; 0.24.0 to 0.35.0 refuse a v11 segment. |
+| 11      | 12 bytes    | Integers and lengths are varints, and a FullJob leaves out what's 0 or missing, for records about 40% smaller, or more where names and keys are short (see v11: varints). StateChange loses `expiry_epoch_secs`, and its delay becomes an extension field. Read from 0.36.0, which still writes v10 (v11 with `--wal-format 11`); 0.24.0 to 0.35.0 refuse a v11 segment. |
 
 ## Compatibility
 
@@ -914,14 +913,14 @@ a WAL older than it writes.
 | 0.17–0.20   | v9         | v3–v9     | v1, v2 | The same as 0.16                   |
 | 0.21–0.23   | v9         | v3–v9     | v1, v2 | Refuses to start, naming both versions, and changes nothing |
 | 0.24–0.35   | v10        | v3–v10    | v1, v2 | The same as 0.21                   |
-| Next        | v10        | v3–v11    | v1, v2 | The same as 0.21                   |
+| 0.36        | v10        | v3–v11    | v1, v2 | The same as 0.21                   |
 
 0.16 and later write TOAST v2, and earlier ones v1. 0.15 refuses to start
 once a v2 TOAST segment exists.
 
-The next release reads v11 before any release writes it, so the one that
+0.36 reads v11 before any release writes it by default, so the one that
 does can be rolled back to it without flags: it starts on the v11 segments
-and writes v10 after them.
+and writes v10 after them. 0.36 writes v11 only with `--wal-format 11`.
 
 ---
 

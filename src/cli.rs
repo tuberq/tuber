@@ -287,10 +287,11 @@ pub struct ServerArgs {
     #[arg(long, env = "TUBER_PROMOTE", hide = true)]
     pub promote: bool,
 
-    /// The WAL version to write: 10, or 11, whose records take about 60%
-    /// less room (#99). Starting with 11 on a WAL that 10 wrote needs
-    /// --migrate-wal, as tuber 0.35.0 and older can't read 11; this
-    /// release reads both, so starting it without the flag goes back.
+    /// The WAL version to write: 10, or 11, whose records take about 40%
+    /// less room, or more where names and keys are short (#99). Starting
+    /// with 11 on a WAL that 10 wrote needs --migrate-wal, as tuber 0.35.0
+    /// and older can't read 11; this release reads both, so starting it
+    /// without the flag goes back.
     // Hidden until 11 is the default: for tests and trying it out.
     #[arg(long, env = "TUBER_WAL_FORMAT", hide = true, value_parser = parse_wal_format)]
     pub wal_format: Option<u32>,
