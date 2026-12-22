@@ -2444,16 +2444,18 @@ impl ServerState {
         // put we can't later cooldown would be dishonest. Release/bury/kick
         // never pass through this check because they don't add bytes.
         //
-        // When persistence is on, body bytes leave RAM and live in the
-        // external body store, so they don't count toward the in-memory
-        // budget. The disk side is enforced separately just below.
+        // A body `store_body` will put in TOAST leaves RAM, so it doesn't
+        // count toward the in-memory budget. A smaller one stays with the
+        // job, `-b` or not, and does (`job_memory_cost`). The disk side is
+        // enforced separately just below.
         let tombstone_cost = ext
             .idempotency_key
             .as_ref()
             .filter(|(_, until)| until.cooldown() > 0)
             .map(|(k, _)| k.len() as u64 + TOMBSTONE_OVERHEAD_BYTES)
             .unwrap_or(0);
-        let body_in_ram = if self.body_store.is_some() {
+        let body_in_ram = if crate::job::should_externalize(body.len(), self.body_store.is_some())
+        {
             0
         } else {
             body.len() as u64
@@ -5485,7 +5487,7 @@ impl Default for StateConfig<'_> {
 pub struct CheckConfig<'a> {
     pub dir: &'a Path,
     pub max_job_size: u32,
-    /// `--max-jobs-size`: replay refuses a job set larger in memory.
+    /// `--max-jobs-size`: over it, a start serves but refuses puts.
     pub max_job_bytes: Option<u64>,
     pub migrate_wal: bool,
     pub wal_skip_corrupt: bool,
@@ -5509,6 +5511,8 @@ pub struct StartupCheck {
     pub tubes: usize,
     pub schedule_owners: usize,
     pub schedule_entries: usize,
+    /// What all of these are charged against `--max-jobs-size`.
+    pub memory: u64,
     /// Jobs dropped because TOAST lacks their bodies, or holds others.
     pub missing_bodies: u64,
     /// TOAST bodies dropped: of jobs the WAL saw deleted, then of no job.
@@ -5552,6 +5556,7 @@ pub fn check_startup(cfg: CheckConfig<'_>) -> io::Result<StartupCheck> {
         tubes: state.tubes.len(),
         schedule_owners: state.schedules.owners().count(),
         schedule_entries: state.schedules.len(),
+        memory: state.memory_in_use(),
         missing_bodies: state.stats.recovered_missing_bodies,
         orphan_bodies: state.stats.reclaimed_orphan_bodies,
         stranded_bodies: state.stats.reclaimed_stranded_bodies,
@@ -5565,9 +5570,6 @@ pub fn check_startup(cfg: CheckConfig<'_>) -> io::Result<StartupCheck> {
 /// must complete this step *before* binding the listener, so the accept
 /// port only becomes reachable once the server is genuinely able to serve
 /// commands.
-///
-/// May return `io::ErrorKind::OutOfMemory` if, after replaying the WAL,
-/// the actual in-memory job set exceeds `max_job_bytes`.
 fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
     let StateConfig {
         max_job_size,
@@ -5890,24 +5892,20 @@ fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
             state.attach_mirror(hub);
         }
 
-        // Enforce the in-memory budget after replay. The WAL on-disk size
-        // is not a reliable proxy (tombstones, superseded records, and format
-        // overhead can make it 1.4x+ larger than the live set), so we measure
-        // the actual in-memory cost.
-        // Restored schedule entries share the budget.
+        // Over the memory budget, start anyway: puts are refused until
+        // there's room, as on a server that fills up while it runs. Only
+        // workers can empty the queue, and they need a server. Refusing
+        // would save no memory either: the jobs are in it by now.
         if let Some(max) = max_job_bytes
             && state.memory_in_use() > max
         {
-            let jobs = state.total_job_bytes;
-            let schedules = state.schedules.bytes();
-            return Err(io::Error::new(
-                io::ErrorKind::OutOfMemory,
-                format!(
-                    "WAL replay produced {jobs} in-memory bytes of jobs and {schedules} of \
-                     schedules, exceeding --max-jobs-size ({max} bytes). Raise \
-                     --max-jobs-size or move the binlog aside and restart."
-                ),
-            ));
+            tracing::warn!(
+                "over --max-jobs-size: {} bytes of jobs and {} of schedules, of {max}. Puts are \
+                 refused with OUT_OF_MEMORY until there's room. Work through or delete jobs, or \
+                 raise the limit",
+                state.total_job_bytes,
+                state.schedules.bytes(),
+            );
         }
 
         // Only a start that can serve is one that promoted the standby. If

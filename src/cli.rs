@@ -157,9 +157,9 @@ pub struct ServerArgs {
     /// + idempotency tombstones).
     ///
     /// PUT returns OUT_OF_MEMORY once exceeded;
-    /// reserve/release/bury/kick/delete always succeed. Also enforced at
-    /// startup: replay aborts if the binlog would exceed the budget in
-    /// memory. Accepts suffixes: k, m, g, t (e.g. 2g, 500M, 100k).
+    /// reserve/release/bury/kick/delete always succeed. A start whose
+    /// binlog holds more than this serves it, and refuses PUTs until
+    /// there's room. Accepts suffixes: k, m, g, t (e.g. 2g, 500M, 100k).
     /// Pass 0 for unlimited.
     #[arg(
         long,
