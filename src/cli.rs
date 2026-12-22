@@ -314,8 +314,8 @@ pub struct ServerArgs {
     #[arg(short = 'V', action = clap::ArgAction::Count, env = "TUBER_VERBOSE")]
     pub verbose: u8,
 
-    /// Serve Prometheus metrics (/metrics) and the server's state (/status)
-    /// over HTTP on this port
+    /// Serve Prometheus metrics (/metrics) and the server's state (/status,
+    /// /live) over HTTP on this port
     #[arg(long, env = "TUBER_METRICS_PORT")]
     pub metrics_port: Option<u16>,
 
@@ -406,6 +406,17 @@ enum Commands {
         /// Server address: [host][:port], unix:<path> or
         /// http://host[:port][/path] [default: $TUBER_URL, $TUBER_ADDR,
         /// $BEANSTALKD_URL, then localhost:11300]
+        #[arg(short = 'a', long)]
+        addr: Option<String>,
+    },
+
+    /// Show what a server's /status says: its state, and how full it is or
+    /// how far its standby is behind. Exits 0 if all's well (a primary, one
+    /// that's draining, or a standby), and 1 if not, or if it doesn't answer
+    Status {
+        /// Where the server's --metrics-port is, as host:port, or
+        /// http://host[:port][/path] [default: where $TUBER_METRICS_PORT,
+        /// $TUBER_METRICS_LISTEN and $TUBER_LISTEN put it]
         #[arg(short = 'a', long)]
         addr: Option<String>,
     },
@@ -731,6 +742,9 @@ where
                 crate::errln!("error: {e}");
                 std::process::exit(1);
             }
+        }
+        Commands::Status { addr } => {
+            std::process::exit(crate::cmd_status::run(addr.as_deref()).await);
         }
         Commands::Tubes { addr } => {
             if let Err(e) = crate::cmd_tubes::run(&server_addr(addr)).await {

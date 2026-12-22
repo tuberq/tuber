@@ -276,7 +276,9 @@ same image and flags. It:
   reaches the primary;
 - answers `/status` on the metrics port: 503, state `standby`, its copy's
   `generation`, and a `mirror` object (below), whose numbers are in
-  `/metrics` too;
+  `/metrics` too. `/live` is 200 and `tuber status` exits 0, so a supervisor
+  that goes by them leaves it running, as the image's health check does where
+  `TUBER_METRICS_PORT` is set;
 - keeps a `mirror` file in the directory: whom it follows, the segments it
   holds and their lengths (above), and when they last changed, or that its
   first copy isn't whole yet. It's text, with a CRC.
@@ -496,9 +498,9 @@ of a partition. Only tuber's own clients would do it (Later).
 
 ## Proposed: changing roles without changing flags
 
-> **Proposed 2026-12-22, not built.** It would change decisions 1, 2 and 4
-> below, and build two items from Later: promoting by a command, and the
-> `replaced` state.
+> **Proposed 2026-12-22. Its health checks are built, and the rest isn't**
+> (Building it, below). It would change decisions 1, 2 and 4 below, and build
+> two items from Later: promoting by a command, and the `replaced` state.
 
 Failing over now means changing a standby's flags: `--follow` out, `--promote`
 in. Where the flags live in git or a Kubernetes manifest, that's a deploy in an
@@ -629,8 +631,7 @@ are still lost when it's resynced. Only a lease closes the gap (Later).
 - **Each pod has a Service for its link**, with `publishNotReadyAddresses`, as
   a primary has to reach a standby that isn't ready.
 - **The liveness probe can't be `/status`**: a standby, or a long start, would
-  be killed for its 503. A new `GET /live` answers 200 for anything but
-  `stuck`.
+  be killed for its 503. `GET /live` answers 200 for anything but `stuck`.
 - **When a node is unreachable**, power it off before promoting. That's the
   fence. Force-deleting its pod isn't: it may still be running.
 - **With a network volume**, Kubernetes can start the one pod on another node
@@ -638,17 +639,17 @@ are still lost when it's resynced. Only a lease closes the gap (Later).
 
 ### Health checks in Docker
 
-The image's `HEALTHCHECK` runs `tuber stats` against the queue's port, which a
-standby keeps closed, so Docker always calls one unhealthy. A new `tuber status`
-prints what `/status` says, and exits 0 for a primary, one that's draining (it
-passes now, and a restart would end the drain) or a standby, and 1 for anything
-else. The `HEALTHCHECK` uses it where `TUBER_METRICS_PORT` is set. It also shows
-how far behind a standby is from inside the image, which has no `curl`.
+In 0.36.0 the image's `HEALTHCHECK` runs `tuber stats` against the queue's port,
+which a standby keeps closed, so Docker always calls one unhealthy. Since then,
+where `TUBER_METRICS_PORT` is set, it runs `tuber status`, which prints what
+`/status` says, and exits 0 for a primary, one that's draining (a restart would
+end the drain) or a standby, and 1 for anything else. It also shows how far
+behind a standby is from inside the image, which has no `curl`.
 
 ### Building it
 
-1. `tuber status`, `/live` and the `HEALTHCHECK`. These are useful without the
-   rest.
+1. **Built:** `tuber status`, `/live` and the `HEALTHCHECK`. These are useful
+   without the rest.
 2. The id, `--peer`, the commands and `replaced`. The link's version goes up, so
    both servers need the same release.
 

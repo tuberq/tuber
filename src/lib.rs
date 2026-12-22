@@ -9,6 +9,7 @@ pub mod cmd_check;
 pub mod cmd_put;
 pub mod cmd_schedules;
 pub mod cmd_stats;
+pub mod cmd_status;
 pub mod cmd_tubes;
 pub mod cmd_wal;
 pub mod cmd_work;

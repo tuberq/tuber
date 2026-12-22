@@ -1,5 +1,6 @@
 //! What `GET /status` answers: whether to send clients to this server, and
-//! if not, why.
+//! if not, why. `GET /live` answers the same with a code for whether to leave
+//! it running ([`Report::live`]).
 //!
 //! The queue's listener opens only once the server can serve, so a client
 //! given two addresses finds the one that's up by trying them. That leaves a
@@ -118,6 +119,17 @@ impl Report {
         Report {
             code,
             json: format!(r#"{{"state":"{state}"}}"#),
+        }
+    }
+
+    /// The code for `/live`, which asks only whether to leave the process
+    /// running: yes, unless it's broken. A supervisor that went by
+    /// [`Self::code`] would restart a standby for being one, and a server
+    /// partway through a long start.
+    pub fn live(&self) -> u16 {
+        match self.code {
+            BROKEN => BROKEN,
+            _ => SERVING,
         }
     }
 
@@ -376,6 +388,47 @@ mod tests {
         fn generation(&self) -> Option<u32> {
             Some(3)
         }
+    }
+
+    /// What `/live` answers `request` with, as the metrics port and the HTTP
+    /// front do.
+    async fn live(status: &Status, request: &str) -> String {
+        let mut reply = Vec::new();
+        crate::metrics::respond(request, status, &mut reply)
+            .await
+            .unwrap();
+        String::from_utf8(reply).unwrap()
+    }
+
+    /// Only a stuck server is one to restart. The rest are waiting, or doing
+    /// what they were told.
+    #[tokio::test]
+    async fn live_fails_only_a_stuck_server() {
+        let status = Status::default();
+        let get = "GET /live HTTP/1.1";
+        let reply = live(&status, get).await;
+        assert!(reply.starts_with("HTTP/1.1 200 OK\r\n"), "{reply}");
+        assert!(
+            reply.ends_with("\r\n\r\n{\"state\":\"starting\"}\n"),
+            "{reply}"
+        );
+        assert!(
+            live(&status, "HEAD /live HTTP/1.1")
+                .await
+                .ends_with("\r\n\r\n")
+        );
+
+        let (tx, rx) = mpsc::channel(8);
+        status.serving(&tx);
+        drop(rx);
+        let reply = live(&status, get).await;
+        assert!(reply.starts_with("HTTP/1.1 500 "), "{reply}");
+        assert!(reply.contains("stuck"), "{reply}");
+
+        status.stopping();
+        assert!(live(&status, get).await.starts_with("HTTP/1.1 200 "));
+        status.following();
+        assert!(live(&status, get).await.starts_with("HTTP/1.1 200 "));
     }
 
     /// A standby is never one to send clients to, and says which generation

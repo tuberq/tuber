@@ -26,8 +26,8 @@ pub async fn bind(listen_addr: &str, port: u16) -> io::Result<TcpListener> {
     Ok(listener)
 }
 
-/// Serve `/metrics`, for which it connects to the queue as a client, and
-/// `/status`.
+/// Serve `/metrics`, for which it connects to the queue as a client,
+/// `/status` and `/live`.
 pub async fn serve(listener: TcpListener, status: Arc<Status>) {
     loop {
         let socket = match listener.accept().await {
@@ -111,15 +111,15 @@ async fn handle_http(socket: tokio::net::TcpStream, status: &Status) -> io::Resu
     respond(&request_line, status, &mut writer).await
 }
 
-/// Answer a request for `/status` or `/metrics`, and `404` for anything else,
-/// on this port or on the HTTP front ([`crate::http`]).
+/// Answer a request for `/status`, `/live` or `/metrics`, and `404` for
+/// anything else, on this port or on the HTTP front ([`crate::http`]).
 pub async fn respond<W>(request_line: &str, status: &Status, writer: &mut W) -> io::Result<()>
 where
     W: AsyncWrite + Unpin,
 {
-    if let Some(head_only) = asks_for_status(request_line) {
+    if let Some(Check { live, head_only }) = check(request_line) {
         let report = status.report().await;
-        let code = match report.code {
+        let code = match if live { report.live() } else { report.code } {
             200 => "200 OK",
             500 => "500 Internal Server Error",
             _ => "503 Service Unavailable",
@@ -168,17 +168,30 @@ where
     Ok(())
 }
 
-/// Whether a request line is for `/status`, and if so whether for its head
-/// alone, as load balancers ask.
-fn asks_for_status(request_line: &str) -> Option<bool> {
+/// A request for `/status`, or for `/live`: the same answer, with
+/// [`crate::server::Report::live`]'s code.
+struct Check {
+    live: bool,
+    /// Whether for the head alone, as load balancers ask.
+    head_only: bool,
+}
+
+/// The [`Check`] a request line asks for, if it is one.
+fn check(request_line: &str) -> Option<Check> {
     let mut words = request_line.split_ascii_whitespace();
     let method = words.next()?;
     let path = words.next()?.split('?').next()?;
-    match (method, path) {
-        ("GET", "/status") => Some(false),
-        ("HEAD", "/status") => Some(true),
-        _ => None,
-    }
+    let live = match path {
+        "/status" => false,
+        "/live" => true,
+        _ => return None,
+    };
+    let head_only = match method {
+        "GET" => false,
+        "HEAD" => true,
+        _ => return None,
+    };
+    Some(Check { live, head_only })
 }
 
 async fn gather_metrics(beanstalk_addr: &str) -> io::Result<String> {

@@ -1,5 +1,6 @@
-//! `GET /status`, from the real binary: it's up before the server is, and says
-//! what the server is doing.
+//! `GET /status` and `/live`, from the real binary: they're up before the
+//! server is, and say what the server is doing. And what goes by them:
+//! `tuber status`, and the Docker image's health check.
 
 use std::ffi::CString;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -104,6 +105,17 @@ impl Server {
         (code, field(&body, "state").unwrap().to_string())
     }
 
+    /// `/live`'s code. Its body is `/status`'s.
+    fn live(&self) -> u16 {
+        self.http("GET /live").0
+    }
+
+    /// `tuber status` of this server: its exit code, and what it printed.
+    fn asked(&self) -> (i32, String) {
+        let addr = format!("127.0.0.1:{}", self.http_port);
+        ran(tuber().args(["status", "-a", &addr]))
+    }
+
     fn wait_until_primary(&self) {
         let deadline = Instant::now() + PATIENCE;
         loop {
@@ -134,6 +146,27 @@ fn field<'a>(json: &'a str, name: &str) -> Option<&'a str> {
         let (key, value) = field.split_once(':')?;
         (key.trim_matches('"') == name).then(|| value.trim_matches('"'))
     })
+}
+
+/// The binary, without the environment this test was given.
+fn tuber() -> Command {
+    without_env(Command::new(env!("CARGO_BIN_EXE_tuber")))
+}
+
+fn without_env(mut cmd: Command) -> Command {
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("TUBER_") {
+            cmd.env_remove(name);
+        }
+    }
+    cmd
+}
+
+/// Run it: its exit code, and what it printed to stdout and then stderr.
+fn ran(cmd: &mut Command) -> (i32, String) {
+    let out = cmd.output().unwrap();
+    let said = [out.stdout, out.stderr].concat();
+    (out.status.code().unwrap(), String::from_utf8(said).unwrap())
 }
 
 struct Client(BufReader<UnixStream>);
@@ -168,6 +201,71 @@ fn a_serving_server_is_primary() {
     assert_eq!(server.http("GET /status?x=1").0, 200);
     assert_eq!(server.http("GET /statuses").0, 404);
     assert_eq!(server.http("POST /status").0, 404);
+    assert_eq!(server.http("HEAD /live"), (200, String::new()));
+    assert_eq!(server.http("POST /live").0, 404);
+}
+
+/// It prints what `/status` says, and finds the server by the variables the
+/// server's own flags are read from.
+#[test]
+fn tuber_status_prints_what_status_says() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = start(dir.path(), command(dir.path(), &[]));
+    server.wait_until_primary();
+    let (_, body) = server.http("GET /status");
+    assert_eq!(server.asked(), (0, body.clone()));
+    let port = server.http_port.to_string();
+    let by_env = || ran(tuber().arg("status").env("TUBER_METRICS_PORT", &port));
+    assert_eq!(by_env(), (0, body));
+
+    // The queue's port, or anything else that isn't `/status`.
+    let addr = format!("http://127.0.0.1:{port}/metrics");
+    let (code, said) = ran(tuber().args(["status", "-a", &addr]));
+    assert_eq!(code, 1);
+    assert!(said.contains("answered 200 OK, and not as"), "{said}");
+
+    server.child.kill().unwrap();
+    server.child.wait().unwrap();
+    let (code, said) = by_env();
+    assert_eq!(code, 1);
+    assert!(said.contains("couldn't connect to 127.0.0.1:"), "{said}");
+    let (code, said) = ran(tuber().arg("status"));
+    assert_eq!(code, 1);
+    assert!(said.contains("TUBER_METRICS_PORT"), "{said}");
+}
+
+/// The image's own command, run as Docker does. It asks the metrics port if
+/// the environment has one, and the queue if not.
+#[test]
+fn the_docker_health_check_asks_whichever_port_there_is() {
+    let dockerfile = include_str!("../Dockerfile").replace("\\\n", " ");
+    let mut lines = dockerfile.lines();
+    let line = lines.find(|l| l.starts_with("HEALTHCHECK")).unwrap();
+    let (_, check) = line.split_once(" CMD ").unwrap();
+
+    let bin = Path::new(env!("CARGO_BIN_EXE_tuber")).parent().unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(bin.to_path_buf())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    );
+    let mut sh = without_env(Command::new("/bin/sh"));
+    sh.args(["-c", check]).env("PATH", path.unwrap());
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = start(dir.path(), command(dir.path(), &[]));
+    server.wait_until_primary();
+    sh.env("TUBER_LISTEN", format!("unix:{}", server.socket.display()));
+    assert_eq!(ran(&mut sh), (0, String::new()), "the queue");
+    let port = server.http_port.to_string();
+    let (code, said) = ran(sh.env("TUBER_METRICS_PORT", &port));
+    assert_eq!(code, 0, "{said}");
+    // Which `docker inspect` shows.
+    assert!(said.contains(r#""state":"primary""#), "{said}");
+
+    server.child.kill().unwrap();
+    server.child.wait().unwrap();
+    assert_eq!(ran(&mut sh).0, 1, "the metrics port of no server");
+    assert_eq!(ran(sh.env_remove("TUBER_METRICS_PORT")).0, 1, "nor a queue");
 }
 
 /// The HTTP port is open while the WAL is being read, so a loading server can
@@ -216,6 +314,11 @@ fn a_loading_server_is_starting_and_its_queue_is_closed() {
         (503, "starting".to_string())
     );
     assert_eq!(server.http("GET /metrics").0, 503);
+    // Not to be restarted, nor said to be well.
+    assert_eq!(server.live(), 200);
+    let (code, said) = server.asked();
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains(r#""state":"starting""#), "{said}");
     assert!(UnixStream::connect(&server.socket).is_err());
 
     std::fs::rename(&kept, &segment).unwrap();
@@ -236,6 +339,10 @@ fn a_draining_server_says_so() {
         server.status(),
         (503, "draining".to_string())
     );
+    // It was told to, and a restart would end the drain.
+    assert_eq!(server.live(), 200);
+    let (code, said) = server.asked();
+    assert_eq!(code, 0, "{said}");
     assert_eq!(server.connect().send("undrain\r\n"), "NOT_DRAINING");
     assert_eq!(server.status(), (200, "primary".to_string()));
 }

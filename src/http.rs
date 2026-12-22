@@ -11,9 +11,9 @@
 //! connection carries the ordinary protocol, as a plain one does. It's there
 //! for what a proxy in front can add: TLS, and later authentication.
 //!
-//! The front also answers `/status` and `/metrics`, as `--metrics-port` does
-//! (`server.rs` hands them to [`crate::metrics`]), so a proxy in front can
-//! decide who reaches each path.
+//! The front also answers `/status`, `/live` and `/metrics`, as
+//! `--metrics-port` does (`server.rs` hands them to [`crate::metrics`]), so a
+//! proxy in front can decide who reaches each path.
 //!
 //! This has both sides: [`accept`] for the server, [`request_upgrade`] for the
 //! client. Each reads the other's head through the reader the
@@ -357,6 +357,55 @@ where
     Err(io::Error::new(kind, refused))
 }
 
+/// Longest body [`get`] reads. `/status`'s is a few hundred bytes.
+const MAX_BODY: u64 = 64 * 1024;
+
+/// Ask for `path`, and return the answer's status, as `200 OK`, and its body.
+/// An error says what's wrong with the answer, not whose it is.
+pub async fn get<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    host: &str,
+    path: &str,
+) -> io::Result<(String, String)>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    // 1.0, so that a proxy in front can't send the body in chunks.
+    let request = format!(
+        "GET {path} HTTP/1.0\r\n\
+         Host: {host}\r\n\
+         User-Agent: tuber/{}\r\n\
+         \r\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    writer.write_all(request.as_bytes()).await?;
+    let head = match read_head(reader, READ_TIMEOUT, is_status_line).await {
+        Ok(head) => head,
+        Err(HeadError::Closed(e)) => return Err(e),
+        Err(HeadError::Timeout) => return Err(io::ErrorKind::TimedOut.into()),
+        Err(HeadError::TooLarge | HeadError::Malformed) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "it didn't answer in HTTP",
+            ));
+        }
+    };
+    // Without a length, the body ends where the connection does.
+    let length = head.header("Content-Length").and_then(|n| n.parse().ok());
+    let mut body = Vec::new();
+    reader
+        .take(length.unwrap_or(MAX_BODY).min(MAX_BODY))
+        .read_to_end(&mut body)
+        .await?;
+    let status = head.start.split_once(' ').map_or("", |(_, status)| status);
+    Ok((
+        status.to_string(),
+        String::from_utf8_lossy(&body).into_owned(),
+    ))
+}
+
 /// The error inside the `io::Error` [`request_upgrade`] gives for an answer
 /// in HTTP that isn't the switch asked for: a `401` from a proxy that wants a
 /// credential, a `503` from a tuber starting, a `101` to another protocol.
@@ -406,6 +455,30 @@ impl std::error::Error for NotHttp {}
 mod tests {
     use super::*;
     use tokio::io::{AsyncWriteExt, BufReader, duplex};
+
+    /// A body as long as its header says, whatever the connection does after,
+    /// or as long as the connection is open.
+    #[tokio::test]
+    async fn get_reads_the_status_and_the_body() {
+        async fn get_from(answer: &str) -> io::Result<(String, String)> {
+            let (client, mut server) = duplex(1024);
+            server.write_all(answer.as_bytes()).await.unwrap();
+            // One with a length goes on being open to send more.
+            if !answer.contains("Content-Length") {
+                server.shutdown().await.unwrap();
+            }
+            let (read, mut write) = tokio::io::split(client);
+            get(&mut BufReader::new(read), &mut write, "t", "/status").await
+        }
+        let expected = ("503 Service Unavailable".to_string(), "{}\n".to_string());
+        for headers in ["Content-Length: 3\r\n", ""] {
+            let answer = format!("HTTP/1.1 503 Service Unavailable\r\n{headers}\r\n{{}}\n");
+            assert_eq!(get_from(&answer).await.unwrap(), expected);
+        }
+        // tuber's plain port.
+        let e = get_from("UNKNOWN_COMMAND\r\n").await.unwrap_err();
+        assert_eq!(e.to_string(), "it didn't answer in HTTP");
+    }
 
     /// Run `accept` on `request`, and return what it answered and what it
     /// came to.

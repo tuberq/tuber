@@ -6031,20 +6031,25 @@ fn exit_after_wal_failure() -> ! {
     std::process::exit(EXIT_WAL_FAILED)
 }
 
+/// The host `--metrics-port` listens on: `--metrics-listen`, or else where the
+/// queue does (`addr`), or loopback if that's a Unix socket.
+pub fn metrics_host<'a>(metrics_listen: Option<&'a str>, addr: &'a str) -> &'a str {
+    match metrics_listen {
+        Some(listen) => listen,
+        None if net::unix_path(addr).is_some() => "127.0.0.1",
+        None => addr,
+    }
+}
+
 /// Open `--metrics-port`, if `config` has one, for `status` to answer on, and
-/// return where. It listens where the queue does, or on loopback for want of
-/// an address, unless `--metrics-listen` says. One that can't be opened is an
-/// error in the log, and doesn't stop the start.
+/// return where ([`metrics_host`]). One that can't be opened is an error in the
+/// log, and doesn't stop the start.
 pub async fn open_metrics(
     config: &ServerConfig,
     status: &Arc<Status>,
 ) -> Option<std::net::SocketAddr> {
     let port = config.metrics_port?;
-    let listen = match &config.metrics_listen {
-        Some(listen) => listen,
-        None if net::unix_path(&config.addr).is_some() => "127.0.0.1",
-        None => &config.addr,
-    };
+    let listen = metrics_host(config.metrics_listen.as_deref(), &config.addr);
     let listener = match crate::metrics::bind(listen, port).await {
         Ok(listener) => listener,
         Err(e) => {
@@ -6327,9 +6332,9 @@ async fn serve_http_front(listener: Listener, front: Arc<HttpFront>) {
 }
 
 /// One connection on the HTTP front: an upgrade to the protocol while the
-/// server serves (`503` while it starts or stops), or `/status` or
-/// `/metrics`, answered as the metrics port does. The reader that read the
-/// upgrade goes on to the protocol, with what's in its buffer.
+/// server serves (`503` while it starts or stops), or a path the metrics port
+/// has, answered as it does. The reader that read the upgrade goes on to the
+/// protocol, with what's in its buffer.
 async fn http_connection<R, W>(reader: R, mut writer: W, front: &HttpFront)
 where
     R: AsyncRead + Unpin,

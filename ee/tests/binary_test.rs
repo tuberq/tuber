@@ -185,6 +185,15 @@ impl Tuber {
         answer
     }
 
+    /// `tuber status` of it: whether it exited 0, and what it printed.
+    fn asked(&self) -> (bool, String) {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_tuber"));
+        cmd.args(["status", "-a", &format!("127.0.0.1:{}", self.metrics)]);
+        let out = cmd.output().unwrap();
+        let said = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+        (out.status.success(), said)
+    }
+
     /// Wait for `/status` to have `text`, and return it.
     fn says(&self, text: &str) -> String {
         let mut last = String::new();
@@ -414,6 +423,11 @@ fn a_standby_reconnects_to_a_restarted_primary_and_reports_it() {
     assert!(metrics.contains("\ntuber_jobs_ready 1\n"), "{metrics}");
     // A standby serves no clients, so none can come to it by mistake.
     assert!(UnixStream::connect(b.sock()).is_err());
+    // Which is no reason to restart it, or to call it unhealthy.
+    let live = standby.get("/live");
+    assert!(live.starts_with("HTTP/1.1 200 "), "{live}");
+    let (well, said) = standby.asked();
+    assert!(well && said.contains(r#""state":"standby""#), "{said}");
 
     primary.kill();
     standby.says(r#""link":"connecting""#);
