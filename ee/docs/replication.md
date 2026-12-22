@@ -261,7 +261,8 @@ only a stopped server, or a filesystem snapshot, gives an exact copy.
 ## Running a standby
 
 ```
-tuber server -b /data --metrics-port 9100 --follow primary:11310
+tuber server -b /data --max-storage-bytes 10g --metrics-port 9100 \
+  --follow primary:11310
 ```
 
 `--follow` runs the receiver instead of the server, with the
@@ -315,7 +316,8 @@ The mirror copies only segments, `binlog.*` and `toast/body.*`: not `lock`,
 ## On the primary
 
 ```
-tuber server -b /data --metrics-port 9100 --replication-listen 10.0.0.5:11310
+tuber server -b /data --max-storage-bytes 10g --metrics-port 9100 \
+  --replication-listen 10.0.0.5:11310
 ```
 
 `--replication-listen <addr>` stays hidden while this is experimental. It

@@ -160,7 +160,7 @@ A queue that's full (`OUT_OF_MEMORY`, `OUT_OF_STORAGE`) is still `primary`: its 
 | `percent_full` | How full tuber is. At 100, it refuses jobs | It's over 80, say, or at this rate will soon be 100 |
 | `memory_percent`, `storage_percent` | The same, for `--max-jobs-size` and `--max-storage-bytes`. `percent_full` is the higher. One with no limit is left out | |
 | `refused_15m` | Jobs refused in the last 15 minutes for being full. Clients that didn't try again have lost them | It's over 0 |
-| `generation` | The WAL's generation, which promoting a standby raises (replication, not yet released). Left out without `-b`. Also `binlog-generation` in `stats`, `tuber_binlog_generation` in `/metrics` | Two servers both answer `primary` |
+| `generation` | The WAL's generation, which promoting a standby raises ([replication](ee/docs/replication.md), experimental). Left out without `-b`. Also `binlog-generation` in `stats`, `tuber_binlog_generation` in `/metrics` | Two servers both answer `primary` |
 
 `percent_full` is about tuber's own limits, so a disk that fills with other things can still fail the WAL first. Watch the disk too.
 
