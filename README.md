@@ -164,7 +164,19 @@ A queue that's full (`OUT_OF_MEMORY`, `OUT_OF_STORAGE`) is still `primary`: its 
 
 `percent_full` is about tuber's own limits, so a disk that fills with other things can still fail the WAL first. Watch the disk too.
 
-- **Docker:** the published image ships a `HEALTHCHECK` running `tuber stats` against `127.0.0.1:$TUBER_PORT` (default `11300`), so set a non-default port with `TUBER_PORT`, not `-p`. Likewise for a Unix socket: set `TUBER_LISTEN`, not `-l`, and it checks that. The check fails (connection refused) during replay and passes once the listener is up. Docker reports `starting` → `unhealthy` → `healthy` across a slow restart.
+`GET /live` answers the question a supervisor asks, whether to restart it: 500 if it's `stuck`, and 200 otherwise. Its body is `/status`'s. [`tuber status`](#status) prints the same from a shell, and exits 0 if all's well.
+
+- **Docker:** the published image has a `HEALTHCHECK`. With `TUBER_METRICS_PORT` set, it runs `tuber status`, and `docker inspect` shows what that said. Without, it runs `tuber stats` against `127.0.0.1:$TUBER_PORT` (default `11300`). It can't see flags, so set these with the variables, not `--metrics-port` and `-p`, and likewise a Unix socket with `TUBER_LISTEN`, not `-l`. The check fails during replay and passes once tuber serves. Docker reports `starting` → `unhealthy` → `healthy` across a slow restart.
+- **Kubernetes:** `/status` for readiness, so clients aren't sent to a tuber that can't serve them, and `/live` for liveness. With `/status` for both, a long replay would be killed and begun again.
+
+  ```yaml
+  readinessProbe:
+    httpGet: { path: /status, port: 9100 }
+    timeoutSeconds: 3
+  livenessProbe:
+    httpGet: { path: /live, port: 9100 }
+    timeoutSeconds: 3
+  ```
 - **External monitors and load balancers (Uptime Kuma, HAProxy, etc.):** check `/status` for a `200`, with `GET` or `HEAD`. Without `--metrics-port`, probe the beanstalk port (default `11300`) with a TCP connect, which can't tell a loading tuber from a dead one, or a working one from a stuck one. Don't probe the metrics port with only a TCP connect: it's open while tuber loads.
 - **What you'll see in the logs during replay:**
 
@@ -729,7 +741,7 @@ tuber server [OPTIONS]
 | `--tcp-keepalive` | `TUBER_TCP_KEEPALIVE` | `60` | Seconds of silence before TCP keepalive probes start on a client connection; `0` turns it off. A peer that vanished without closing (host crash, partition, a NAT or load balancer dropping the flow) is noticed within about twice this, and its reserved jobs go back to the queue. Probes are answered by the client's kernel, so a worker busy on a long job is never mistaken for a dead one. Max 32767. See [Connection & file-descriptor lifecycle](docs/connection-lifecycle.md#tcp-keepalive). |
 | `--max-losses` | `TUBER_MAX_LOSSES` | `5` | Bury a job once its TTR has run out, or its worker's connection has closed, this many times in a row. `0` never does. See [Lost Jobs](#lost-jobs). |
 | `--loss-delay` | `TUBER_LOSS_DELAY` | `30` | Seconds a job waits after being lost twice in a row, doubling with each loss after that up to 5 minutes. `0` is no wait. Max 300. |
-| `--metrics-port` | `TUBER_METRICS_PORT` | — | Port to serve [`/metrics`](#prometheus-metrics) and [`/status`](#readiness--health-checks) on, over HTTP |
+| `--metrics-port` | `TUBER_METRICS_PORT` | — | Port to serve [`/metrics`](#prometheus-metrics), and [`/status` and `/live`](#readiness--health-checks), on over HTTP |
 | `--metrics-listen` | `TUBER_METRICS_LISTEN` | the `-l` address, or `127.0.0.1` if that's a Unix socket | Address `--metrics-port` listens on. Set it to keep metrics private while the queue port is public, e.g. `-l 0.0.0.0 --metrics-listen 127.0.0.1`. |
 | `--http-port` | `TUBER_HTTP_PORT` | — | Port where clients can also connect [over HTTP](#http), upgrading to the protocol |
 | `--http-listen` | `TUBER_HTTP_LISTEN` | `127.0.0.1`, whatever `-l` is | Address `--http-port` listens on, or `unix:<path>`, which needs no `--http-port`. [Where](#http) has why. |
@@ -794,7 +806,7 @@ ordinary protocol, as on the queue's port, and it's the same server: a job put
 over one is reserved over the other. A request for `/tuber` that doesn't ask to
 upgrade to `tuber`, a websocket say, gets `426`, naming `tuber`.
 
-It also answers [`/status`](#readiness--health-checks) and
+It also answers [`/status`, `/live`](#readiness--health-checks) and
 [`/metrics`](#prometheus-metrics), as `--metrics-port` does, and `404` for any
 other path. A proxy in front decides who reaches each: say `/tuber` and
 `/metrics` behind authentication, and `/status` open for a load balancer.
@@ -813,8 +825,8 @@ upgrade through. Caddy's `reverse_proxy` does; check any other, as some pass
 only websockets.
 
 One name can serve several tubers, each under a path of its own. tuber only
-knows `/tuber`, `/status` and `/metrics`, so the proxy has to take the prefix
-off, as Caddy's `handle_path` does (`handle` doesn't):
+knows `/tuber`, `/status`, `/live` and `/metrics`, so the proxy has to take the
+prefix off, as Caddy's `handle_path` does (`handle` doesn't):
 
 ```
 http://queue.example.com {
@@ -1125,6 +1137,29 @@ tuber stats
 
 # Per-tube stats
 tuber stats -t emails
+```
+
+### Status
+
+Print what a server's [`/status`](#readiness--health-checks) says. It asks the metrics port, so the server needs `--metrics-port`, and it works where `stats` can't: while the server starts, and on a standby.
+
+```bash
+tuber status [OPTIONS]
+```
+
+| Option | Default | Description |
+|---|---|---|
+| `-a`, `--addr` | where `$TUBER_METRICS_PORT`, `$TUBER_METRICS_LISTEN` and `$TUBER_LISTEN` put the metrics port | Where to ask: `host:port`, `:port`, or `http://host[:port][/path]` |
+
+It exits 0 for a `primary`, one that's `draining`, or a `standby`, and 1 for any other state, or if there's no answer in 3 seconds.
+
+```bash
+$ tuber status -a :9100
+{"state":"primary","generation":0,"percent_full":21.1,"memory_percent":21.1,"storage_percent":8.5,"refused_15m":0}
+
+# In a container with TUBER_METRICS_PORT set
+$ docker exec tuber tuber status
+{"state":"starting","step":"reading WAL","percent":42}
 ```
 
 ### Check

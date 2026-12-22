@@ -524,7 +524,7 @@ Prometheus-format metrics. It listens on the `-l` address (`127.0.0.1` if that's
 a Unix socket) unless `--metrics-listen` gives it another, e.g. `127.0.0.1` to
 keep it local while the queue port is public. It answers `503` until the server
 is serving. [`/status`](../README.md#readiness--health-checks), beside it, says
-how the server is.
+how the server is, and `/live` whether to restart it.
 
 ### Gauges (instantaneous values)
 

@@ -4,6 +4,12 @@
 
 **`tuber check` counts the WAL's segments in each format version**, as `v10 (33), v11 (2)`, when they aren't all in one. It named the newest segment's version, and the oldest if that was lower, so after turning `--wal-format 11` on and off again it could say only `v10` with v11 segments still there, and 0.35.0 refuses to start while one is.
 
+**`tuber status` prints what a server's `/status` says.** It exits 0 if all's well: a primary, one that's draining, or a standby. It exits 1 for any other state, or no answer in 3 seconds. It asks the metrics port, so it works on a standby and while the server starts, where `tuber stats` can't connect. In a container with `TUBER_METRICS_PORT` set it needs no address: `docker exec tuber tuber status`. [More](README.md#status).
+
+**`GET /live`, for a supervisor that asks only whether to restart tuber.** It answers 500 if the server is `stuck` and 200 otherwise, with the same body as `/status`, on the metrics port and the HTTP port. A Kubernetes liveness probe on `/status` would kill a server partway through a long start, or a standby for being one. [More](README.md#readiness--health-checks).
+
+**The Docker image's health check passes on a standby.** It ran `tuber stats` against the queue's port, which a standby keeps closed, so Docker always called one unhealthy. With `TUBER_METRICS_PORT` set it now runs `tuber status`, and `docker inspect` shows what that said. Without it, the check is as it was. **Upgrading:** if you set `TUBER_METRICS_PORT` and something else has that port, the container is now unhealthy, where before only the log said so.
+
 ## v0.36.0
 
 **Upgrading from 0.35.0: compare `current-jobs-size` and `max-jobs-size` in `stats` first.** Jobs with tags count for more than they did (below), so a server near its limit, which is 1 GiB unless `--max-jobs-size` says otherwise, refuses puts sooner, perhaps from its first start. It starts either way, with every job. The WAL and TOAST formats are unchanged unless you ask for v11.
