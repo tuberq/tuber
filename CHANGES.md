@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+**With `--sync-interval 0`, producers share an fsync again on one thread.** Commands that arrive together are meant to be covered by one fsync, so that more producers put more jobs a second. That needed more than one thread, and 0.35.0 made one the default: from then on each put had an fsync to itself, however many producers there were, and a server in strict mode with several lost most of its puts a second in the upgrade. On a 4-vCPU VM, 8 producers went from about 1,200 puts a second to 5,700 on one thread, and 64 from 1,200 to 25,000. One producer is no faster, as each of its puts still waits for an fsync. If you set `--threads 2` to get this back, you can take it out: one thread is now as fast here. The default mode, which syncs every 100 ms, was never affected. [More](docs/architecture.md#how-the-engine-batches-the-drain-loop).
+
 **`tuber check` counts the WAL's segments in each format version**, as `v10 (33), v11 (2)`, when they aren't all in one. It named the newest segment's version, and the oldest if that was lower, so after turning `--wal-format 11` on and off again it could say only `v10` with v11 segments still there, and 0.35.0 refuses to start while one is.
 
 **`tuber status` prints what a server's `/status` says.** It exits 0 if all's well: a primary, one that's draining, or a standby. It exits 1 for any other state, or no answer in 3 seconds. It asks the metrics port, so it works on a standby and while the server starts, where `tuber stats` can't connect. In a container with `TUBER_METRICS_PORT` set it needs no address: `docker exec tuber tuber status`. [More](README.md#status).

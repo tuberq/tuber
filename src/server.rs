@@ -6666,6 +6666,61 @@ fn process_message(
     }
 }
 
+/// Most times [`gather_batch`] lets the connections run. Each time takes in
+/// more of what has arrived, with less left to take: on one thread with 8
+/// producers, once gave 3,300 puts a second, twice 5,400, and 4 times 6,100,
+/// as many as going on until nothing came. The limit is for clients whose
+/// commands need no fsync, which could otherwise hold a batch open for good:
+/// they don't count toward [`MAX_BATCH`].
+const GATHER_YIELDS: usize = 4;
+
+/// Fill a strict-mode batch, begun by the message that woke the engine, with
+/// every command that has arrived, up to [`MAX_BATCH`].
+///
+/// Draining the channel isn't enough. On one thread, the default, a
+/// connection that queues a command wakes the engine, and tokio runs a task
+/// woken like that next, ahead of the other connections with a command to
+/// read. The channel then never holds more than one, and each put gets an
+/// fsync to itself. So before the fsync, yield: tokio comes back to the engine
+/// once the tasks that were ready have run and it has polled the sockets
+/// again. That costs microseconds, against an fsync's hundreds, and is
+/// skipped if there's nothing to sync.
+///
+/// `woke` is when the engine's busy time began, if this wake is timed; the
+/// time the others run isn't the engine's.
+async fn gather_batch(
+    state: &mut ServerState,
+    engine_rx: &mut mpsc::Receiver<EngineMsg>,
+    pending: &mut Vec<(oneshot::Sender<Response>, Response)>,
+    woke: &mut Option<Instant>,
+) -> ProcessResult {
+    let mut weight: usize = pending.iter().map(|(_, r)| ack_weight(r)).sum();
+    let mut yields = 0;
+    loop {
+        while weight < MAX_BATCH {
+            let Ok(msg) = engine_rx.try_recv() else { break };
+            let before = pending.len();
+            if process_message(state, true, msg, pending) == ProcessResult::Shutdown {
+                return ProcessResult::Shutdown;
+            }
+            weight += pending[before..]
+                .iter()
+                .map(|(_, r)| ack_weight(r))
+                .sum::<usize>();
+        }
+        if weight >= MAX_BATCH || pending.is_empty() || yields == GATHER_YIELDS {
+            return ProcessResult::Continue;
+        }
+        state.busy.add_timed(*woke);
+        tokio::task::yield_now().await;
+        *woke = woke.map(|_| Instant::now());
+        yields += 1;
+        if engine_rx.is_empty() {
+            return ProcessResult::Continue;
+        }
+    }
+}
+
 /// The job a put's reply says it queued: a new one, or a buried one it kicked.
 fn queued_by(resp: &Response) -> Option<u64> {
     match resp {
@@ -6850,7 +6905,7 @@ async fn serve(
     //
     //   sync_interval == 0  → strict, group-commit hot path:
     //     1. Receive a message; dispatch it (Pending if dirty).
-    //     2. Drain the channel non-blocking up to MAX_BATCH.
+    //     2. Gather what else has arrived, up to MAX_BATCH (`gather_batch`).
     //     3. fsync once covering the whole batch.
     //     4. Send every deferred ack — clients see their `INSERTED` only
     //        AFTER sync, so the durability invariant "ack ⇒ on disk" holds.
@@ -6885,7 +6940,7 @@ async fn serve(
             tokio::select! {
                 msg = engine_rx.recv() => {
                     let Some(msg) = msg else { break };
-                    let woke = state.busy.timing();
+                    let mut woke = state.busy.timing();
 
                     // Computed once per recv arm and threaded through so
                     // dispatch_command doesn't have to re-read the WAL.
@@ -6895,29 +6950,19 @@ async fn serve(
                         process_message(&mut state, strict, msg, &mut pending) == ProcessResult::Shutdown;
 
                     if strict {
-                        // Group commit: drain non-blocking up to MAX_BATCH
-                        // so one fsync amortises across the whole burst.
+                        // Group commit: gather what else has arrived, so one
+                        // fsync amortises across the whole burst.
                         // Relaxed mode (sync_interval > 0) skips this —
                         // process_message already sent the ack as Immediate,
                         // and a drain loop here would starve per-connection
                         // tasks waiting to deliver those acks. (Removing
                         // this gate causes a 50× throughput regression at
                         // sync_interval > 0; see docs/architecture.md.)
-                        let mut weight: usize =
-                            pending.iter().map(|(_, r)| ack_weight(r)).sum();
-                        while !shutdown_seen && weight < MAX_BATCH {
-                            let next = match engine_rx.try_recv() {
-                                Ok(m) => m,
-                                Err(_) => break,
-                            };
-                            let before = pending.len();
+                        if !shutdown_seen {
                             shutdown_seen =
-                                process_message(&mut state, strict, next, &mut pending)
+                                gather_batch(&mut state, &mut engine_rx, &mut pending, &mut woke)
+                                    .await
                                     == ProcessResult::Shutdown;
-                            weight += pending[before..]
-                                .iter()
-                                .map(|(_, r)| ack_weight(r))
-                                .sum::<usize>();
                         }
                         // Move any waiter acks that process_queue deferred
                         // during this batch (RESERVED for consumers woken by a
