@@ -1,24 +1,26 @@
-//! A primary and its standby, as real `tuber` processes: a primary killed
-//! under load, or stopped, and its standby promoted; and what's refused.
+//! A primary and its standby, as real `tuber` processes, whose flags never
+//! change: a primary killed under load, or stopped, and its standby promoted;
+//! an old primary that comes back; and what's refused.
 //!
 //! What a crash of the standby could leave is `ee/tests/crash.rs`'s, and a
 //! link that breaks or goes silent `ee/tests/link_test.rs`'s.
 #![cfg(unix)]
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const PATIENCE: Duration = Duration::from_secs(20);
 
-/// A loopback port nothing is listening on, as of now.
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
+/// Loopback ports nothing is listening on, as of now, all different.
+fn free_ports<const N: usize>() -> [u16; N] {
+    let listeners = [(); N].map(|()| TcpListener::bind("127.0.0.1:0").unwrap());
+    listeners.map(|l| l.local_addr().unwrap().port())
 }
 
 fn wait_for<T>(what: &str, mut done: impl FnMut() -> Option<T>) -> T {
@@ -32,30 +34,58 @@ fn wait_for<T>(what: &str, mut done: impl FnMut() -> Option<T>) -> T {
     }
 }
 
-/// A host: a WAL directory, a socket and a log.
-struct Host(tempfile::TempDir);
+/// One of two hosts: a WAL directory, a socket and a log, and the flags its
+/// server is always given.
+struct Host {
+    dir: tempfile::TempDir,
+    link: u16,
+    metrics: u16,
+    /// Where it's told the other is.
+    peer: u16,
+}
+
+/// Two, each other's peer.
+fn hosts() -> (Host, Host) {
+    let [link_a, link_b, metrics_a, metrics_b] = free_ports();
+    let host = |link, metrics, peer| Host {
+        dir: tempfile::tempdir().unwrap(),
+        link,
+        metrics,
+        peer,
+    };
+    (
+        host(link_a, metrics_a, link_b),
+        host(link_b, metrics_b, link_a),
+    )
+}
+
+/// A primary with a job queue made just now, and its standby.
+fn started(a: &Host, b: &Host, extra: &[&str]) -> (Tuber, Tuber) {
+    let (primary, standby) = (a.start(extra), b.start(extra));
+    primary.says(r#""state":"waiting""#);
+    let said = a.ask("promote", 0);
+    assert!(said.contains("at generation 0"), "{said}");
+    primary.caught_up();
+    (primary, standby)
+}
 
 impl Host {
-    fn new() -> Host {
-        Host(tempfile::tempdir().unwrap())
-    }
-
     fn wal(&self) -> PathBuf {
-        self.0.path().join("wal")
+        self.dir.path().join("wal")
     }
 
     fn sock(&self) -> PathBuf {
-        self.0.path().join("sock")
+        self.dir.path().join("sock")
     }
 
     fn log(&self) -> String {
-        std::fs::read_to_string(self.0.path().join("log")).unwrap_or_default()
+        std::fs::read_to_string(self.dir.path().join("log")).unwrap_or_default()
     }
 
     /// `tuber server` here, with `args`.
     fn command(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_tuber"));
-        let log = std::fs::File::create(self.0.path().join("log")).unwrap();
+        let log = std::fs::File::create(self.dir.path().join("log")).unwrap();
         cmd.args(["server", "-V", "-s", "1g", "-b"])
             .arg(self.wal())
             .arg("-l")
@@ -63,77 +93,64 @@ impl Host {
             .args(args)
             .stdout(log.try_clone().unwrap())
             .stderr(log);
-        for var in [
-            "PROMOTE",
-            "FOLLOW",
-            "RESYNC",
-            "REPLICATION_LISTEN",
-            "METRICS_PORT",
-        ] {
+        for var in ["PEER", "REPLICATION_LISTEN", "METRICS_PORT"] {
             cmd.env_remove(format!("TUBER_{var}"));
         }
         cmd
     }
 
-    /// Start it, and wait for its log to have `line`. `args` is given two free
-    /// ports, and called again for others if it exits: something else took one
-    /// before it could.
-    fn start(&self, line: &str, args: impl Fn(u16, u16) -> Vec<String>) -> Tuber {
+    /// Start its server, whichever that is for now, and wait for it to answer.
+    fn start(&self, extra: &[&str]) -> Tuber {
+        let flags = [
+            format!("--metrics-port={}", self.metrics),
+            format!("--replication-listen=127.0.0.1:{}", self.link),
+            format!("--peer=127.0.0.1:{}", self.peer),
+        ];
+        let mut args: Vec<&str> = flags.iter().map(String::as_str).collect();
+        args.extend(extra);
+        // Something else may have a port for a moment, such as a connection
+        // another test makes.
         for _ in 0..5 {
-            let ports = (free_port(), free_port());
-            let args = args(ports.0, ports.1);
-            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let child = self.command(&args).spawn().unwrap();
             let mut tuber = Tuber {
-                child: self.command(&args).spawn().unwrap(),
-                metrics: ports.0,
-                link: ports.1,
+                child,
+                metrics: self.metrics,
+                log: self.dir.path().join("log"),
             };
-            let up = wait_for(&format!("{line:?} in the log"), || {
-                if self.log().contains(line) {
+            let up = wait_for("it to answer", || {
+                if TcpStream::connect(("127.0.0.1", self.metrics)).is_ok() {
                     return Some(true);
                 }
-                tuber.child.try_wait().unwrap().map(|_| false)
+                let failed = self.log().contains("can't listen");
+                (failed || tuber.child.try_wait().unwrap().is_some()).then_some(false)
             });
-            if up && !self.log().contains("can't listen") {
+            if up {
                 return tuber;
             }
+            drop(tuber);
+            std::thread::sleep(Duration::from_millis(200));
         }
         panic!("it never started:\n{}", self.log());
-    }
-
-    /// A primary, which a standby can follow on `link`.
-    fn primary(&self, extra: &[&str]) -> Tuber {
-        self.primary_on(None, extra)
-    }
-
-    fn primary_on(&self, link: Option<u16>, extra: &[&str]) -> Tuber {
-        let mut tuber = self.start(" listening on ", |metrics, free| {
-            let link = link.unwrap_or(free);
-            let listen = format!("--replication-listen=127.0.0.1:{link}");
-            let mut args = vec![format!("--metrics-port={metrics}"), listen];
-            args.extend(extra.iter().map(|a| a.to_string()));
-            args
-        });
-        tuber.link = link.unwrap_or(tuber.link);
-        tuber
-    }
-
-    /// A standby of the primary on port `link`.
-    fn standby(&self, link: u16, extra: &[&str]) -> Tuber {
-        self.start("a standby of", |metrics, _| {
-            let follow = format!("--follow=127.0.0.1:{link}");
-            let mut args = vec![format!("--metrics-port={metrics}"), follow];
-            args.extend(extra.iter().map(|a| a.to_string()));
-            args
-        })
     }
 
     /// Start it where it should refuse; what it said.
     fn refused(&self, args: &[&str]) -> String {
         let mut child = self.command(args).spawn().unwrap();
         let status = exited(&mut child);
-        assert_eq!(status.code(), Some(1), "{}", self.log());
+        assert!(!status.success(), "{}", self.log());
         self.log()
+    }
+
+    /// `tuber promote` or `tuber resync` here, which should exit with `code`;
+    /// what it said.
+    fn ask(&self, command: &str, code: i32) -> String {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_tuber"));
+        cmd.args(command.split(' ')).arg("-b").arg(self.wal());
+        let out = cmd.output().unwrap();
+        let said = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+        let log = self.log();
+        assert_eq!(out.status.code(), Some(code), "{command}: {said}\n{log}");
+        said
     }
 
     fn client(&self) -> Client {
@@ -142,6 +159,10 @@ impl Host {
         });
         stream.set_read_timeout(Some(PATIENCE)).unwrap();
         Client(BufReader::new(stream))
+    }
+
+    fn is_open(&self) -> bool {
+        UnixStream::connect(self.sock()).is_ok()
     }
 }
 
@@ -152,7 +173,7 @@ fn exited(child: &mut Child) -> ExitStatus {
 struct Tuber {
     child: Child,
     metrics: u16,
-    link: u16,
+    log: PathBuf,
 }
 
 impl Drop for Tuber {
@@ -163,6 +184,10 @@ impl Drop for Tuber {
 }
 
 impl Tuber {
+    fn log(&self) -> String {
+        std::fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
     fn kill(mut self) {
         self.child.kill().unwrap();
         self.child.wait().unwrap();
@@ -170,9 +195,14 @@ impl Tuber {
 
     /// Stop it as a supervisor does, with SIGTERM.
     fn stop(mut self) {
+        self.terminate();
+        let status = exited(&mut self.child);
+        assert!(status.success(), "{status}\n{}", self.log());
+    }
+
+    fn terminate(&self) {
         let pid = self.child.id().to_string();
         assert!(Command::new("kill").arg(&pid).status().unwrap().success());
-        assert!(exited(&mut self.child).success());
     }
 
     /// What `path` on the metrics port answers, head and all.
@@ -260,10 +290,8 @@ fn body_of(id: u64) -> String {
 /// just before, and nothing it did after.
 #[test]
 fn a_standby_promoted_after_a_kill_has_what_its_primary_had_just_before() {
-    let (a, b) = (Host::new(), Host::new());
-    let primary = a.primary(&["--sync-interval", "20ms"]);
-    let standby = b.standby(primary.link, &[]);
-    primary.caught_up();
+    let (a, b) = hosts();
+    let (primary, promoted) = started(&a, &b, &["--sync-interval", "20ms"]);
 
     // One connection, so what it did has one order. Its ids are 1, 2, 3...
     let done: Arc<Mutex<Vec<(Did, Instant)>>> = Arc::default();
@@ -293,9 +321,8 @@ fn a_standby_promoted_after_a_kill_has_what_its_primary_had_just_before() {
     load.join().unwrap();
     let done = std::mem::take(&mut *done.lock().unwrap());
 
-    standby.says(r#""link":"connecting""#);
-    standby.stop();
-    let promoted = b.primary(&["--promote"]);
+    let said = b.ask("promote", 0);
+    assert!(said.contains("doesn't prove it has stopped"), "{said}");
     promoted.says(r#""generation":1"#);
     let mut client = b.client();
 
@@ -348,59 +375,329 @@ fn a_standby_promoted_after_a_kill_has_what_its_primary_had_just_before() {
 }
 
 /// A stopped primary waits for its standby, so nothing answered is lost. Then
-/// what's needed to swap them back.
+/// they swap back. Each is started with the same flags throughout, and a role
+/// lasts until it's changed.
 #[test]
-fn a_stopped_primary_hands_over_everything_and_can_come_back_as_the_standby() {
-    let (a, b) = (Host::new(), Host::new());
+fn two_servers_swap_roles_and_back_with_no_flag_changed() {
+    let (a, b) = hosts();
     // Long enough that the last puts are only synced by the stop.
-    let primary = a.primary(&["--sync-interval", "10s"]);
-    let standby = b.standby(primary.link, &[]);
-    primary.caught_up();
+    let extra = ["--sync-interval", "10s"];
+    let (in_a, in_b) = started(&a, &b, &extra);
     let mut client = a.client();
     for n in 1..=200 {
         assert_eq!(client.put(&body_of(n)), Some(n));
     }
-    primary.stop();
-    standby.stop();
+    // Not while the primary's there, and it goes on following.
+    let said = b.ask("promote", 1);
+    assert!(said.contains("stop it first"), "{said}");
+    in_a.stop();
 
-    let promoted = b.primary(&["--promote"]);
+    let said = b.ask("promote", 0);
+    assert!(said.contains("at generation 1"), "{said}");
+    // By the time it says so.
+    let status = in_b.get("/status");
+    assert!(
+        status.contains(r#""state":"primary","generation":1"#),
+        "{status}"
+    );
     let mut client = b.client();
     for n in 1..=200 {
         assert_eq!(client.body(n), Some(body_of(n)), "job {n}");
     }
     assert_eq!(client.put("after the failover").unwrap(), 201);
 
-    // The old primary has no `mirror` file, so nothing says it can be
-    // overwritten but --resync.
-    let follow = format!("--follow=127.0.0.1:{}", promoted.link);
-    let said = a.refused(&[&follow]);
+    // The old primary finds out, and doesn't forget.
+    let in_a = a.start(&extra);
+    let replaced = in_a.says(r#""state":"replaced","generation":0"#);
+    assert!(replaced.contains("HTTP/1.1 503 "), "{replaced}");
+    assert!(!in_a.asked().0 && !a.is_open());
+    assert!(a.log().contains("tuber resync -b"), "{}", a.log());
+    in_a.stop();
+    let in_a = a.start(&extra);
+    in_a.says(r#""state":"replaced""#);
+    // A plain server won't serve from it either.
+    let link = in_a.says(r#""trouble""#);
     assert!(
-        said.contains("may be a primary's") && said.contains("--resync"),
-        "{said}"
+        link.contains("tuber resync") || link.contains("replaced it"),
+        "{link}"
     );
-    let standby = a.standby(promoted.link, &["--resync"]);
-    promoted.caught_up();
-    assert!(
-        standby
-            .says(r#""whole":true"#)
-            .contains(r#""generation":1"#)
-    );
-    promoted.stop();
-    standby.stop();
-    let _back = a.primary(&["--promote"]);
+
+    let said = a.ask("resync", 0);
+    assert!(said.contains("emptied"), "{said}");
+    in_a.says(r#""whole":true"#);
+    in_a.says(r#""state":"standby","generation":1"#);
+    in_b.caught_up();
+    // There's nothing to gain by another.
+    let said = a.ask("resync", 1);
+    assert!(said.contains("can follow"), "{said}");
+    in_b.stop();
+
+    let said = a.ask("promote", 0);
+    assert!(said.contains("at generation 2"), "{said}");
     assert_eq!(a.client().body(201).as_deref(), Some("after the failover"));
+    assert_eq!(a.client().put("after the second").unwrap(), 202);
+    let in_b = b.start(&extra);
+    in_b.says(r#""state":"replaced","generation":1"#);
+    b.ask("resync", 0);
+    in_a.caught_up();
+    in_a.stop();
+    b.ask("promote", 0);
+    in_b.says(r#""state":"primary","generation":3"#);
+    assert_eq!(b.client().body(202).as_deref(), Some("after the second"));
+}
+
+/// What stands between a server and its peer: a port that's shut until it's
+/// opened.
+struct Gate {
+    shut: Arc<AtomicBool>,
+    port: u16,
+}
+
+impl Gate {
+    fn new() -> Gate {
+        let [port] = free_ports();
+        Gate {
+            shut: Arc::new(AtomicBool::new(true)),
+            port,
+        }
+    }
+
+    /// Pass connections on to `to`, until it's shut.
+    fn open(&self, to: u16) {
+        self.shut.store(false, Ordering::SeqCst);
+        let shut = Arc::clone(&self.shut);
+        let listener = wait_for("the gate's port", || {
+            TcpListener::bind(("127.0.0.1", self.port)).ok()
+        });
+        listener.set_nonblocking(true).unwrap();
+        std::thread::spawn(move || {
+            while !shut.load(Ordering::SeqCst) {
+                let Ok((from, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                from.set_nonblocking(false).unwrap();
+                let Ok(to) = TcpStream::connect(("127.0.0.1", to)) else {
+                    continue;
+                };
+                for (mut from, mut to) in [
+                    (from.try_clone().unwrap(), to.try_clone().unwrap()),
+                    (to, from),
+                ] {
+                    std::thread::spawn(move || {
+                        let _ = std::io::copy(&mut from, &mut to);
+                        let _ = to.shutdown(Shutdown::Write);
+                    });
+                }
+            }
+        });
+    }
+
+    fn shut(&self) {
+        self.shut.store(true, Ordering::SeqCst);
+        wait_for("the gate to shut", || {
+            TcpStream::connect(("127.0.0.1", self.port))
+                .is_err()
+                .then_some(())
+        });
+    }
+}
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        self.shut.store(true, Ordering::SeqCst);
+    }
+}
+
+/// An old primary that can't reach the one that replaced it serves, as it can't
+/// know. It stops as soon as it can, its clients' connections closed, and
+/// remembers it when it can't again.
+#[test]
+fn an_old_primary_stops_once_it_can_reach_the_one_that_replaced_it() {
+    let (mut a, b) = hosts();
+    let gate = Gate::new();
+    a.peer = gate.port;
+    let (in_a, _in_b) = started(&a, &b, &["--sync-interval", "0"]);
+    a.client().put("both have it").unwrap();
+    in_a.caught_up();
+    in_a.kill();
+    b.ask("promote", 0);
+
+    let in_a = a.start(&["--sync-interval", "0"]);
+    in_a.says(r#""state":"primary","generation":0"#);
+    let mut client = a.client();
+    client.put("only the old one has it").unwrap();
+    // One that waits for a job, and one that does nothing.
+    let mut worker = a.client();
+    worker
+        .0
+        .get_mut()
+        .write_all(b"watch w\r\nignore default\r\nreserve\r\n")
+        .unwrap();
+    for expected in ["WATCHING 2\r\n", "WATCHING 1\r\n"] {
+        let mut line = String::new();
+        worker.0.read_line(&mut line).unwrap();
+        assert_eq!(line, expected);
+    }
+
+    gate.open(b.link);
+    let replaced = in_a.says("replaced it, at generation 1");
+    assert!(
+        replaced.contains(r#""state":"replaced","generation":0"#),
+        "{replaced}"
+    );
+    for mut client in [client, worker] {
+        assert_eq!(client.0.read(&mut [0; 16]).unwrap(), 0, "it's still open");
+    }
+    assert!(!a.is_open());
+    assert!(a.log().contains("has been replaced"), "{}", a.log());
+    assert_eq!(b.client().body(1).as_deref(), Some("both have it"));
+
+    gate.shut();
+    in_a.stop();
+    let in_a = a.start(&[]);
+    in_a.says(r#""state":"replaced""#);
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(!a.is_open());
+}
+
+/// Neither of two empty directories is served, and a primary whose directory
+/// came back empty waits for its jobs from the standby.
+#[test]
+fn an_empty_directory_waits_to_be_told_or_for_a_primary() {
+    let (a, b) = hosts();
+    let strict = ["--sync-interval", "0"];
+    let (in_a, in_b) = (a.start(&strict), b.start(&strict));
+    for (host, tuber) in [(&a, &in_a), (&b, &in_b)] {
+        let waiting = tuber.says(r#""state":"waiting""#);
+        assert!(waiting.contains("HTTP/1.1 503 "), "{waiting}");
+        assert!(!tuber.asked().0 && !host.is_open());
+        assert!(tuber.get("/live").starts_with("HTTP/1.1 200 "));
+    }
+    assert!(a.ask("resync", 0).contains("is empty"));
+    a.ask("promote", 0);
+    in_b.says(r#""state":"standby""#);
+    a.client().put("one").unwrap();
+    in_a.caught_up();
+
+    in_a.stop();
+    std::fs::remove_dir_all(a.wal()).unwrap();
+    std::fs::create_dir(a.wal()).unwrap();
+    let in_a = a.start(&strict);
+    in_a.says(r#""state":"waiting""#);
+    in_b.says(r#""state":"standby""#);
+    b.ask("promote", 0);
+    in_a.says(r#""whole":true"#);
+    in_b.caught_up();
+    assert_eq!(b.client().body(1).as_deref(), Some("one"));
+}
+
+/// A damaged copy isn't promoted, but the server stays up to be asked again.
+#[test]
+fn a_damaged_copy_is_promoted_only_without_what_it_lacks() {
+    let (a, b) = hosts();
+    let strict = ["--sync-interval", "0"];
+    let (in_a, in_b) = started(&a, &b, &strict);
+    let mut client = a.client();
+    client.put(&"x".repeat(5000)).unwrap();
+    client.put(&"y".repeat(5000)).unwrap();
+    in_a.caught_up();
+    in_b.stop();
+    let toast = b.wal().join("toast").join("body.000000");
+    let toast = match toast.exists() {
+        true => toast,
+        false => b.wal().join("toast").join("body.000001"),
+    };
+    let file = std::fs::File::options().write(true).open(&toast).unwrap();
+    file.set_len(file.metadata().unwrap().len() - 100).unwrap();
+
+    let in_b = b.start(&strict);
+    let status = in_b.says("tuber resync");
+    assert!(status.contains(r#""state":"standby""#), "{status}");
+    in_a.kill();
+    let said = b.ask("promote", 1);
+    assert!(said.contains("--wal-skip-corrupt"), "{said}");
+    in_b.says(r#""state":"standby""#);
+    assert!(!b.is_open());
+
+    b.ask("promote --wal-skip-corrupt", 0);
+    in_b.says(r#""state":"primary","generation":1"#);
+    let mut client = b.client();
+    assert_eq!(client.body(1), Some("x".repeat(5000)));
+    assert_eq!(client.body(2), None);
+}
+
+/// One directory copied from the other by hand: each is a primary's.
+#[test]
+fn of_two_primaries_at_one_generation_the_second_does_not_serve() {
+    let (a, b) = hosts();
+    let (in_a, in_b) = started(&a, &b, &["--sync-interval", "0"]);
+    a.client().put("one").unwrap();
+    in_a.stop();
+    in_b.stop();
+    std::fs::remove_dir_all(b.wal()).unwrap();
+    let copied = Command::new("cp")
+        .arg("-R")
+        .args([a.wal(), b.wal()])
+        .status();
+    assert!(copied.unwrap().success());
+
+    let in_a = a.start(&[]);
+    in_a.says(r#""state":"primary""#);
+    let mut in_b = b.start(&[]);
+    in_b.says(r#""step":"asking its peer""#);
+    // Held back, it's starting: a signal ends that at once, as any start.
+    in_b.terminate();
+    let status = exited(&mut in_b.child);
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&status),
+        Some(15)
+    );
+    drop(in_b);
+    let in_b = b.start(&[]);
+    in_b.says(r#""step":"asking its peer""#);
+    wait_for("it to say why", || {
+        b.log().contains("is a primary too").then_some(())
+    });
+    assert!(!b.is_open());
+    // With the other gone, there's one.
+    in_a.stop();
+    in_b.says(r#""state":"primary""#);
+    assert_eq!(b.client().body(1).as_deref(), Some("one"));
+}
+
+/// A mistyped `--peer` stops nobody's server.
+#[test]
+fn a_peer_with_another_queues_directory_is_ignored() {
+    let (a, b) = hosts();
+    let (in_a, in_b) = started(&a, &b, &[]);
+    in_a.kill();
+    b.ask("promote", 0);
+
+    let (mut c, _) = hosts();
+    let own = c.start(&[]);
+    own.says(r#""state":"waiting""#);
+    c.ask("promote", 0);
+    own.stop();
+    // At generation 1, which its own isn't.
+    c.peer = b.link;
+    let own = c.start(&[]);
+    own.says(r#""state":"primary","generation":0"#);
+    wait_for("it to say so", || {
+        c.log().contains("another queue's server").then_some(())
+    });
+    in_b.says(r#""state":"primary""#);
+    c.client().put("one").unwrap();
 }
 
 /// The standby follows a primary that's killed and started again, and what
 /// each says of the link.
 #[test]
 fn a_standby_reconnects_to_a_restarted_primary_and_reports_it() {
-    let (a, b) = (Host::new(), Host::new());
+    let (a, b) = hosts();
     // So what's answered is in a manifest, for `caught_up` to wait for.
     let strict = ["--sync-interval", "0"];
-    let primary = a.primary(&strict);
-    let link = primary.link;
-    let standby = b.standby(link, &[]);
+    let (primary, standby) = started(&a, &b, &strict);
     a.client().put("one").unwrap();
     primary.caught_up();
     let status = standby.says(r#""link":"connected""#);
@@ -408,6 +705,7 @@ fn a_standby_reconnects_to_a_restarted_primary_and_reports_it() {
         "HTTP/1.1 503 ",
         r#""state":"standby""#,
         r#""generation":0"#,
+        r#""id":""#,
         r#""whole":true"#,
         r#""wal_segment":"#,
     ] {
@@ -422,7 +720,7 @@ fn a_standby_reconnects_to_a_restarted_primary_and_reports_it() {
     );
     assert!(metrics.contains("\ntuber_jobs_ready 1\n"), "{metrics}");
     // A standby serves no clients, so none can come to it by mistake.
-    assert!(UnixStream::connect(b.sock()).is_err());
+    assert!(!b.is_open());
     // Which is no reason to restart it, or to call it unhealthy.
     let live = standby.get("/live");
     assert!(live.starts_with("HTTP/1.1 200 "), "{live}");
@@ -431,21 +729,24 @@ fn a_standby_reconnects_to_a_restarted_primary_and_reports_it() {
 
     primary.kill();
     standby.says(r#""link":"connecting""#);
-    let primary = a.primary_on(Some(link), &strict);
+    let primary = a.start(&strict);
     a.client().put("two").unwrap();
     primary.caught_up();
     let status = primary.says(r#""state":"primary""#);
     assert!(status.contains("HTTP/1.1 200 "), "{status}");
 
-    // Started again itself, too, and without --promote refused.
+    // Started again itself, too. A server without a peer isn't one.
     standby.stop();
     let said = b.refused(&[]);
-    assert!(said.contains("--promote"), "{said}");
-    let standby = b.standby(link, &[]);
+    assert!(
+        said.contains("--peer") && said.contains("tuber promote"),
+        "{said}"
+    );
+    let _standby = b.start(&strict);
     a.client().put("three").unwrap();
     primary.caught_up();
-    standby.stop();
-    let _promoted = b.primary(&["--promote"]);
+    primary.stop();
+    b.ask("promote", 0);
     let mut client = b.client();
     let bodies: Vec<_> = (1..=3).map(|id| client.body(id).unwrap()).collect();
     assert_eq!(bodies, ["one", "two", "three"]);
@@ -455,10 +756,9 @@ fn a_standby_reconnects_to_a_restarted_primary_and_reports_it() {
 /// start it again, and then goes on from what it had.
 #[test]
 fn a_standby_whose_disk_fails_exits_and_goes_on_when_started_again() {
-    let (a, b) = (Host::new(), Host::new());
-    let primary = a.primary(&["--sync-interval", "0"]);
-    let mut standby = b.standby(primary.link, &[]);
-    primary.caught_up();
+    let (a, b) = hosts();
+    let strict = ["--sync-interval", "0"];
+    let (primary, mut standby) = started(&a, &b, &strict);
     // It can't write its `mirror` file with this in the way.
     let in_the_way = b.wal().join("mirror.tmp");
     std::fs::create_dir(&in_the_way).unwrap();
@@ -466,70 +766,111 @@ fn a_standby_whose_disk_fails_exits_and_goes_on_when_started_again() {
     assert_eq!(exited(&mut standby.child).code(), Some(74), "{}", b.log());
 
     std::fs::remove_dir(&in_the_way).unwrap();
-    let standby = b.standby(primary.link, &[]);
+    let _standby = b.start(&strict);
     primary.caught_up();
-    standby.stop();
-    let _promoted = b.primary(&["--promote"]);
+    primary.stop();
+    b.ask("promote", 0);
     assert_eq!(b.client().body(1).as_deref(), Some("one"));
+}
+
+/// Asked while nothing runs on the directory, the next start does it.
+#[test]
+fn what_was_asked_of_a_stopped_server_is_done_by_its_next_start() {
+    let (a, b) = hosts();
+    let (in_a, in_b) = started(&a, &b, &["--sync-interval", "0"]);
+    a.client().put("one").unwrap();
+    in_a.caught_up();
+    in_b.stop();
+    in_a.stop();
+    let said = b.ask("promote", 0);
+    assert!(said.contains("the next start"), "{said}");
+    let in_b = b.start(&[]);
+    in_b.says(r#""state":"primary","generation":1"#);
+    assert_eq!(b.client().body(1).as_deref(), Some("one"));
+
+    let in_a = a.start(&[]);
+    in_a.says(r#""state":"replaced""#);
+    in_a.stop();
+    let said = a.ask("resync", 0);
+    assert!(said.contains("the next start"), "{said}");
+    let in_a = a.start(&[]);
+    in_a.says(r#""whole":true"#);
+    in_b.caught_up();
 }
 
 #[test]
 fn what_the_flags_cannot_do_together_is_refused() {
-    let host = Host::new();
+    let (host, _) = hosts();
     let refused = |args: &[&str]| host.refused(args);
-    let follow = "--follow=127.0.0.1:1";
-    let both = refused(&[follow, "--promote"]);
-    assert!(both.contains("--follow and --promote"), "{both}");
-    let both = refused(&[follow, "--replication-listen=127.0.0.1:0"]);
-    assert!(both.contains("a standby of its own"), "{both}");
+    let alone = refused(&["--peer=127.0.0.1:1"]);
+    assert!(
+        alone.contains("--peer needs --replication-listen"),
+        "{alone}"
+    );
+    let listen = "--replication-listen=127.0.0.1:0";
     for (addr, why) in [
         ("primary", "expected host:port"),
         ("https://primary", "https"),
-        ("unix:/run/tuber.sock", "--follow unix:"),
+        ("unix:/run/tuber.sock", "--peer unix:"),
     ] {
-        let said = refused(&["--follow", addr]);
+        let said = refused(&[listen, "--peer", addr]);
         assert!(said.contains(why), "{addr}: {said}");
+    }
+    // Gone, and not taken for something else.
+    for old in ["--follow=127.0.0.1:1", "--resync", "--promote"] {
+        let said = refused(&[listen, old]);
+        assert!(said.contains("unexpected argument"), "{old}: {said}");
     }
     let taken = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = taken.local_addr().unwrap().to_string();
-    let said = refused(&["--replication-listen", &addr]);
-    assert!(said.contains("can't listen on"), "{said}");
+    for more in [&[][..], &["--peer=127.0.0.1:1"]] {
+        let args = [&["--replication-listen", &addr], more].concat();
+        let said = refused(&args);
+        assert!(said.contains("can't listen on"), "{said}");
+    }
     assert!(!host.wal().join("binlog.000001").exists());
 }
 
-/// Neither end has anything to copy, or to copy to, without `--binlog-dir`.
-/// The flags are read from the environment too.
+/// Neither has anything to copy, or to copy to, without `--binlog-dir`. The
+/// flags are read from the environment too.
 #[test]
-fn both_ends_need_a_binlog_dir() {
-    for (var, flag) in [
-        ("TUBER_REPLICATION_LISTEN", "--replication-listen"),
-        ("TUBER_FOLLOW", "--follow"),
+fn both_flags_are_read_from_the_environment_and_need_a_binlog_dir() {
+    for (vars, expected) in [
+        (
+            &["TUBER_REPLICATION_LISTEN"][..],
+            "--replication-listen needs --binlog-dir",
+        ),
+        (&["TUBER_PEER"], "--peer needs --replication-listen"),
     ] {
-        let out = Command::new(env!("CARGO_BIN_EXE_tuber"))
-            .args(["server", "-p", &free_port().to_string()])
-            .env(var, "127.0.0.1:0")
-            .env_remove("TUBER_BINLOG_DIR")
-            .output()
-            .unwrap();
+        let [port] = free_ports();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_tuber"));
+        cmd.args(["server", "-p", &port.to_string()])
+            .env_remove("TUBER_BINLOG_DIR");
+        for var in vars {
+            cmd.env(var, "127.0.0.1:0");
+        }
+        let out = cmd.output().unwrap();
         assert_eq!(out.status.code(), Some(1));
         let said = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
-        assert!(
-            said.contains(&format!("{flag} needs --binlog-dir")),
-            "{said}"
-        );
+        assert!(said.contains(expected), "{said}");
     }
 }
 
 #[test]
 fn replication_is_hidden_from_help() {
-    let out = Command::new(env!("CARGO_BIN_EXE_tuber"))
-        .args(["server", "--help"])
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    let help = String::from_utf8_lossy(&out.stdout);
-    assert!(help.contains("--binlog-dir"), "not server's help: {help}");
-    for word in ["replication", "--follow", "--resync"] {
-        assert!(!help.contains(word), "{word} shows in {help}");
+    for (args, has) in [
+        (&["server", "--help"][..], "--binlog-dir"),
+        (&["--help"], "status"),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_tuber"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let help = String::from_utf8_lossy(&out.stdout);
+        assert!(help.contains(has), "not the help: {help}");
+        for word in ["replication", "--peer", "promote", "resync"] {
+            assert!(!help.contains(word), "{word} shows in {help}");
+        }
     }
 }

@@ -5248,7 +5248,7 @@ fn syncs_for_puts_that_arrive_together() -> u64 {
         .unwrap();
     let listener = rt.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
     let addr = listener.local_addr().unwrap();
-    rt.spawn(serve(listener, state, 65535));
+    rt.spawn(serve(listener, state, 65535, None));
 
     let mut clients: Vec<_> = (0..8)
         .map(|_| std::io::BufReader::new(std::net::TcpStream::connect(addr).unwrap()))

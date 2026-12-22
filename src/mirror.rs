@@ -16,6 +16,8 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 
+use crate::standby::DirId;
+
 /// Which store a segment is in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Store {
@@ -108,16 +110,26 @@ impl Manifest {
     }
 }
 
-/// What an end of the mirror's link says of itself, on the server's HTTP
-/// ports: a primary's sender, or a standby's receiver.
+/// What one of two servers says of itself and the other, on its HTTP ports: a
+/// primary's sender, a standby's receiver, or one that's neither for now.
 pub trait Reports: Send + Sync {
     /// A JSON object, for the `mirror` key of `/status`.
     fn status(&self) -> String;
     /// Metrics in Prometheus's text format, for `/metrics`.
-    fn metrics(&self) -> String;
-    /// The generation of the copy a standby holds, once it has one. A
-    /// primary's `/status` has its WAL's.
+    fn metrics(&self) -> String {
+        String::new()
+    }
+    /// The `state` of a server that serves nothing.
+    fn state(&self) -> &'static str {
+        "standby"
+    }
+    /// The generation of what's in the directory, if there's anything, or that
+    /// a start is raising it to. A serving server's `/status` has its WAL's.
     fn generation(&self) -> Option<u32> {
+        None
+    }
+    /// The directory's id, once it has one.
+    fn id(&self) -> Option<DirId> {
         None
     }
 }
@@ -129,6 +141,7 @@ pub struct Hub {
     /// The last manifest the connected standby has; `None` without one.
     held: watch::Sender<Option<u64>>,
     reports: OnceLock<Arc<dyn Reports>>,
+    id: OnceLock<DirId>,
 }
 
 impl Hub {
@@ -137,6 +150,7 @@ impl Hub {
             manifests: watch::Sender::new(Arc::default()),
             held: watch::Sender::new(None),
             reports: OnceLock::new(),
+            id: OnceLock::new(),
         })
     }
 
@@ -191,6 +205,17 @@ impl Hub {
 
     pub fn reports(&self) -> Option<Arc<dyn Reports>> {
         self.reports.get().cloned()
+    }
+
+    /// The id of the directory whose manifests these are. Set once: a directory
+    /// has only the one.
+    pub fn set_id(&self, id: DirId) {
+        let _ = self.id.set(id);
+    }
+
+    /// `None` until the server has read it, or made it.
+    pub fn id(&self) -> Option<DirId> {
+        self.id.get().copied()
     }
 }
 

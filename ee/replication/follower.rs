@@ -1,26 +1,23 @@
-//! A standby: `tuber server --follow <primary>` (`ee/docs/replication.md`,
-//! "Running a standby"). It connects to its primary, takes what it's sent, and
-//! keeps [`Copy`] up to it. It serves no clients, only `/status` and
-//! `/metrics` on `--metrics-port`.
+//! A standby (`ee/docs/replication.md`, "Running a standby"). It connects to its
+//! primary, takes what it's sent, and keeps [`Copy`] up to it, until it's told
+//! to stop: [`super::node`] runs it while that's what this server is.
 //!
 //! The link is read here and the disk written on a thread of its own
 //! ([`write_copy`]), so a slow fsync doesn't stop the standby saying it's
 //! alive.
 
 use std::io;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, timeout};
-use tuber::cli::HookError;
 use tuber::http::{self, NotHttp, NotUpgraded};
 use tuber::mirror::{Durable, Reports, Store};
 use tuber::net::HttpAddr;
-use tuber::server::{EXIT_WAL_FAILED, ServerConfig, Status};
-use tuber::standby::Held;
+use tuber::server::told_to;
+use tuber::standby::{DirId, Held};
 
 use super::copy::{Copy, CopyError};
 use super::wire::{Frame, Hello, LINK_VERSION, read_frame, write_frame};
@@ -35,14 +32,14 @@ const RETRY_REFUSED: Duration = Duration::from_secs(30);
 /// Frames read ahead of the disk: 2 MiB of a segment.
 const READ_AHEAD: usize = 8;
 
-/// A standby, ready to run.
+/// When a follower is to stop: once it's `true`.
+pub type Ending = Option<watch::Receiver<bool>>;
+
+/// What follows a primary.
 pub struct Follower {
-    config: ServerConfig,
-    dir: PathBuf,
-    /// Its primary, as given, and where that is.
+    /// The primary, as given, and where that is.
     from: String,
     addr: HttpAddr,
-    resync: bool,
 }
 
 /// Why a connection to the primary ended.
@@ -55,6 +52,8 @@ pub enum Ended {
     Refused { resync: bool, why: String },
     /// The disk failed. The process has to end ([`CopyError::Disk`]).
     Disk(io::Error),
+    /// It was told to.
+    Told,
 }
 
 impl From<io::Error> for Ended {
@@ -73,100 +72,91 @@ impl From<CopyError> for Ended {
 }
 
 impl Follower {
-    /// The standby of `primary`, the flag's value, that the server `config`
-    /// describes would otherwise be.
-    pub fn new(config: ServerConfig, primary: &str, resync: bool) -> Result<Follower, HookError> {
-        let Some(dir) = config.wal_dir.clone() else {
-            return Err("--follow needs --binlog-dir, to keep the primary's files in".into());
-        };
+    /// One of the primary `peer`, the flag's value.
+    pub fn new(peer: &str) -> io::Result<Follower> {
         Ok(Follower {
-            dir,
-            from: primary.to_string(),
-            addr: address(primary)?,
-            config,
-            resync,
+            from: peer.to_string(),
+            addr: tuber::net::peer_addr(peer, MIRROR_PATH)?,
         })
     }
 
-    /// Follow the primary until the process is told to stop. Doesn't return
-    /// from a disk error: it exits as a server does, for a supervisor to start
-    /// it again, which goes by what the disk has.
-    pub async fn run(self) -> io::Result<()> {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut int = signal(SignalKind::interrupt())?;
-        let mut term = signal(SignalKind::terminate())?;
-
-        let progress = Arc::new(Progress::new());
-        let status = Arc::new(Status::default());
-        status.report_mirror(Arc::clone(&progress) as Arc<dyn Reports>);
-        status.following();
-        tuber::server::open_metrics(&self.config, &status).await;
-        tracing::warn!(
-            "tuber v{}: a standby of {}, keeping a copy of its files in {} and serving no \
-             clients. Replication is EXPERIMENTAL: not for production use",
-            env!("CARGO_PKG_VERSION"),
-            self.from,
-            self.dir.display(),
-        );
-        let (dir, from, resync) = (self.dir.clone(), self.from.clone(), self.resync);
-        let copy = tokio::task::spawn_blocking(move || Copy::open(&dir, &from, resync)).await??;
-        progress.holds(&copy);
-        tokio::select! {
-            failed = self.follow(copy, &progress) => {
-                tracing::error!(
-                    "the standby's disk failed: {failed}; exiting with status {EXIT_WAL_FAILED} \
-                     to go on from what's on it"
-                );
-                std::process::exit(EXIT_WAL_FAILED);
-            }
-            _ = int.recv() => {}
-            _ = term.recv() => {}
-        }
-        tracing::info!("stopping");
-        Ok(())
-    }
-
     /// Connect to the primary, again and again, and keep `copy` up to it, until
-    /// the disk fails.
-    async fn follow(&self, mut copy: Copy, progress: &Arc<Progress>) -> io::Error {
+    /// `ending`. Gives it back, with an error if the disk failed.
+    pub async fn follow(
+        &self,
+        mut copy: Copy,
+        progress: &Arc<Progress>,
+        mut ending: Ending,
+    ) -> (Copy, io::Result<()>) {
         let mut retry = RETRY.0;
         loop {
+            let resync = match copy.resync_asked() {
+                Ok(asked) => asked,
+                Err(e) => return (copy, Err(e)),
+            };
+            if let Some(why) = copy.unfit()
+                && !resync
+            {
+                let why = why.to_string();
+                tracing::error!(
+                    "{dir} can't follow {}: {why}. `tuber resync -b {dir}` empties it, and copies \
+                     everything from there",
+                    self.from,
+                    dir = copy.dir().display(),
+                );
+                progress.ended(&Ended::Refused { resync: true, why });
+                told_to(&mut ending).await;
+                return (copy, Ok(()));
+            }
+            let connected = tokio::select! {
+                connected = self.connect() => connected,
+                _ = told_to(&mut ending) => return (copy, Ok(())),
+            };
             let ended;
-            (copy, ended) = match self.connect().await {
+            (copy, ended) = match connected {
                 Ok((mut reader, mut writer)) => {
-                    let timing = Timing::default();
-                    let link = mirror(copy, &mut reader, &mut writer, timing, progress);
-                    link.await
+                    let (timing, ending) = (Timing::default(), ending.clone());
+                    mirror(copy, &mut reader, &mut writer, timing, progress, ending).await
                 }
                 Err(ended) => (copy, ended),
             };
             // One that got as far as copying had nothing wrong with it.
-            if progress.disconnected(&ended) {
+            if progress.ended(&ended) {
                 retry = RETRY.0;
             }
-            match ended {
-                Ended::Disk(e) => return e,
-                Ended::Refused { resync: true, why } if self.resync => {
+            let wait = match ended {
+                Ended::Told => return (copy, Ok(())),
+                Ended::Disk(e) => return (copy, Err(e)),
+                Ended::Refused { resync: true, why } if resync => {
                     tracing::warn!(
-                        "{} refused this copy: {why}. With --resync, it's emptied and \
+                        "{} refused this copy: {why}. It's emptied, as `tuber resync` asked, and \
                          everything copied again",
                         self.from
                     );
-                    copy.give_up();
+                    copy.give_up(why);
+                    continue;
                 }
                 Ended::Refused { resync, why } => {
                     let so = match resync {
-                        true => ". To empty it and copy everything again, start with --resync",
-                        false => "",
+                        true => format!(
+                            ". `tuber resync -b {}` empties it, and copies everything from there",
+                            copy.dir().display()
+                        ),
+                        false => String::new(),
                     };
                     tracing::error!("{} refused this standby: {why}{so}", self.from);
-                    tokio::time::sleep(RETRY_REFUSED).await;
+                    RETRY_REFUSED
                 }
                 Ended::Link(why) => {
                     tracing::warn!("no link to {}: {why}", self.from);
-                    tokio::time::sleep(retry).await;
+                    let wait = retry;
                     retry = (retry * 2).min(RETRY.1);
+                    wait
                 }
+            };
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = told_to(&mut ending) => return (copy, Ok(())),
             }
         }
     }
@@ -202,30 +192,15 @@ impl Follower {
     }
 }
 
-/// Where `--follow`'s value is: `host:port`, or an `http://` address.
-fn address(primary: &str) -> Result<HttpAddr, HookError> {
-    let addr = match primary.contains("://") {
-        true => primary.to_string(),
-        false if primary.contains(':') => format!("http://{primary}"),
-        false => return Err(format!("--follow {primary}: expected host:port").into()),
-    };
-    tuber::net::http_addr_at(&addr, MIRROR_PATH)
-        .unwrap_or_else(|| {
-            Err(io::Error::other(
-                "expected host:port, or an http:// address",
-            ))
-        })
-        .map_err(|e| format!("--follow {primary}: {e}").into())
-}
-
-/// Keep `copy` up to the primary on this link, already upgraded, until it ends.
-/// Gives the copy back, with why.
+/// Keep `copy` up to the primary on this link, already upgraded, until it ends
+/// or `ending`. Gives the copy back, with why.
 pub async fn mirror<R, W>(
     copy: Copy,
     reader: &mut R,
     writer: &mut W,
     timing: Timing,
     progress: &Arc<Progress>,
+    mut ending: Ending,
 ) -> (Copy, Ended)
 where
     R: AsyncRead + Unpin,
@@ -243,25 +218,32 @@ where
             wal_version: Store::Wal.newest_version(),
             toast_version: Store::Toast.newest_version(),
             generation: copy.generation(),
+            id: copy.id(),
             segments,
         },
         Err(e) => return (copy, Ended::Disk(e)),
     };
-    if let Err(ended) = introduce(hello, reader, writer, timing).await {
-        return (copy, ended);
-    }
+    let introduced = tokio::select! {
+        introduced = introduce(hello, reader, writer, timing) => introduced,
+        _ = told_to(&mut ending) => Err(Ended::Told),
+    };
+    let id = match introduced {
+        Ok(id) => id,
+        Err(ended) => return (copy, ended),
+    };
     progress.connected();
 
     let (held_tx, held) = watch::channel(0);
     let (to_disk, from_link) = mpsc::channel(READ_AHEAD);
     let disk = {
         let progress = Arc::clone(progress);
-        tokio::task::spawn_blocking(move || write_copy(copy, from_link, held_tx, &progress))
+        tokio::task::spawn_blocking(move || write_copy(copy, id, from_link, held_tx, &progress))
     };
     let link = async {
         tokio::select! {
             ended = take(reader, to_disk, timing, progress) => ended,
             ended = say(writer, held, timing) => ended,
+            _ = told_to(&mut ending) => Ended::Told,
         }
     };
     let link_ended = link.await;
@@ -274,20 +256,21 @@ where
     }
 }
 
-/// Say what this standby has, and hear whether the primary can go on from it.
+/// Say what this standby has, and hear whether the primary can go on from it:
+/// its directory's id, if so.
 async fn introduce<R, W>(
     hello: Hello,
     reader: &mut R,
     writer: &mut W,
     timing: Timing,
-) -> Result<(), Ended>
+) -> Result<DirId, Ended>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
     write_frame(writer, &Frame::Hello(hello)).await?;
     match hear(reader, timing).await? {
-        Frame::Welcome => Ok(()),
+        Frame::Welcome(id) => Ok(id),
         Frame::Refused { resync, why } => Err(Ended::Refused { resync, why }),
         _ => Err(Ended::Link("it answered with something else".into())),
     }
@@ -344,16 +327,17 @@ async fn say<W: AsyncWrite + Unpin>(
     }
 }
 
-/// Write what the primary sends to `copy`, and say in `held` which manifest it
+/// Write what the primary, whose directory's id is `id`, sends to `copy`, and say in `held` which manifest it
 /// has become, until the link ends.
 fn write_copy(
     mut copy: Copy,
+    id: DirId,
     mut from_link: mpsc::Receiver<Frame>,
     held: watch::Sender<u64>,
     progress: &Progress,
 ) -> (Copy, Result<(), CopyError>) {
     let mut write = || {
-        copy.begin()?;
+        copy.begin(id)?;
         progress.holds(&copy);
         while let Some(frame) = from_link.blocking_recv() {
             match frame {
@@ -389,6 +373,9 @@ struct Got {
     /// Why there's no link, if there isn't.
     trouble: Option<String>,
     refused: bool,
+    /// What its directory makes it, [`Copy::state`], and that one's id.
+    state: &'static str,
+    id: Option<DirId>,
     held: Option<Held>,
     generation: u32,
     /// The manifest the copy is, and the primary's newest, by this
@@ -412,6 +399,8 @@ impl Progress {
             connected: false,
             trouble: None,
             refused: false,
+            state: "standby",
+            id: None,
             held: None,
             generation: 0,
             number: 0,
@@ -430,19 +419,22 @@ impl Progress {
         got.latest = 0;
     }
 
-    /// Whether there was a link to lose.
-    fn disconnected(&self, ended: &Ended) -> bool {
+    /// There's no link now. Whether there was.
+    fn ended(&self, ended: &Ended) -> bool {
         let mut got = self.0.lock().unwrap();
         (got.trouble, got.refused) = match ended {
             Ended::Link(why) => (Some(why.clone()), false),
             Ended::Refused { why, .. } => (Some(why.clone()), true),
             Ended::Disk(e) => (Some(e.to_string()), false),
+            Ended::Told => (None, false),
         };
         std::mem::take(&mut got.connected)
     }
 
-    fn holds(&self, copy: &Copy) {
+    pub(super) fn holds(&self, copy: &Copy) {
         let mut got = self.0.lock().unwrap();
+        got.state = copy.state();
+        got.id = copy.id();
         got.held = copy.held().cloned();
         got.generation = copy.generation();
     }
@@ -555,8 +547,19 @@ impl Reports for Progress {
         out
     }
 
+    fn state(&self) -> &'static str {
+        self.0.lock().unwrap().state
+    }
+
+    /// Of a whole copy, or of what a server had when it was replaced. Part of
+    /// one is of no use to anybody.
     fn generation(&self) -> Option<u32> {
         let got = self.0.lock().unwrap();
-        got.held.is_some().then_some(got.generation)
+        let says = got.held.is_some() || got.state == "replaced";
+        says.then_some(got.generation)
+    }
+
+    fn id(&self) -> Option<DirId> {
+        self.0.lock().unwrap().id
     }
 }

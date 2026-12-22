@@ -1,5 +1,5 @@
-//! The primary's end of the mirror's link: `--replication-listen`, and what's
-//! sent to the standby that connects there (`ee/docs/replication.md`).
+//! `--replication-listen` ([`Door`]), and the primary's end of the mirror's link:
+//! what's sent to the standby that connects there (`ee/docs/replication.md`).
 //!
 //! The engine publishes a manifest after each WAL sync ([`tuber::mirror`]).
 //! The sender takes the newest, sends what the standby lacks of each segment
@@ -30,16 +30,105 @@ use tokio::time::{Instant, timeout};
 use tuber::http::{self, Request};
 use tuber::mirror::{Hub, Manifest, Reports, Store};
 use tuber::net::{Conn, Listener};
+use tuber::server::Status;
+use tuber::standby::DirId;
 
 use super::copy::tail_crc;
 use super::wire::{CHUNK, Frame, Hello, LINK_VERSION, read_frame, write_frame};
 use super::{MIRROR_PATH, MIRROR_PROTOCOL, Timing};
+
+/// `--replication-listen`: where the other server comes, for `/status` whatever
+/// this one is, and for the mirror while it's a primary.
+pub struct Door {
+    status: Arc<Status>,
+    primary: watch::Sender<Option<Arc<Primary>>>,
+}
+
+impl Door {
+    pub fn new(status: Arc<Status>) -> Arc<Door> {
+        Arc::new(Door {
+            status,
+            primary: watch::Sender::new(None),
+        })
+    }
+
+    /// From now on it's `primary` that standbys come to, or nobody. Ends the
+    /// connections of those that came before.
+    pub fn leads_to(&self, primary: Option<Arc<Primary>>) {
+        self.primary.send_replace(primary);
+    }
+
+    /// Answer on `listener`, for as long as the process runs.
+    pub async fn listen(self: Arc<Self>, listener: Listener) {
+        loop {
+            let conn = match listener.accept().await {
+                Ok(conn) => conn,
+                // Such as being out of file descriptors, which passes.
+                Err(e) => {
+                    tracing::warn!("mirror: can't accept a connection: {e}");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+            };
+            let door = Arc::clone(&self);
+            tokio::spawn(async move {
+                let peer = conn.to_string();
+                match conn {
+                    Conn::Tcp(socket, _) => {
+                        let _ = socket.set_nodelay(true);
+                        let (reader, writer) = socket.into_split();
+                        door.connection(reader, writer, peer).await;
+                    }
+                    Conn::Unix(socket) => {
+                        let (reader, writer) = socket.into_split();
+                        door.connection(reader, writer, peer).await;
+                    }
+                }
+            });
+        }
+    }
+
+    /// Answer one connection.
+    pub async fn connection<R, W>(&self, reader: R, mut writer: W, peer: String)
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let mut reader = BufReader::new(reader);
+        let refused = match http::accept(&mut reader, &mut writer).await {
+            Request::Other(head) if head.path() == "/status" => {
+                let _ = tuber::metrics::respond(&head.start, &self.status, &mut writer).await;
+                return;
+            }
+            Request::Other(head) if head.path() == MIRROR_PATH => {
+                let mut leads_to = self.primary.subscribe();
+                let primary = leads_to.borrow_and_update().clone();
+                match (http::check_upgrade(&head, MIRROR_PROTOCOL), primary) {
+                    (Err(refused), _) => refused,
+                    (Ok(()), None) => http::refusal("503 Not a primary", "Retry-After: 5\r\n"),
+                    (Ok(()), Some(primary)) => {
+                        tokio::select! {
+                            _ = primary.upgraded(&mut reader, &mut writer, &peer) => {}
+                            _ = leads_to.changed() => {}
+                        }
+                        return;
+                    }
+                }
+            }
+            Request::Done => return,
+            Request::Tuber(_) | Request::Other(_) => http::refusal("404 Not Found", ""),
+        };
+        let _ = writer.write_all(refused.as_bytes()).await;
+    }
+}
 
 /// The primary's end: what its connections share.
 pub struct Primary {
     dir: PathBuf,
     hub: Arc<Hub>,
     timing: Timing,
+    /// The generation its start will serve at, if that's known.
+    starts_at: Option<u32>,
     link: Mutex<Link>,
 }
 
@@ -125,6 +214,17 @@ impl Primary {
 }
 
 impl Reports for Primary {
+    fn generation(&self) -> Option<u32> {
+        match self.hub.latest() {
+            latest if latest.number > 0 => Some(latest.generation),
+            _ => self.starts_at,
+        }
+    }
+
+    fn id(&self) -> Option<DirId> {
+        self.hub.id()
+    }
+
     fn status(&self) -> String {
         let link = self.link_now();
         let mut json = format!(r#"{{"connected":{}"#, link.standby.is_some());
@@ -198,49 +298,21 @@ impl Drop for Place<'_> {
 
 impl Primary {
     /// The end for the server whose WAL is in `dir`, which publishes to `hub`.
-    pub fn new(dir: &Path, hub: Arc<Hub>, timing: Timing) -> Arc<Primary> {
+    /// `starts_at` is the generation it will be at, if that's known before its
+    /// start has read the WAL.
+    pub fn new(dir: &Path, hub: Arc<Hub>, timing: Timing, starts_at: Option<u32>) -> Arc<Primary> {
         Arc::new(Primary {
             dir: dir.to_path_buf(),
             hub,
             timing,
+            starts_at,
             link: Mutex::default(),
         })
     }
 
-    /// Take standbys on `listener`, for as long as the server runs.
-    pub async fn listen(self: Arc<Self>, listener: Listener) {
-        tokio::spawn(Arc::clone(&self).watch_manifests());
-        loop {
-            let conn = match listener.accept().await {
-                Ok(conn) => conn,
-                // Such as being out of file descriptors, which passes.
-                Err(e) => {
-                    tracing::warn!("mirror: can't accept a connection: {e}");
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    continue;
-                }
-            };
-            let primary = Arc::clone(&self);
-            tokio::spawn(async move {
-                let peer = conn.to_string();
-                match conn {
-                    Conn::Tcp(socket, _) => {
-                        let _ = socket.set_nodelay(true);
-                        let (reader, writer) = socket.into_split();
-                        primary.connection(reader, writer, peer).await;
-                    }
-                    Conn::Unix(socket) => {
-                        let (reader, writer) = socket.into_split();
-                        primary.connection(reader, writer, peer).await;
-                    }
-                }
-            });
-        }
-    }
-
     /// Note when each manifest is published, connected standby or not, so
     /// [`Link::behind`] can say how old what it lacks is.
-    async fn watch_manifests(self: Arc<Self>) {
+    pub async fn watch_manifests(self: Arc<Self>) {
         let mut manifests = self.hub.subscribe();
         loop {
             let number = manifests.borrow_and_update().number;
@@ -251,44 +323,33 @@ impl Primary {
         }
     }
 
-    /// Answer one connection: an upgrade to the mirror's protocol on
-    /// [`MIRROR_PATH`], or a refusal.
-    pub async fn connection<R, W>(&self, reader: R, mut writer: W, peer: String)
+    /// Answer a connection that asks for the mirror's protocol.
+    async fn upgraded<R, W>(&self, reader: &mut R, writer: &mut W, peer: &str)
     where
         R: AsyncRead + Unpin,
         W: AsyncWrite + Unpin,
     {
-        let mut reader = BufReader::new(reader);
-        let refused = match http::accept(&mut reader, &mut writer).await {
-            Request::Other(head) if head.path() == MIRROR_PATH => {
-                match http::check_upgrade(&head, MIRROR_PROTOCOL) {
-                    // Nothing to send until the WAL has been read.
-                    Ok(()) if self.hub.latest().number == 0 => Some(http::unavailable()),
-                    Ok(()) => None,
-                    Err(refused) => Some(refused),
+        // Nothing to send until the WAL has been read.
+        let id = self.hub.id().filter(|_| self.hub.latest().number > 0);
+        let refused = match id {
+            None => http::unavailable(),
+            Some(id) => match self.take_place(peer) {
+                Some(_place) => {
+                    match self.serve(reader, writer, peer, id).await {
+                        Ok(never) => match never {},
+                        Err(e) => tracing::warn!("mirror: the standby at {peer} is gone: {e}"),
+                    }
+                    return;
                 }
-            }
-            Request::Done => return,
-            Request::Tuber(_) | Request::Other(_) => Some(http::refusal("404 Not Found", "")),
-        };
-        let place = match refused {
-            None => self.take_place(&peer),
-            Some(_) => None,
-        };
-        let Some(_place) = place else {
-            let refused = refused.unwrap_or_else(|| {
                 // Perhaps the same standby, whose last connection hasn't been
                 // found dead yet.
-                tracing::warn!("mirror: refused {peer}, as another standby is connected");
-                http::refusal("503 Another standby is connected", "Retry-After: 5\r\n")
-            });
-            let _ = writer.write_all(refused.as_bytes()).await;
-            return;
+                None => {
+                    tracing::warn!("mirror: refused {peer}, as another standby is connected");
+                    http::refusal("503 Another standby is connected", "Retry-After: 5\r\n")
+                }
+            },
         };
-        match self.serve(&mut reader, &mut writer, &peer).await {
-            Ok(never) => match never {},
-            Err(e) => tracing::warn!("mirror: the standby at {peer} is gone: {e}"),
-        }
+        let _ = writer.write_all(refused.as_bytes()).await;
     }
 
     fn take_place(&self, peer: &str) -> Option<Place<'_>> {
@@ -306,6 +367,7 @@ impl Primary {
         reader: &mut R,
         writer: &mut W,
         peer: &str,
+        id: DirId,
     ) -> io::Result<std::convert::Infallible>
     where
         R: AsyncRead + Unpin,
@@ -318,7 +380,7 @@ impl Primary {
             Ok(Err(e)) => return Err(e),
             Err(_) => return Err(silent(self.timing.silence)),
         };
-        let has = match self.check(&hello)? {
+        let has = match self.check(&hello, id)? {
             Ok(has) => has,
             Err(refused) => {
                 let Refusal { resync, why } = refused;
@@ -328,7 +390,7 @@ impl Primary {
                 return Err(io::Error::other("it was refused"));
             }
         };
-        write_frame(writer, &Frame::Welcome).await?;
+        write_frame(writer, &Frame::Welcome(id)).await?;
         tracing::warn!(
             "mirror: {peer} is this server's standby from now on, holding {} segments already. \
              Replication is EXPERIMENTAL: not for production use",
@@ -384,7 +446,7 @@ impl Primary {
 
     /// Whether the standby can go on from what it holds: what it has of each
     /// of this primary's segments. An `io::Error` is this primary's own.
-    fn check(&self, hello: &Hello) -> io::Result<Result<Held, Refusal>> {
+    fn check(&self, hello: &Hello, id: DirId) -> io::Result<Result<Held, Refusal>> {
         let refused = |resync: bool, why: String| Ok(Err(Refusal { resync, why }));
         if hello.link != LINK_VERSION {
             return refused(
@@ -393,6 +455,18 @@ impl Primary {
                     "the standby's tuber speaks version {} of the mirror's link, and this \
                      primary's version {LINK_VERSION}: run the same release on both",
                     hello.link
+                ),
+            );
+        }
+        // Not to be emptied for this one's either: it has some other's jobs.
+        if let Some(theirs) = hello.id
+            && theirs != id
+        {
+            return refused(
+                false,
+                format!(
+                    "the standby's directory is another queue's: its id is {theirs}, and this \
+                     primary's {id}. Check each server's --peer"
                 ),
             );
         }
