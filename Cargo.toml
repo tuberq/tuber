@@ -37,5 +37,13 @@ harness = false
 # directory.
 # Compiles ee/ as a separate crate would see tuber; see the file.
 [[test]]
+name = "ee_binary"
+path = "ee/tests/binary_test.rs"
+
+[[test]]
+name = "ee_link"
+path = "ee/tests/link_test.rs"
+
+[[test]]
 name = "ee_boundary"
 path = "ee/tests/boundary.rs"

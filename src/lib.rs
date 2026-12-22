@@ -19,6 +19,11 @@ pub mod conn;
 // BUSL-1.1, not MIT: see ee/LICENSE.
 #[path = "../ee/mod.rs"]
 pub mod ee;
+// Here and not a target of its own, for the crash simulator, which is this
+// crate's. BUSL-1.1 too.
+#[cfg(test)]
+#[path = "../ee/tests/crash.rs"]
+mod ee_crash_tests;
 pub mod heap;
 pub mod histogram;
 pub mod http;

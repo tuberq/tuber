@@ -1,10 +1,12 @@
 # Replication: a standby that mirrors the files
 
-> **Status: design, not built. 2026-12-13.** Dan agreed the direction on
-> 2026-12-11, and settled its questions on 2026-12-13 (Decisions, below).
-> This replaces the record-streaming design this file held until then
-> (`git show 2517dbe:ee/docs/replication.md`). The code in `ee/replication/`
-> still implements that design, and goes when the mirror lands.
+> **Status: built, experimental. 2026-12-22.** The primary's end
+> (`--replication-listen`), the standby (`--follow`) and `--promote` work, but
+> their flags are hidden from `--help`, and nothing has run in production. Not
+> built yet: the hourly check start (Running a standby, below), and what's
+> under Later. Dan agreed the direction on 2026-12-11 and settled its questions
+> on 2026-12-13 (Decisions, below). It replaced a stream of WAL records, whose
+> design is in `git show 2517dbe:ee/docs/replication.md`.
 
 ## Summary
 
@@ -89,6 +91,10 @@ Three things follow:
 3. **Segments in order.** A start takes every segment but the newest as whole,
    so the standby finishes and fsyncs a segment before it creates the next.
 
+The standby's files break it only partway from one manifest to a later one,
+and `--promote` takes that back first (How the standby applies a manifest,
+below).
+
 ## What the primary sends
 
 After each WAL sync, the engine publishes a **manifest**: for every WAL and
@@ -120,48 +126,35 @@ while the sender is busy, it skips to the newest. With nothing new to send,
 it repeats the latest manifest's number once a second, so the standby can tell
 an idle primary from a dead link.
 
-**A segment is handed to the sender before it's removed.** Just before WAL GC
-or TOAST compaction removes a segment, it gives the open file to each
-connected sender, which keeps it until its standby has the segment whole, or
-lets it go at once if the standby has it already. On Unix an unlinked file can
-still be read through a handle opened before, so the sender can always finish
-a segment the primary has since removed, or send one whole that was created
-and removed between two manifests. So within one connection the standby gets
-every segment, in order, never part of one. When the standby disconnects, the
-sender lets go of the handles, and the disk space they held. A segment that
-can't be handed over (its file wouldn't open) is one the sender can't send:
-it drops the standby, which comes back as after an outage.
+**Nothing is kept for the standby.** WAL GC or TOAST compaction may remove a
+segment after a manifest names it and before the sender opens it. The next
+manifest, which the engine's tick publishes, leaves that segment out, so the
+sender goes on with that one and keeps what it has sent. The only space a
+standby can hold on the primary's disk is one removed segment's: the one being
+read.
 
-**A standby can't fill the primary's disk.** A removed segment the sender
-still holds keeps its space, and `--max-storage-bytes` doesn't count it: the
-stores stop counting a segment when they remove it. A standby that falls far
-behind, or hangs without disconnecting, would keep every segment removed
-since, until the disk filled and the primary stopped (exit 74). So the sender
-drops a standby when either:
+So a standby can go from one manifest to a much later one, even within a
+connection, and partway there its directory may be one no crash of the primary
+could have left. That's safe, because the `mirror` file still lists the earlier
+manifest, and settling goes back to it (below). An earlier version of this
+design had the stores hand each segment to the sender, open, before removing
+it, so that this happened only after an outage. That needed a cap on the space
+those files held, and dropping a standby that passed it, to keep a slow one
+from filling the primary's disk. The `mirror` file made it unnecessary.
 
-- **the removed segments it holds pass a cap**: `--mirror-max-held` (a
-  proposed name), 1 GiB by default, sixteen TOAST segments. Leave that much
-  disk free beyond `--max-storage-bytes`.
-- **it hears nothing from the standby for 30 seconds.** The receiver sends an
-  acknowledgement or a keepalive at least once a second, mid-apply too. A
-  connection to a standby whose process has hung would otherwise never fail:
-  its kernel keeps answering that its buffer is full, and the sender waits.
-
-Dropping a standby lets go of its handles. The primary logs a warning and
-counts the drop in `/metrics`. The standby reconnects as after an outage
-(below), and until it has caught up, promoting it gets what it last held
-whole. PostgreSQL added
-`max_slot_wal_keep_size` (version 13) for the same reason: a replication slot
-could keep WAL until the primary's disk filled.
+**Each end drops one that has gone silent.** Both say something at least once
+a second, the standby while it's writing too. After 30 seconds of nothing, each
+takes the other for gone. A connection to a process that hangs would otherwise
+never fail: its kernel keeps answering that its buffer is full.
 
 ## How the standby applies a manifest
 
 The standby holds manifest *a* and gets manifest *b*. It:
 
-1. **Appends TOAST.** For each TOAST segment, oldest first: the bytes from
-   where it has them to where *b* says the segment is durable, or to its end
-   for a segment *b* no longer lists. It fsyncs each segment before creating
-   the next, and the directory after creating one.
+1. **Appends TOAST.** For each TOAST segment *b* lists, oldest first: the bytes
+   from where it has them to where *b* says the segment is durable. It fsyncs
+   each segment before creating the next, and the directory after creating
+   one.
 2. **Appends the WAL** in the same way.
 3. **Writes down that it holds *b***: every segment *b* lists and its length,
    in the `mirror` file (`src/standby.rs`), replaced whole and fsynced.
@@ -169,7 +162,8 @@ The standby holds manifest *a* and gets manifest *b*. It:
    TOAST segments. Each removal is followed by a directory fsync.
 5. **Acknowledges *b*.**
 
-At each step the directory is one a crash of the primary could have left:
+If *b* is the next manifest, the directory is one a crash of the primary could
+have left at each step:
 
 - **During step 1**, TOAST holds bodies no WAL record names yet, which a start
   reclaims as orphans.
@@ -211,7 +205,9 @@ sends them again.
 
 **A new standby** starts with an empty directory, so its first manifest is
 every segment from byte 0. Until it has applied one whole, its `mirror` file
-says it's incomplete, and it can't be promoted. No base backup is needed: the
+says it's incomplete, and it can't be promoted. The file lists each segment as
+it's finished, so a receiver stopped partway goes on from there. No base backup
+is needed: the
 WAL keeps only segments with something live in them, so the current files are
 the whole state.
 
@@ -223,22 +219,32 @@ start of its own segment of that number, then sends from there.
 part of, or created and removed some it never saw. It can't send them, so
 from step 2 of that apply until its removals are done, the standby's directory
 isn't a crash image: an old WAL segment missing its end, or followed by a gap,
-could be missing deletes. Within one connection this can't happen (handles,
-above). It can still be promoted: settling it first takes that apply back, and
-what's left is what it held before the outage. So if the primary dies while the
-standby is catching up, there's an old copy to promote, not none. `--promote`
-logs when the copy last changed.
+could be missing deletes. It can still be promoted: settling it first takes
+that apply back, and what's left is what it held before the outage. So if the
+primary dies while the standby is catching up, there's an old copy to promote,
+not none. `--promote` logs when the copy last changed.
 
 **A standby that doesn't match** is refused, naming the segment and why. The
-operator restarts its receiver with `--resync`, which empties its directory and
-copies everything. That covers:
+operator restarts its receiver with `--resync`: if the copy can't follow that
+primary, it's emptied and everything copied again. One that can is left as it
+is, so the flag can stay. Nothing is emptied until the primary has answered and
+is ready to send. That covers:
 
 - an old primary rejoining after a failover, whose newest records were never
-  sent;
+  sent. Its directory has no `mirror` file, so its receiver refuses to start
+  without the flag, before it asks anyone;
 - a standby whose primary started with `--wal-skip-corrupt` and cut fsynced
   data;
 - a standby pointed at the wrong primary, if their segment numbers overlap
   (Decisions, below).
+
+Two refusals `--resync` doesn't get past, since copying again wouldn't help:
+
+- **a primary of an older generation than what's in the directory.** Another
+  server has been promoted in its place, and is the one to follow. So a
+  promoted server started with `--follow <old primary> --resync` by mistake
+  isn't emptied;
+- **a primary whose tuber is newer** (below).
 
 **Versions.** The standby writes the bytes as they come, but it has to be able
 to start on them. The handshake checks that the standby's tuber reads the
@@ -265,9 +271,9 @@ same image and flags. It:
   `tuber check` runs on it meanwhile;
 - keeps the queue port closed, so a client with both addresses only ever
   reaches the primary;
-- answers `/status` on the metrics port: 503, state `standby`, how far it has
-  applied (a WAL segment and offset), how far behind it is, and the newest
-  generation it holds;
+- answers `/status` on the metrics port: 503, state `standby`, its copy's
+  `generation`, and a `mirror` object (below), whose numbers are in
+  `/metrics` too;
 - keeps a `mirror` file in the directory: whom it follows, the segments it
   holds and their lengths (above), and when they last changed, or that its
   first copy isn't whole yet. It's text, with a CRC.
@@ -279,11 +285,26 @@ takes `--promote`, as it does for `--migrate-wal`, and promotes its own copy to
 show the result. It settles that copy before it reads any segment's version,
 as the start does, so a segment an unfinished apply left there doesn't count.
 
-**A check start, now and then.** Every hour by default, between manifests,
-the receiver copies its directory into `mirror-check/` inside it and runs on
-the copy the same start as `tuber check`, then removes it. The result goes in
-`/status` and `/metrics`, and Pedant alerts if it fails. This stands in for
-the proof a replaying standby gives by running. The copy needs as much free
+Its `mirror` object:
+
+| Field | What it says |
+|---|---|
+| `link` | `connected`, `connecting`, or `refused`: the primary answered, and won't have it |
+| `trouble` | Why it isn't connected |
+| `whole` | Whether there's a copy to promote: `false` until the first is whole |
+| `changed` | When the copy last changed |
+| `wal_segment`, `wal_offset` | Where its WAL ends |
+| `behind_seconds` | How long since it had everything its primary did, or since it started. With an idle primary that's up to a second, as that's how often it hears |
+| `copied_bytes` | How much it has copied since it started |
+
+It tries a lost primary again after 1 second, then less often, up to every 8.
+One that refused it, every 30 seconds.
+
+**A check start, now and then** (not built yet). Every hour by default, between
+manifests, the receiver copies its directory into `mirror-check/` inside it and
+runs on the copy the same start as `tuber check`, then removes it. The result
+goes in `/status` and `/metrics`, and Pedant alerts if it fails. This stands in
+for the proof a replaying standby gives by running. The copy needs as much free
 disk as the data, less where the filesystem can clone. Inside the data
 directory it needs no other mount; a receiver that starts, and a promote,
 remove one a crash left behind.
@@ -293,9 +314,18 @@ The mirror copies only segments, `binlog.*` and `toast/body.*`: not `lock`,
 
 ## On the primary
 
-`--replication-listen <addr>`, the flag the record stream used, stays hidden
-while this is experimental. It takes one standby at a time (more later:
-below).
+```
+tuber server -b /data --metrics-port 9100 --replication-listen 10.0.0.5:11310
+```
+
+`--replication-listen <addr>` stays hidden while this is experimental. It
+takes one standby at a time (more later: below); another is answered `503`, as
+one is that comes before the primary has read its WAL. The sender runs on a
+thread of its own, so reading files doesn't hold up the server's.
+
+**A primary that's stopped waits for its standby**, if one is connected: up to
+5 seconds, for it to have everything the last sync wrote. So promoting the
+standby after a clean stop loses nothing. If it gives up, it logs a warning.
 
 **The link starts as an HTTP request.** The standby opens it with
 
@@ -313,9 +343,9 @@ on it. It's there so the link comes in through tuber's HTTP front, as clients
 will:
 
 - **TLS** comes from a proxy in front, such as Caddy: `--follow
-  https://primary.example.com` speaks TLS to it, as tuber's client will, and
-  a bare `primary:11310` doesn't. tuber's server does none itself. Tailscale
-  already encrypts a link.
+  https://primary.example.com` will speak TLS to it once tuber's client does,
+  and is refused until then. tuber's server does none itself. Tailscale already
+  encrypts a link.
 - **Authentication** comes when tuber's HTTP front has it: following becomes a
   permission a group grants, as with clients' commands, and promoting by a
   `POST` can sit beside it (Later). Until then, anything that can reach the
@@ -326,20 +356,26 @@ outage: it logs an error, reports it in `/status`, and tries again slowly. A
 proxy's reload may close upgraded connections, as Caddy's does by default;
 the standby reconnects as after an outage. Each side hands the reader that
 read the headers, buffer and all, to the frames: a new one would lose the
-bytes that arrived with the headers. Whether the link keeps its own listener
-once tuber has an HTTP front, or shares the clients', is for that design.
+bytes that arrived with the headers. The link has its own listener for now,
+apart from the clients' HTTP front (`--http-port`), so opening one doesn't open
+the other.
 
 Every server reports its generation, the highest in its WAL's segment
 headers: `generation` in `/status`, `binlog-generation` in `stats`, and
 `tuber_binlog_generation` in `/metrics` (Split brain, below).
 
 The primary's `/status` stays 200 `primary`, and gains a `mirror` object:
-whether a standby is connected, the last manifest it acknowledged, the bytes
-of removed segments its sender holds, and its lag: how long ago the primary
-published the oldest manifest the standby hasn't acknowledged, or zero if
-none. That is measured on the primary's clock alone. `/metrics` has the same
-as gauges, and counts the standbys dropped. The standby's state never changes
-the primary's `/status` code.
+
+| Field | What it says |
+|---|---|
+| `connected`, `standby` | Whether a standby is, and its address |
+| `up_to_date` | Whether it has everything the primary has fsynced |
+| `behind_seconds` | The age of the oldest manifest it hasn't acknowledged, or 0: about how much a failover now would lose. Measured on the primary's clock alone. With no standby it grows |
+| `to_send_bytes` | What it still lacks of the manifest being sent |
+| `disconnects` | How many connections with a standby have ended |
+
+`/metrics` has its numbers, and the bytes sent. The standby's state never
+changes the primary's `/status` code.
 
 ## Failover
 
@@ -356,7 +392,9 @@ is.** A restart on the same disk loses less than a failover does.
 
 The steps:
 
-1. **Fence the old primary**: stop it, and keep it stopped. Its containers use
+1. **Fence the old primary**: stop it, and keep it stopped. If it can still
+   be stopped cleanly, do: it hands the standby the last of its writes first
+   (On the primary, above). Its containers use
    `restart: unless-stopped`, so a host that comes back would start handing
    out old jobs. If you can't reach it to stop it, fence it from outside:
    power it off, or cut its network, through the hosting provider. **No
@@ -387,7 +425,8 @@ The steps:
 **Whatever the primary had fsynced and the standby hadn't applied.** Normally
 that's the last sync interval and a round trip. It's more if the standby was
 behind, which `/status` shows. Acknowledged puts can be among it, in strict
-mode too, since the primary doesn't wait for the standby.
+mode too, since the primary doesn't wait for the standby. Only a primary that
+stopped cleanly with a standby connected loses nothing (On the primary, above).
 
 What's lost is the newest, never something in between: the standby's WAL is
 a prefix of the primary's. A lost put takes every later put with it, and
@@ -457,10 +496,10 @@ Neither is in the first build, and nothing above rules either out.
 PostgreSQL has both: several senders per primary, and cascading replication
 since 9.2.
 
-**More than one standby.** Each gets its own sender, with its own handles, cap
-and timeout. The engine publishes each manifest once and every sender reads
-it, so the primary still waits for none of them, and a slow standby is dropped
-without touching the others. What changes:
+**More than one standby.** Each gets its own sender and timeout. The engine
+publishes each manifest once and every sender reads it, so the primary still
+waits for none of them, and a slow standby is dropped without touching the
+others. What changes:
 
 - **`/status`'s `mirror` object** becomes a list, one entry per standby.
 - **Failover promotes the standby furthest ahead**, then restarts the others
@@ -478,10 +517,8 @@ without touching the others. What changes:
 **Standbys of standbys.** A standby's directory is a crash image each time it
 finishes an apply, and the manifest it just applied describes its files
 exactly. So, given `--replication-listen`, its receiver can publish that
-manifest to a sender of its own, as the engine does on the primary, opening
-each segment as it creates it. The sender is the same code. It publishes
-nothing while catching up after an outage, until that apply's removals are
-done.
+manifest to a sender of its own, as the engine does on the primary. The sender
+is the same code.
 
 With primary → A → B:
 
@@ -499,9 +536,10 @@ With primary → A → B:
 
 - The engine publishes each manifest on a watch channel the `ee/` code
   subscribes to through `ServerConfig` (`src/mirror.rs`: `Hub`), after each
-  WAL sync and on each tick, so GC's removals reach an idle standby.
-- Each store says how far each segment is fsynced (`durable_segments`), and
-  hands a segment it removes to each sender's `Tap` first.
+  WAL sync and on each tick, so GC's removals reach an idle standby. The hub
+  also carries back which manifest the standby holds, for a clean stop to wait
+  for, and what each end reports in `/status` and `/metrics` (`Reports`).
+- Each store says how far each segment is fsynced (`durable_segments`).
 - The receiver's fsyncs go through the stores' own helpers
   (`body_store::fsync_file` and `fsync_dir`, made public), so the crash
   simulator records the standby's images too.
@@ -509,47 +547,47 @@ With primary → A → B:
   (`src/standby.rs`: `Promotion`), so `tuber check` runs them too. The receiver
   uses the same module to write the file (`MirrorFile`, `Held`) and to settle
   its directory, and takes the directory's lock with `wal::DirLock`. `--promote`
-  is hidden from `--help` until there's a standby to promote.
-- The generation in `/status`, `stats` and `/metrics`, which needs no
-  standby, so it can go first.
+  is hidden from `--help` while the rest is.
+- The HTTP upgrade, for any protocol (`src/http.rs`), and a command line whose
+  hook can run something other than the server (`cli::Start`).
+- The generation in `/status`, `stats` and `/metrics`.
 
-**`ee/` (BUSL).** The sender, the receiver, the wire format, and the HTTP
-upgrade that opens the link.
+**`ee/` (BUSL).** In `ee/replication/`:
 
-**What goes.** The record stream: `ee/replication/` as it is (sender, ship,
-wire, follower), its tests, and the `WalObserver` tap in `src/wal.rs`. The
-generation in the segment header, and `Wal::promote`, stay.
+- `mod.rs`: the flags, and what they start.
+- `primary.rs`: the listener, the handshake's checks and the sender.
+- `follower.rs`: the standby's process: connecting, reading the link, and its
+  `/status`. The disk is written on a thread of its own, so a slow fsync
+  doesn't stop the standby saying it's alive.
+- `copy.rs`: the standby's directory, and every write to it.
+- `wire.rs`: the frames. Each has a CRC, since nothing reads the copy until
+  it's promoted.
 
 ## Tests
 
-- **Every manifest's directory starts** (built: each crash-test run mirrors
-  itself). At each manifest, take the directory it describes, from the files
-  or the segments handed over, and start on it with the crash tests' checks.
-  The start must change nothing on disk.
-- **Every image of a standby can be promoted** (built:
-  `src/server/promote_tests.rs`). Apply one of a run's manifests over another,
+- **Every manifest's directory starts** (each crash-test run mirrors itself).
+  At each manifest, take the directory it describes and start on it with the
+  crash tests' checks. The start must change nothing on disk.
+- **Every image of a standby can be promoted**
+  (`src/server/promote_tests.rs`). Apply one of a run's manifests over another,
   the next or a much later one, and at each fsync and removal take what a crash
   could leave. `--promote` on it finds exactly what the manifest it lists had,
   raises the generation once, and cuts nothing. So does one after a crash while
   promoting, and one after a kill, a start that answers a put, and then a power
-  cut. The apply there is the test's own; the receiver's takes its place.
-- **Every image of the standby starts.** Run the crash tests' workload with a
-  mirror attached in-process. At each of the standby's fsyncs and removals,
-  take every image the crash simulator would and start on it. Check that it
-  opens, that its jobs are the primary's as of some sync, and that everything
-  the standby acknowledged is there.
-- **Link and receiver failures.** Drop the link mid-segment and mid-manifest,
-  kill the receiver at each step of an apply, and fail its writes and fsyncs.
-  Keep the standby away through WAL GC and TOAST compaction, then reconnect
-  it. Stop the receiver (SIGSTOP), and hold it back past the cap: each time
-  the primary drops it, its disk use comes back down, and the standby catches
-  up once it's let go.
-- **Real binaries**, as `tests/sigkill.rs` does: SIGKILL the primary under
-  load, promote the standby, and check that its jobs are a prefix of what the
-  primary answered, within the lag.
-- **Refusals.** A standby of another primary, an old primary rejoining, and a
-  primary started with `--wal-skip-corrupt` are each refused, and `--resync`
-  recovers each. A start without `--promote` on a standby's directory refuses.
+  cut. The apply there is the least that keeps to this design, and
+  `ee/tests/crash.rs` runs the same with the receiver's.
+- **A receiver goes on from wherever the last one stopped**
+  (`ee/tests/crash.rs`). From every image a crash of it could leave, one
+  started again ends with the primary's files, byte for byte, and no others.
+- **The link** (`ee/tests/link_test.rs`), both ends in one process. Cut off
+  partway through a first copy; away while segments are removed; a segment
+  removed before it was sent; either end silent; and each refusal, with what
+  `--resync` then does.
+- **Real binaries** (`ee/tests/binary_test.rs`). SIGKILL the primary under
+  load, promote the standby, and check its jobs are what the primary had after
+  some number of its steps, within the lag. Stop a primary cleanly and check
+  nothing is lost, then bring it back as the standby, and swap them again.
+  Restart either end. Fail the standby's disk.
 
 ## Later
 
