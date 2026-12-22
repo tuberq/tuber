@@ -4330,6 +4330,45 @@ async fn test_check_says_a_v10_wal_needs_migrate_wal_for_v11() {
     assert_eq!(code, 0, "{report}");
 }
 
+/// Turning v11 on and off again leaves v11 segments between v10 ones. A tuber
+/// that can't read v11 refuses the directory while one is left, so `tuber
+/// check` counts them, though the newest and the oldest segment are both v10.
+#[tokio::test]
+async fn test_check_counts_the_segments_in_each_wal_version() {
+    use tuber::wal::{Wal, WalConfig};
+    let dir = tempfile::tempdir().unwrap();
+    for (id, format) in [(1, 10), (2, 11), (3, 10)] {
+        let config = WalConfig {
+            format,
+            ..WalConfig::with_max_file_size(1)
+        };
+        let mut wal = Wal::open(dir.path(), config).unwrap();
+        let mut job = tuber::job::Job::new(
+            id,
+            0,
+            Duration::ZERO,
+            Duration::from_secs(60),
+            b"x".to_vec(),
+            "default",
+        );
+        wal.write_put(&mut job).unwrap();
+        wal.sync().unwrap();
+    }
+    let versions = [1, 2, 3].map(|seq| wal_segment_version(dir.path(), seq));
+    assert_eq!(versions, [10, 11, 10]);
+
+    let (code, report) = run_check(dir.path(), &[]).await;
+    assert_eq!(code, 0, "{report}");
+    let wal = report_line(&report, "WAL");
+    assert!(wal.starts_with("3 segments, "), "{report}");
+    assert!(wal.ends_with(", v10 (2), v11 (1)"), "{report}");
+    assert!(report_line(&report, "Jobs").starts_with("3 "), "{report}");
+
+    // All in one version, there's nothing to count.
+    let (_, report) = run_check(wal_fixture("wal-v10").path(), &[]).await;
+    assert!(report_line(&report, "WAL").ends_with("B, v10"), "{report}");
+}
+
 /// A buried job's time is the one it had before a restart, so a page asked for
 /// after it starts where it would have. So is the reason it was buried for.
 #[tokio::test]

@@ -3,7 +3,7 @@
 // When enabled via `-b <dir>`, all job mutations are logged to append-only files.
 // On restart, the WAL is replayed to restore state.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -499,12 +499,21 @@ impl std::fmt::Display for KeptBodies {
 // --- WAL record types ---
 
 /// The format versions of a WAL directory's segments (`Wal::format_versions`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FormatVersions {
-    /// The lowest version of any segment.
-    pub min: u32,
+    /// How many segments are in each version. Not always the oldest version
+    /// up to the newest: `--wal-format` can go back down, which leaves newer
+    /// segments between older ones.
+    pub segments: BTreeMap<u32, usize>,
     /// The newest segment's version: what the last server to start wrote.
     pub newest: u32,
+}
+
+impl FormatVersions {
+    /// The lowest version of any segment.
+    pub fn min(&self) -> u32 {
+        self.segments.keys().next().copied().unwrap_or(self.newest)
+    }
 }
 
 /// A record that holds a reference on its segment until it is released:
@@ -2243,8 +2252,8 @@ impl Wal {
         self.total_disk_bytes
     }
 
-    /// Format versions of the WAL files on disk: the lowest, and the newest
-    /// segment's. `Ok(None)` means the WAL directory is empty (no files yet).
+    /// Format versions of the WAL files on disk: how many are in each, and the
+    /// newest segment's. `Ok(None)` means the WAL directory is empty (no files yet).
     /// Reads only the first 12 bytes of each file — used at startup to decide
     /// whether legacy migration is required, before any expensive replay work.
     pub fn format_versions(&self) -> io::Result<Option<FormatVersions>> {
@@ -2261,10 +2270,12 @@ impl Wal {
                 continue; // empty/truncated file — replay path will warn
             }
             if let Ok((v, _)) = read_header(&buf) {
-                versions = Some(FormatVersions {
-                    min: versions.map_or(v, |vs| vs.min.min(v)),
+                let versions = versions.get_or_insert_with(|| FormatVersions {
+                    segments: BTreeMap::new(),
                     newest: v,
                 });
+                *versions.segments.entry(v).or_default() += 1;
+                versions.newest = v;
             }
         }
         Ok(versions)

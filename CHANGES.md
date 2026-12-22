@@ -1,5 +1,9 @@
 # Changes
 
+## Unreleased
+
+**`tuber check` counts the WAL's segments in each format version**, as `v10 (33), v11 (2)`, when they aren't all in one. It named the newest segment's version, and the oldest if that was lower, so after turning `--wal-format 11` on and off again it could say only `v10` with v11 segments still there, and 0.35.0 refuses to start while one is.
+
 ## v0.36.0
 
 **Upgrading from 0.35.0: compare `current-jobs-size` and `max-jobs-size` in `stats` first.** Jobs with tags count for more than they did (below), so a server near its limit, which is 1 GiB unless `--max-jobs-size` says otherwise, refuses puts sooner, perhaps from its first start. It starts either way, with every job. The WAL and TOAST formats are unchanged unless you ask for v11.
