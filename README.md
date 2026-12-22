@@ -431,7 +431,7 @@ A buried job blocks group completion, and `buried-jobs` names it, whichever tube
 
 - **Group names are global** — jobs in the same group can span multiple tubes.
 - **A job can be in several groups** if puts with its `idp:` key name them ([above](#a-duplicate-joins-its-group)). One put can name only one.
-- **Cycles are refused** — a job with `grp:x aft:y` keeps x from completing until y does, so if y already waits on x, directly or through other groups, neither ever could. The put that would close such a cycle gets `BAD_FORMAT CYCLE`, and nothing is stored. A job naming the same group in both tags gets it too. An `aft:` job counts from its put until it's released, kicked, reserved or deleted; one with a delay counts from the start, since it's held if its group is incomplete when it comes due.
+- **Cycles are refused** — a job with `grp:x aft:y` keeps x from completing until y does, so if y already waits on x, directly or through other groups, neither ever could. The put that would close such a cycle gets `BAD_FORMAT CYCLE`, and nothing is stored. The check follows the waits through any number of groups, so a cycle is found however long it is. It searches from both ends at once, forward from y and back from x, taking the side with less to look at each step, so building a chain or a fan-in costs a step or two however large the graph. A job naming the same group in both tags gets it too. An `aft:` job counts from its put until it's released, kicked, reserved or deleted; one with a delay counts from the start, since it's held if its group is incomplete when it comes due.
 
 ### Concurrency Keys
 
@@ -1335,24 +1335,31 @@ See [Recurring Schedules](#recurring-schedules) and [docs/protocol.md](docs/prot
 
 ## Performance
 
-Tuber achieves throughput comparable to beanstalkd on standard workloads. Indicative numbers from a single-client benchmark on localhost (100k jobs, Apple M-series):
+These are jobs a second on a 4-vCPU AMD EPYC (Genoa) cloud VM running Debian 12, with tuber 0.36.0 built there from its tag. The server had its default one thread, pinned to two of the cores, `-b` with the default 100 ms sync, and 64-byte bodies. The clients ran on the other two cores, over loopback, and each waited for its reply before sending its next command. Medians of five runs:
 
-| Scenario | PUT/s | Reserve+Delete/s |
+| | 1 connection | 4 connections |
 |---|---|---|
-| Small body, no WAL | ~34,000 | ~7,300 |
-| Small body, WAL | ~26,500 | ~6,300 |
-| 4KB body, no WAL | ~27,000 | ~7,300 |
-| 4KB body, WAL | ~18,000 | ~6,600 |
+| `put` | ~26,000 | ~64,000 |
+| `put-batch`, 1,000 jobs each | ~700,000 | ~750,000 |
+| `reserve` and `delete` | ~13,000 | ~32,000 |
+| `reserve-batch` and `delete-batch`, 1,000 jobs each | ~375,000 | ~415,000 |
 
-The batch API (`reserve-batch`, `delete-batch`) significantly improves throughput by amortising per-command overhead:
+A client that waits for each reply sends one command a round trip, so more connections take more, until the server's thread is busy. The batch commands carry up to 1,000 jobs in one command and one reply, so the socket work, most of the cost, is shared among them. [Performance](docs/performance.md) has where a job's time goes, and when to give the server another thread with `--threads`.
 
-| Scenario | Reserve+Delete/s |
-|---|---|
-| Individual reserve + delete | ~7,300 |
-| Batch reserve (1000) + individual delete | ~32,500 |
-| Batch reserve (1000) + batch delete (1000) | ~300,000 |
+Here it is against beanstalkd 1.13 on the same VM, pinned the same way. beanstalkd was built from its release tag with `-O2`, and its binlog synced at most every 100 ms (`-f 100`) to match. beanstalkd has no batch commands, so these are one command at a time. This was a separate run, the two servers' runs shuffled together, and the same case varied by up to a third from run to run, so compare within this table. Jobs a second, medians of five runs:
 
-`put-batch` does the same for producers. It matters most with `--sync-interval 0`, where a producer waiting for each `put` waits for an fsync each time, so one producer can't go faster than the disk syncs (one producer, 64-byte bodies, WAL on):
+| | tuber | beanstalkd |
+|---|---|---|
+| `put`, 4 connections, WAL on | ~71,000 | ~45,000 |
+| `reserve` and `delete`, 4 connections, WAL on | ~31,000 | ~26,000 |
+| `put`, 4 connections, in memory | ~71,000 | ~62,000 |
+| `reserve` and `delete`, 4 connections, in memory | ~32,000 | ~28,000 |
+| `put` with an fsync before every reply, 1 producer | ~1,100 | ~2,000 |
+| `put` with an fsync before every reply, 8 producers | ~1,200; ~4,000 with `--threads 2` | ~2,700 |
+
+With one connection they were level, as each mostly waits on the round trip. With an fsync before every reply (`--sync-interval 0`, beanstalkd's `-f 0`), beanstalkd is ahead. It writes its log into files it has already filled with zeros, so a sync doesn't also record the file growing; on this VM's disk that made each sync about half the cost. And on one thread, tuber's producers didn't share fsyncs, as they did with `--threads 2`.
+
+`put-batch` matters most with `--sync-interval 0`, where a producer waiting for each `put` waits for an fsync each time, so one producer can't go faster than the disk syncs. On the VM above, one producer put ~1,050 jobs a second one at a time, and ~370,000 in batches of 1,000. On an Apple M-series Mac, whose fsync is slower (one producer, 64-byte bodies, WAL on):
 
 | Scenario | PUT/s, `--sync-interval 0` | PUT/s, default 100 ms sync |
 |---|---|---|
@@ -1361,7 +1368,7 @@ The batch API (`reserve-batch`, `delete-batch`) significantly improves throughpu
 | Batches of 100 | ~15,000 | ~690,000 |
 | Batches of 1000 | ~105,000 | ~930,000 |
 
-macOS fsync is slow, so on Linux the first column starts higher, but it is still bound by one fsync per put. `tuber put` reading stdin sends lines in batches.
+`tuber put` reading stdin sends lines in batches.
 
 Results will vary by hardware, network, and workload. Run your own benchmarks for production sizing.
 
