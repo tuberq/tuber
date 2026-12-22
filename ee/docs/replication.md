@@ -642,8 +642,8 @@ The image's `HEALTHCHECK` runs `tuber stats` against the queue's port, which a
 standby keeps closed, so Docker always calls one unhealthy. A new `tuber status`
 prints what `/status` says, and exits 0 for a primary, one that's draining (it
 passes now, and a restart would end the drain) or a standby, and 1 for anything
-else. The `HEALTHCHECK` uses it where `TUBER_METRICS_PORT` is set. It also shows how far behind a standby is from inside the image, which has no
-`curl`.
+else. The `HEALTHCHECK` uses it where `TUBER_METRICS_PORT` is set. It also shows
+how far behind a standby is from inside the image, which has no `curl`.
 
 ### Building it
 
