@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::io::{self, IoSlice};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -6717,6 +6717,37 @@ fn fail_pending(pending: &mut Vec<(oneshot::Sender<Response>, Response)>) {
     }
 }
 
+/// Do `work`, which blocks, on a thread of its own, and wait for it. With
+/// `--threads 1`, the thread this is called on also answers `/status`.
+///
+/// Not `spawn_blocking`: if the OS won't start another thread, tokio leaves
+/// the work for one it has, and those may all be workers, which never take
+/// it. The engine's last sync would then never run, nor the server stop. This
+/// does the work on the caller's thread instead.
+async fn on_its_own_thread<F: FnOnce() + Send + 'static>(work: F) {
+    // Shared, as a thread that fails to start drops what it was given.
+    let work = Arc::new(Mutex::new(Some(work)));
+    let take = |work: &Mutex<Option<F>>| work.lock().unwrap().take();
+    let (done, finished) = oneshot::channel::<()>();
+    let theirs = Arc::clone(&work);
+    let thread = std::thread::Builder::new().spawn(move || {
+        if let Some(work) = take(&theirs) {
+            work();
+        }
+        drop(done);
+    });
+    match thread {
+        // Always an error, as `done` is only ever dropped: by a panic too.
+        Ok(_) => _ = finished.await,
+        Err(e) => {
+            tracing::warn!("no thread for the last sync, so /status waits for it: {e}");
+            if let Some(work) = take(&work) {
+                work();
+            }
+        }
+    }
+}
+
 /// Run the engine task and accept loop with a fully-built [`ServerState`].
 async fn serve(
     listener: impl Into<Listener>,
@@ -6886,9 +6917,15 @@ async fn serve(
 
                     if shutdown_seen {
                         tracing::info!("engine shutting down, flushing WAL");
-                        if let Some(wal) = &mut state.wal {
-                            wal.flush_and_sync();
-                        }
+                        on_its_own_thread(move || {
+                            // All of it, not only the WAL, so it's dropped
+                            // here: with a lot of jobs, that's slow as well.
+                            let mut state = state;
+                            if let Some(wal) = &mut state.wal {
+                                wal.flush_and_sync();
+                            }
+                        })
+                        .await;
                         break;
                     }
                 }

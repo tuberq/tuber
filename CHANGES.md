@@ -16,6 +16,8 @@
 
 **`tuber work` drops a connection whose reply to a `delete`, `release`, `bury` or `touch` it can't read.** It took any reply but the one it wanted to mean the job was lost, said it "may have timed out (TTR) and been reassigned", and read on. What the command did isn't known, and nor can anything after it on that connection be read, so it now says so and connects again, as it does after a reserve. If that was a `touch`, the job's command is stopped and the server puts the job back, as when the connection drops.
 
+**`/status` answers `stopping` until the server exits.** The last sync of the WAL held the thread it ran on, and since 0.35.0 a server has only one unless `--threads` says more. So a request during that sync waited for it, and could be cut off by the exit: to a monitor, a clean stop looked like a crash. The sync now has a thread of its own. What it writes hasn't changed, and no job was at risk. [More](README.md#readiness--health-checks).
+
 ## v0.35.0
 
 **Upgrading from 0.34.1: a busy server may want `--threads`.** The server now runs on one thread unless `--threads` says more, where it ran one per core. In tests on a 4-core VM, one thread took about 20,000 jobs a second, each put, reserved and deleted. A server whose `threads-busy-percent` stays over 70 wants `--threads 2`. The WAL and TOAST formats are unchanged, and going back to 0.34.1 loses nothing but the new fields below. 0.34.1 refuses a flag it doesn't know, so to keep the way back open, set `TUBER_THREADS` rather than `--threads`.
