@@ -1,0 +1,165 @@
+# Preallocated segments
+
+> **Status: agreed, not built (2026-12-23).** To be built after replication.
+> What was decided is at the end.
+
+With `--sync-interval 0`, fill the WAL segment with zeros a little ahead of
+the records, and sync with `fdatasync`. A sync then costs about a third of
+what it does now. No new WAL version.
+
+## Why
+
+Every sync today is of a file that has just grown, so the filesystem commits
+its journal as well as writing the data. Overwriting blocks that are already
+there needs only the data. beanstalkd and PostgreSQL both work this way.
+
+On buildhost (4 vCPUs, ext4, Linux 6.1), the mean of a write and a sync:
+
+| Bytes a sync | Growing the file (today) | `fallocate` | Zeros, 1 MiB at a time |
+|---|---|---|---|
+| 150 (one put) | 739 µs | 299 µs | 255 µs |
+| 1,200 (8 puts) | 776 µs | 425 µs | 323 µs |
+| 9,600 (64 puts) | 940 µs | 797 µs | 363 µs |
+| 1 KB to TOAST, then 150 to the WAL | 1,706 µs | 804 µs | 577 µs |
+
+These use `fdatasync`. By itself that gains little: 710 µs, against 812 for
+`fsync`. Each column is noisy by 10 to 20%, and the order of them wasn't.
+
+One producer now gets about 1,000 puts a second. I'd expect a bit over 2,000,
+where beanstalkd gets 1,995. That's an estimate from the table, not a
+measurement of tuber.
+
+## What changes
+
+**Only in strict mode.** At the default 100 ms there are 10 syncs a second,
+however many puts, so there's little to save, and it writes every WAL byte
+twice. The same disk, syncing every 100 ms what that many 150-byte puts
+write:
+
+| Puts a second | Syncing, in each second: today | With zeros | Written a second: today | With zeros |
+|---|---|---|---|---|
+| 100 | 18 ms | 15 ms | 0.01 MB | 0.02 MB |
+| 5,000 | 22 ms | 16 ms | 0.7 MB | 1.4 MB |
+| 50,000 | 42 ms | 50 ms | 7 MB | 14 MB |
+
+So it's under 1% of the engine's time either way, and a loss for a busy
+server. The times are from short runs, which filled 1 MiB more often than a
+server putting 100 a second would: without the fills that row's second figure
+is nearer 8 ms. They're a script's writes and not tuber's, which is enough to
+settle it.
+
+**Filling.** When a record would go past the zeros, write the next 1 MiB of
+them first, at their own offset, up to the segment's size. The next sync covers
+them. That's one longer sync in about 7,000 puts. Filling the whole 10 MiB at
+once was no faster on average, its worst 1% took 3.6 ms rather than 0.5, and
+each start would write 10 MiB. If the zeros can't be written (a full disk), the
+segment grows as it does now, and nothing fails.
+
+**Sealing.** A rotation, a clean stop and a promotion cut the segment to its
+records and `fsync` it before anything else is written. So:
+
+> Only the newest segment can end in zeros, and only after a crash or a kill.
+
+**Starting.** Replay reaches a byte it can't read in the newest segment. If
+everything from there on is zero, that's the end of the log: cut it there,
+fsync, and log it at INFO, with no `.corrupt` copy. No record type is 0, so
+zeros can't read as a record, and `docs/wal-format.md` will reserve it. If the
+cut fails, the start does too, since the segment is about to stop being the
+newest. Zeros at the end of an older segment stay damage.
+
+**Tools.** `tuber wal dump` gets a third kind of ending (`Scanned::Unused`),
+says how many bytes aren't used yet, and exits 0, as a running strict server's
+newest segment will always look like that. `tuber check` runs the real start,
+so it needs no change of its own.
+
+**Counting.** `bytes_written` and `total_disk_bytes` stay the records' bytes,
+as rotation and compaction go by them. The unused zeros, 1 MiB at most, are
+added only where `--max-storage-bytes` is checked and in `stats`.
+
+## Going back to 0.36
+
+I added 1 MiB of zeros to segments by hand and started today's code on them.
+Its replay is 0.36.0's.
+
+| | Start | `tuber check` | `tuber wal dump` |
+|---|---|---|---|
+| After a clean stop | As now: there are no zeros | | |
+| Zeros in the newest segment (a crash, then the downgrade) | Every job back. Logs an ERROR and keeps a `.corrupt` copy | 0, "what a crash leaves" | 1, damage |
+| Zeros in an older segment | **Refuses** | 2 | 0 for the newest |
+
+The last row is why sealing comes before the next segment is created, and why
+a start that can't cut must stop. A new WAL version would make this worse:
+0.36 would then refuse every one of these.
+
+## The crash model
+
+`crash_sim` takes each crash to leave a prefix of a file. With blocks written
+in place, any of them can reach the disk and any not, so there can be a hole
+with good records after it. The model gets this in place of the prefix, for a
+file that already had the bytes:
+
+- each 512-byte sector changed since the last fsync is, on its own, old or new;
+- the images always include none, all, each cut the prefix model makes (with
+  zeros after it), and one lost sector with the rest there, then random ones.
+
+Past the durable end it stays a prefix, for zeros being added. The segment's
+fill is a `WalConfig` size, so tests use a few KiB and cross the edge often.
+Zeros are plain writes, so all this runs on macOS too, which `fallocate`
+wouldn't.
+
+New checks: no image has zeros at the end of an older segment, and
+`tests/sigkill.rs` finds no `.corrupt` file after killing a strict server,
+since a kill tears nothing.
+
+A hole in strict mode is only ever in records nobody was answered for. Replay
+will still call it damage, keep a copy and log an ERROR, as it does a torn
+record now. I'd leave that.
+
+## A standby
+
+Nothing changes in `src/mirror.rs`, `src/standby.rs` or `ee/`. The manifest's
+length is `WalFile::durable`, which counts records and not the file, and the
+sender reads only that far, so a standby's copy never has the zeros. The one
+care needed is at startup: `scan_dir` takes `durable` from the file's length,
+so the cut has to correct it before the first manifest. The mirror crash tests
+would catch that.
+
+## TOAST
+
+A body over 256 bytes costs a TOAST sync and a WAL sync, and both files grow.
+Doing the WAL alone takes the pair from about 1,500 µs to 1,160, and both to
+about 560. TOAST would work the same way: `rotate` already cuts a segment to
+its bodies before sealing it, and the startup scan already cuts what's past the
+recovery point. Zeros there would be cut without today's WARN.
+
+I'd do it second, as its own PR, once the WAL's has been through a release.
+
+## What I'd not do
+
+- **`fallocate`.** As good for one small put, and it writes nothing twice. But
+  ext4 has to mark blocks as written the first time each is, so at 64 puts a
+  sync it was hardly better than today.
+- **Reuse old segments**, as PostgreSQL does, to save writing the zeros. The
+  tail is then old records with good CRCs, so each record would need to say
+  which segment it's from: a new WAL version.
+- **A flag.** On btrfs and ZFS nothing is overwritten in place, so the zeros
+  gain nothing and cost a second write of the WAL. PostgreSQL has a setting for
+  that. I'd wait for someone to need it. I've measured only ext4. macOS gains
+  nothing either, as each sync there flushes the whole drive.
+
+## Size
+
+`src/wal.rs` (`append`, `sync`, `rotate`, `flush_and_sync`, `promote`, replay's
+unreadable-record arm), `src/wal/scan.rs`, `src/cmd_wal.rs`,
+`src/crash_sim.rs`, the tests, and `docs/wal-format.md`.
+
+## Decided (2026-12-23)
+
+1. **One release**, reading and writing both, with a CHANGES note on the ERROR
+   a downgrade after a crash logs. v11 went out read first, written later, but
+   0.36 already starts on what this writes and loses nothing.
+2. **Strict mode only.**
+3. **The WAL first**, as the test of the idea. TOAST after, as its own PR.
+4. **After replication**, since this edits `append`, `rotate` and replay in
+   `src/wal.rs`. Check then that the standby still reads segments only as far
+   as the manifest says.
