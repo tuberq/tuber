@@ -179,9 +179,10 @@ impl std::fmt::Display for MalformedReply {
 
 impl std::error::Error for MalformedReply {}
 
-/// Reject a tube name or tag value that would break the line-based protocol.
-/// Whitespace or control bytes (notably CR/LF) let a caller inject a second
-/// command or desync the stream, so they're refused before anything is sent.
+/// Reject a tube name, tag value or bury reason that would break the
+/// line-based protocol. Whitespace or control bytes (notably CR/LF) let a
+/// caller inject a second command or desync the stream, so they're refused
+/// before anything is sent.
 fn validate_token(kind: &str, s: &str) -> io::Result<()> {
     if s.is_empty() {
         return Err(io::Error::new(
@@ -472,38 +473,48 @@ impl TuberClient {
         Ok((deleted, not_found))
     }
 
+    /// `DELETED`, or a refusal.
     pub async fn delete(&mut self, id: u64) -> io::Result<String> {
         self.send_line(&format!("delete {id}")).await?;
-        self.read_line().await
+        let line = self.read_line().await?;
+        reply("delete", line, |w| matches!(w, ["DELETED"]))
     }
 
+    /// `BURIED`, or a refusal.
     pub async fn bury(&mut self, id: u64, pri: u32) -> io::Result<String> {
         self.send_line(&format!("bury {id} {pri}")).await?;
-        self.read_line().await
+        let line = self.read_line().await?;
+        reply("bury", line, |w| matches!(w, ["BURIED"]))
     }
 
     /// `bury`, saying why. A server that takes no reason, beanstalkd or an
     /// older tuber, refuses the line and leaves the job reserved, so it's
     /// buried without one.
     pub async fn bury_for(&mut self, id: u64, pri: u32, reason: &str) -> io::Result<String> {
+        validate_token("bury reason", reason)?;
         self.send_line(&format!("bury {id} {pri} reason={reason}"))
             .await?;
-        let resp = self.read_line().await?;
-        if resp.trim() == "BAD_FORMAT" {
+        let line = self.read_line().await?;
+        if line == "BAD_FORMAT" {
             return self.bury(id, pri).await;
         }
-        Ok(resp)
+        reply("bury", line, |w| matches!(w, ["BURIED"]))
     }
 
+    /// `RELEASED`, or a refusal; or `BURIED` from a beanstalkd with no memory
+    /// to queue the job.
     pub async fn release(&mut self, id: u64, pri: u32, delay: u32) -> io::Result<String> {
         self.send_line(&format!("release {id} {pri} {delay}"))
             .await?;
-        self.read_line().await
+        let line = self.read_line().await?;
+        reply("release", line, |w| matches!(w, ["RELEASED"] | ["BURIED"]))
     }
 
+    /// `TOUCHED`, or a refusal.
     pub async fn touch(&mut self, id: u64) -> io::Result<String> {
         self.send_line(&format!("touch {id}")).await?;
-        self.read_line().await
+        let line = self.read_line().await?;
+        reply("touch", line, |w| matches!(w, ["TOUCHED"]))
     }
 
     /// Extend the TTR of every job this connection holds. Returns the count
@@ -817,6 +828,67 @@ mod tests {
         let e = client.reserve_with_timeout(0).await.err().unwrap();
         assert!(MalformedReply::is(&e), "{e}");
         server.await.unwrap();
+    }
+
+    /// Another command's reply is what a client a reply behind reads: a
+    /// delete's `TOUCHED` was taken for the job's having been lost.
+    #[tokio::test]
+    async fn a_worker_command_answered_for_another_is_malformed() {
+        for (command, answer) in [
+            ("delete", "TOUCHED\r\n"),
+            ("delete", "DELETED 7\r\n"),
+            ("bury", "RELEASED\r\n"),
+            ("bury_for", "RELEASED\r\n"),
+            ("release", "DELETED\r\n"),
+            ("touch", "TIMED_OUT\r\n"),
+        ] {
+            let (addr, server) = answering(&[answer]).await;
+            let mut client = TuberClient::connect(&addr).await.unwrap();
+            let e = match command {
+                "delete" => client.delete(7).await,
+                "bury" => client.bury(7, 0).await,
+                "bury_for" => client.bury_for(7, 0, "exit-1").await,
+                "release" => client.release(7, 0, 0).await,
+                _ => client.touch(7).await,
+            }
+            .unwrap_err();
+            assert!(MalformedReply::is(&e), "{command} {answer:?}: {e}");
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_worker_commands_own_replies_are_handed_back() {
+        let replies = [
+            "DELETED\r\n",
+            "BURIED\r\n",
+            "RELEASED\r\n",
+            "BURIED\r\n",
+            "TOUCHED\r\n",
+            "NOT_FOUND\r\n",
+        ];
+        let (addr, server) = answering(&replies).await;
+        let mut client = TuberClient::connect(&addr).await.unwrap();
+        assert_eq!(client.delete(7).await.unwrap(), "DELETED");
+        assert_eq!(client.bury_for(7, 0, "exit-1").await.unwrap(), "BURIED");
+        assert_eq!(client.release(7, 0, 0).await.unwrap(), "RELEASED");
+        assert_eq!(client.release(7, 0, 0).await.unwrap(), "BURIED");
+        assert_eq!(client.touch(7).await.unwrap(), "TOUCHED");
+        assert_eq!(client.delete(7).await.unwrap(), "NOT_FOUND");
+        server.await.unwrap();
+    }
+
+    /// The next command is the first the server sees.
+    #[tokio::test]
+    async fn a_bury_reason_that_would_break_the_line_is_not_sent() {
+        let (addr, server) = answering(&["BURIED\r\n"]).await;
+        let mut client = TuberClient::connect(&addr).await.unwrap();
+        for reason in ["exit-1\r\nflush-tube default", "exit 1", ""] {
+            let e = client.bury_for(7, 0, reason).await.unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{reason:?}");
+        }
+        client.bury(7, 0).await.unwrap();
+        assert_eq!(server.await.unwrap(), ["bury 7 0"]);
     }
 
     /// A refusal is a reply, which the caller reads.
