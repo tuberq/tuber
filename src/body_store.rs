@@ -139,6 +139,10 @@ pub struct BodyLocation {
     pub crc: u32,
 }
 
+/// What a body takes in memory: its entry in the index.
+pub(crate) const IN_INDEX: u64 =
+    crate::memory::in_table(std::mem::size_of::<(BodyId, BodyLocation)>());
+
 /// How far TOAST is known durable: every segment before `seq`, and `seq`
 /// up to `offset`. The WAL records one after each TOAST fsync (its
 /// `ToastMark`), so startup can tell a write cut short by a crash, which

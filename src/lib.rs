@@ -24,6 +24,7 @@ pub mod histogram;
 pub mod http;
 pub mod id_hash;
 pub mod job;
+pub mod memory;
 pub mod metrics;
 pub mod mirror;
 pub mod net;

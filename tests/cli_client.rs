@@ -295,8 +295,9 @@ fn put_from_stdin_puts_every_line_in_order_across_batches() {
 /// each line still gets its own answer, as one put at a time gave it.
 #[test]
 fn put_from_stdin_answers_every_line_when_the_server_fills_up() {
-    // Room for three 1-byte jobs at 512 bytes of overhead each.
-    let server = Server::start(&["--max-jobs-size", "1600"]);
+    // Room for three jobs and part of another.
+    let limit = (3 * tuber::memory::JOB + 100).to_string();
+    let server = Server::start(&["--max-jobs-size", &limit]);
     let out = run(&["put", "-a", &server.addr()], &[], Some("a\nb\nc\nd\ne\n"));
     assert_eq!(
         stdout(&out),

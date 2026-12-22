@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use tuber::memory;
+
 const PATIENCE: Duration = Duration::from_secs(10);
 
 /// A server on a Unix socket in `dir`, and on an HTTP port the system chose,
@@ -269,7 +271,9 @@ fn a_server_whose_wal_fails_exits() {
 #[test]
 fn a_full_server_says_so_and_is_still_primary() {
     let dir = tempfile::tempdir().unwrap();
-    let server = start(dir.path(), command(dir.path(), &["--max-jobs-size", "10k"]));
+    let job = memory::job_cost(memory::body_to_store(512, false), None);
+    let limit = (10 * job).to_string();
+    let server = start(dir.path(), command(dir.path(), &["--max-jobs-size", &limit]));
     server.wait_until_primary();
     let (_, body) = server.http("GET /status");
     assert_eq!(
@@ -277,7 +281,6 @@ fn a_full_server_says_so_and_is_still_primary() {
         "{\"state\":\"primary\",\"percent_full\":0.0,\"memory_percent\":0.0,\"refused_15m\":0}\n"
     );
 
-    // A 512-byte job is charged 1 KiB.
     let mut client = server.connect();
     let put = format!("put 0 0 60 512\r\n{}\r\n", "x".repeat(512));
     for _ in 0..5 {

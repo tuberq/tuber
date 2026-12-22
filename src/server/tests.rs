@@ -2232,7 +2232,7 @@ fn groups_of(s: &ServerState, id: u64) -> Vec<&str> {
 }
 
 /// Every group's counts are what its jobs say, and the memory in use what
-/// the jobs and cooldowns cost.
+/// the jobs, cooldowns, keys and groups cost.
 pub(super) fn assert_groups_agree(s: &ServerState) {
     let mut want: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
     for job in s.jobs.values() {
@@ -2255,9 +2255,15 @@ pub(super) fn assert_groups_agree(s: &ServerState) {
         .sum();
     let cooldowns: u64 = (s.tubes.values())
         .flat_map(|t| t.idempotency_cooldowns.keys())
-        .map(|key| ServerState::tombstone_memory_cost(key))
+        .map(|key| memory::cooldown(key))
         .sum();
     assert_eq!(s.total_job_bytes, jobs + cooldowns);
+    let links: usize = s.group_waiters.values().map(HashSet::len).sum();
+    assert_eq!(s.group_links, links);
+    let cons: u64 = s.cons.iter().map(|(k, _)| crate::con::key_memory(k)).sum();
+    assert_eq!(s.cons.memory(), cons);
+    let rates: u64 = s.rates.iter().map(|(k, _)| crate::rate::key_memory(k)).sum();
+    assert_eq!(s.rates.memory(), rates);
 }
 
 #[test]
@@ -2530,17 +2536,17 @@ fn the_groups_a_job_joins_count_towards_the_memory_limit() {
     let mut s = make_state();
     let c = register(&mut s);
     let id = put_new(&mut s, c, "put 5 0 60 1 idp:k grp:g0");
-    s.max_job_bytes = Some(s.total_job_bytes + 1000);
+    // Room for three more, and part of a fourth.
     let name = |i: usize| format!("{i:0>200}");
+    let each = memory::joining(&name(0)) + GroupState::MEMORY;
+    s.max_job_bytes = Some(s.memory_in_use() + 3 * each + each / 2);
     let replies: Vec<Response> = (0..6)
         .map(|i| say(&mut s, c, &format!("put 5 0 60 1 idp:k grp:{}", name(i))))
         .take_while(|resp| *resp != Response::OutOfMemory)
         .collect();
     let joined = replies.len();
-    assert!(
-        (1..=4).contains(&joined),
-        "{joined} names of 200 bytes fitted in 1000"
-    );
+    assert_eq!(joined, 3);
+    assert!(s.memory_in_use() <= s.max_job_bytes.unwrap());
     assert_eq!(s.stats.refused_memory_ct, 1);
     assert_groups_agree(&s);
     let dup = Response::InsertedDup(id, "READY", None);
@@ -2549,7 +2555,7 @@ fn the_groups_a_job_joins_count_towards_the_memory_limit() {
         dup
     );
     say(&mut s, c, &format!("delete {id}"));
-    assert_eq!(s.total_job_bytes, 0);
+    assert_eq!(s.jobs_memory(), 0);
 }
 
 #[test]
@@ -3977,7 +3983,7 @@ fn recompute_total_job_bytes(state: &ServerState) -> u64 {
         .tubes
         .values()
         .flat_map(|t| t.idempotency_cooldowns.keys())
-        .map(|k| ServerState::tombstone_memory_cost(k))
+        .map(|k| memory::cooldown(k))
         .sum();
     jobs + tombs
 }
@@ -4000,7 +4006,7 @@ fn test_memory_accounting_put_delete_zero() {
     s.handle_command(c, put_cmd(0, 0, 60, 5), Some(b"hello".to_vec()));
     s.handle_command(c, put_cmd(0, 0, 60, 3), Some(b"foo".to_vec()));
     assert_eq!(s.total_job_bytes, recompute_total_job_bytes(&s));
-    assert_eq!(s.total_job_bytes, (5 + 512) + (3 + 512));
+    assert_eq!(s.total_job_bytes, 2 * memory::JOB);
 
     s.handle_command(c, Command::Delete { id: 1 }, None);
     s.handle_command(c, Command::Delete { id: 2 }, None);
@@ -4060,9 +4066,9 @@ fn test_memory_accounting_bury_kick_is_neutral() {
 
 #[test]
 fn test_memory_limit_blocks_put() {
-    // Budget for exactly one 10-byte job (10 + 512 = 522). A second put
-    // of the same size must be rejected.
-    let mut s = make_state_with_limit(Some(522));
+    // Budget for exactly one job, its body small enough to take no more. A
+    // second put of the same size must be rejected.
+    let mut s = make_state_with_limit(Some(memory::JOB));
     let c = register(&mut s);
 
     let r1 = s.handle_command(c, put_cmd(0, 0, 60, 10), Some(vec![b'a'; 10]));
@@ -4084,7 +4090,7 @@ fn test_memory_limit_blocks_put() {
 
 #[test]
 fn test_memory_limit_allows_reserve_at_capacity() {
-    let mut s = make_state_with_limit(Some(522));
+    let mut s = make_state_with_limit(Some(memory::JOB));
     let c = register(&mut s);
 
     s.handle_command(c, put_cmd(0, 0, 60, 10), Some(vec![b'a'; 10]));
@@ -4105,13 +4111,20 @@ fn test_memory_limit_allows_reserve_at_capacity() {
     assert!(matches!(resp, Response::Released));
 }
 
+/// What a put needs room for with `idp:<key>:<secs>` and a small body: the
+/// job, and the cooldown that follows it.
+fn idp_put_cost(key: &str) -> u64 {
+    let ext = JobExt {
+        idempotency_key: Some((key.into(), HeldUntil::Deleted(30))),
+        ..Default::default()
+    };
+    memory::job_cost(0, Some(&ext)) + memory::cooldown(key)
+}
+
 #[test]
 fn test_memory_limit_put_with_idp_accounts_for_tombstone() {
-    // A 5-byte body + 512 job overhead + "k1" tombstone (2 + 256 = 258)
-    // = 775. Allow exactly that, put once. Then put a second fresh idp:
-    // 5 + 512 = 517 of job + "k2" 2 + 256 = 258 of tombstone = 775 more.
-    // Budget of 775 fits exactly one such put, second must fail.
-    let mut s = make_state_with_limit(Some(775));
+    // Room for exactly one such put and its cooldown: the second must fail.
+    let mut s = make_state_with_limit(Some(idp_put_cost("k1")));
     let c = register(&mut s);
 
     let cmd_idp1 = Command::Put {
@@ -4149,8 +4162,8 @@ fn test_memory_limit_put_with_idp_accounts_for_tombstone() {
 
 #[test]
 fn an_idp_retry_is_answered_at_the_memory_budget() {
-    // put_idp's job costs 1 + 512 and its tombstone 1 + 256: full after one.
-    let mut s = make_state_with_limit(Some(1 + 512 + 1 + 256));
+    // Full after one.
+    let mut s = make_state_with_limit(Some(idp_put_cost("k")));
     let c = register(&mut s);
     assert_eq!(put_idp(&mut s, c, "k", 3600), Response::Inserted(1));
     assert_eq!(put_idp(&mut s, c, "other", 3600), Response::OutOfMemory);
@@ -4162,7 +4175,7 @@ fn an_idp_retry_is_answered_at_the_memory_budget() {
 
 #[test]
 fn puts_refused_for_memory_are_counted() {
-    let mut s = make_state_with_limit(Some(2 * (10 + 512)));
+    let mut s = make_state_with_limit(Some(2 * memory::JOB));
     let c = register(&mut s);
     let put = |s: &mut ServerState| {
         s.handle_command(c, put_cmd(0, 0, 60, 10), Some(vec![b'a'; 10]));
@@ -7923,7 +7936,7 @@ fn put_batch_carries_on_past_a_dedup() {
 #[test]
 fn put_batch_stops_at_the_first_refusal() {
     // Room for three 1-byte jobs.
-    let mut s = make_state_with_limit(Some(3 * (1 + JOB_OVERHEAD_BYTES)));
+    let mut s = make_state_with_limit(Some(3 * memory::JOB));
     let c = register(&mut s);
     let jobs = (0..5)
         .map(|_| batch_job(0, b"x", JobExt::default()))
@@ -7948,7 +7961,7 @@ fn put_batch_stops_at_the_first_refusal() {
 /// that one is resent.
 #[test]
 fn put_batch_refusal_keeps_the_aft_job_out() {
-    let mut s = make_state_with_limit(Some(100 + JOB_OVERHEAD_BYTES));
+    let mut s = make_state_with_limit(Some(100 + memory::JOB));
     let c = register(&mut s);
     let jobs = vec![
         batch_job(0, &[b'x'; 200], tagged(None, Some("g"), None)),

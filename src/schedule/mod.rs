@@ -32,7 +32,7 @@ pub const MAX_ENTRIES: usize = 10_000;
 pub const MAX_SET_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Memory charged per entry against `--max-jobs-size`, beside its body and
-/// strings. Same order as a job's `JOB_OVERHEAD_BYTES`.
+/// strings. Same order as a job's [`crate::memory::JOB`].
 const ENTRY_OVERHEAD_BYTES: u64 = 512;
 
 /// What to do with a tick that passed while it couldn't fire — tuber was

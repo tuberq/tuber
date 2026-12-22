@@ -1056,8 +1056,8 @@ async fn test_binlog_starts_over_the_memory_budget_and_drains() {
     let wal_dir = srv.shutdown();
     tokio::time::sleep(Duration::from_millis(200)).await;
 
-    // Five jobs are charged 612 bytes each: two fit.
-    let srv = TestServer::try_start_with_wal_and_max_jobs_size(&wal_dir, 1300)
+    let job = job_cost(100);
+    let srv = TestServer::try_start_with_wal_and_max_jobs_size(&wal_dir, 2 * job + job / 10)
         .await
         .expect("a start over budget should serve");
     let mut c = srv.connect().await;
@@ -1066,7 +1066,7 @@ async fn test_binlog_starts_over_the_memory_budget_and_drains() {
         c.read_ok_body().await
     };
     assert!(body.contains("current-jobs-ready: 5"), "{body}");
-    assert!(body.contains("current-jobs-size: 3060"), "{body}");
+    assert_eq!(stat(&body, "current-jobs-size"), 5 * job);
 
     // Over budget, a put is refused and everything else works.
     for id in 1..=4 {
@@ -1089,9 +1089,10 @@ async fn test_binlog_starts_over_the_memory_budget_and_drains() {
 /// charged for, but the put check left them out, so the last put could go over.
 #[tokio::test]
 async fn test_binlog_puts_stay_within_the_memory_budget() {
-    // Each of these jobs is charged 612 bytes, so the limits leave room for
-    // none, part or nearly all of another.
-    for limit in [6120, 6120 + 511, 6120 + 512, 6120 + 611] {
+    // Room for ten jobs and none, part or nearly all of another.
+    let job = job_cost(100);
+    for over in [0, job_cost(0) - 1, job_cost(0), job - 1] {
+        let limit = 10 * job + over;
         let dir = tempfile::tempdir().unwrap();
         let srv = TestServer::try_start_with_wal_and_max_jobs_size(dir.path(), limit)
             .await
@@ -1107,19 +1108,25 @@ async fn test_binlog_puts_stay_within_the_memory_budget() {
         c.ckresp("OUT_OF_MEMORY\r\n").await;
         c.mustsend("stats\r\n").await;
         let body = c.read_ok_body().await;
-        assert!(body.contains("current-jobs-size: 6120"), "{limit}: {body}");
+        assert_eq!(stat(&body, "current-jobs-size"), 10 * job, "{limit}");
     }
 }
 
-/// With `-b`, a body over 256 bytes is in TOAST, so it isn't charged for.
+/// What a job with no tags is charged, its body kept in memory.
+fn job_cost(body: usize) -> u64 {
+    tuber::memory::job_cost(tuber::memory::body_to_store(body, true), None)
+}
+
+/// With `-b`, a body over 256 bytes is in TOAST, so it's charged for its
+/// place in the index and no more.
 #[tokio::test]
-async fn test_binlog_a_body_in_toast_takes_none_of_the_memory_budget() {
+async fn test_binlog_a_body_in_toast_is_not_in_the_memory_budget() {
     let dir = tempfile::tempdir().unwrap();
-    let srv = TestServer::try_start_with_wal_and_max_jobs_size(dir.path(), 512)
+    let srv = TestServer::try_start_with_wal_and_max_jobs_size(dir.path(), 500)
         .await
         .unwrap();
     let mut c = srv.connect().await;
-    c.mustsend(&format!("put 0 0 60 257\r\n{}\r\n", "x".repeat(257)))
+    c.mustsend(&format!("put 0 0 60 5000\r\n{}\r\n", "x".repeat(5000)))
         .await;
     c.ckresp("INSERTED 1\r\n").await;
     c.mustsend("put 0 0 60 1\r\nx\r\n").await;
@@ -3367,15 +3374,15 @@ async fn test_check_reports_a_start_over_the_memory_budget() {
     let wal_dir = srv.shutdown();
     tokio::time::sleep(Duration::from_millis(200)).await;
 
-    // Five jobs of 513 bytes.
-    let (code, report) = run_check(&wal_dir, &["--max-jobs-size", "2564"]).await;
+    let size = 5 * job_cost(1);
+    let (code, report) = run_check(&wal_dir, &["--max-jobs-size", &(size - 1).to_string()]).await;
     assert_eq!(code, 0, "{report}");
     assert!(
         report_line(&report, "Startup").contains("refuses puts until it's under --max-jobs-size"),
         "{report}"
     );
 
-    let (code, report) = run_check(&wal_dir, &["--max-jobs-size", "2565"]).await;
+    let (code, report) = run_check(&wal_dir, &["--max-jobs-size", &size.to_string()]).await;
     assert_eq!(code, 0, "{report}");
     assert_eq!(report_line(&report, "Startup"), "opens cleanly", "{report}");
 }

@@ -10,9 +10,11 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
+use std::mem::size_of;
 use std::time::{Duration, Instant};
 
 use crate::job::Job;
+use crate::memory;
 
 /// Most keys with settings. Bounds the table `list-cons` walks.
 pub const MAX_SETTINGS: usize = 10_000;
@@ -138,10 +140,27 @@ impl ConKey {
     }
 }
 
+/// What a key's entry takes, less its names: its place in the table, its
+/// `declared` with one limit, and its head in a tube's queue, which has a
+/// copy of a short `rate:` key's name for each `con:` key it's used with.
+const ENTRY: u64 = memory::in_table(size_of::<(String, ConKey)>())
+    + memory::alloc(11 * size_of::<(u32, u32)>() + 16)
+    + crate::tube::CON_HEAD
+    + memory::shared_str(32);
+
+/// What a key and its entry take in memory. The name is in the table, and
+/// shared by the entries of its jobs in a tube's queue; a job's own copy is
+/// charged to the job.
+pub(crate) fn key_memory(key: &str) -> u64 {
+    ENTRY + memory::alloc(key.len()) + memory::shared_str(key.len())
+}
+
 /// Every `con:` key with something running, declared or set, by key.
 #[derive(Debug, Default)]
 pub struct ConKeys {
     keys: HashMap<String, ConKey>,
+    /// What the keys take in memory: [`key_memory`] of each.
+    memory: u64,
     /// Keys with `running > 0`: `current-concurrency-keys` in `stats`.
     running_keys: usize,
     /// Keys with a setting, held to `MAX_SETTINGS`.
@@ -171,6 +190,11 @@ impl ConKeys {
     /// Room in the table, for the shrink tests.
     pub fn capacity(&self) -> usize {
         self.keys.capacity()
+    }
+
+    /// What the keys take in memory.
+    pub fn memory(&self) -> u64 {
+        self.memory
     }
 
     /// Keys with a reservation held.
@@ -216,14 +240,7 @@ impl ConKeys {
             if let Some(k) = self.keys.get_mut(key.as_str()) {
                 *k.declared.entry(*limit).or_insert(0) += 1;
             } else {
-                let declared = BTreeMap::from([(*limit, 1)]);
-                self.keys.insert(
-                    key.clone(),
-                    ConKey {
-                        declared,
-                        ..ConKey::default()
-                    },
-                );
+                self.entry(key).declared = BTreeMap::from([(*limit, 1)]);
             }
         } else if let Some(k) = self.keys.get_mut(key.as_str()) {
             if let Some(n) = k.declared.get_mut(limit) {
@@ -251,13 +268,7 @@ impl ConKeys {
                 }
             }
         } else {
-            self.keys.insert(
-                key.to_owned(),
-                ConKey {
-                    running: 1,
-                    ..ConKey::default()
-                },
-            );
+            self.entry(key).running = 1;
             self.running_keys += 1;
         }
     }
@@ -314,7 +325,7 @@ impl ConKeys {
             return SetOutcome::Full;
         }
 
-        let k = self.keys.entry(cs.key.clone()).or_default();
+        let k = self.entry(&cs.key);
         k.limit = limit;
         k.interval = interval;
         if interval.is_none() {
@@ -336,11 +347,10 @@ impl ConKeys {
 
     /// Set `key`'s limit to one the WAL held at startup.
     pub fn restore_limit(&mut self, key: String, limit: u32) {
-        let k = self.keys.entry(key).or_default();
-        if !k.has_settings() {
-            self.with_settings += 1;
-        }
+        let k = self.entry(&key);
+        let had_settings = k.has_settings();
         k.limit = Some(limit);
+        self.with_settings += !had_settings as usize;
     }
 
     /// When the soonest interval ends, if any key is waiting one out.
@@ -375,9 +385,19 @@ impl ConKeys {
         }
     }
 
+    /// `key`'s entry, a new one if it has none. The only place that adds one.
+    fn entry(&mut self, key: &str) -> &mut ConKey {
+        self.keys.entry(key.to_owned()).or_insert_with(|| {
+            self.memory += key_memory(key);
+            ConKey::default()
+        })
+    }
+
+    /// Drop `key`'s entry if it holds nothing. The only place that drops one.
     fn remove_if_idle(&mut self, key: &str) {
         if self.keys.get(key).is_some_and(ConKey::is_idle) {
             self.keys.remove(key);
+            self.memory -= key_memory(key);
         }
     }
 }

@@ -73,8 +73,8 @@ book can be on more lists than that while the fetches are backed up, and the
 batch asks for again for ever, and since #62 asking kicks it.
 
 A job that never finishes can still gain groups, so there's a limit, but a high
-one: 1,000 (`MAX_JOB_GROUPS`). The names count towards `--max-jobs-size`, which
-no other tag does. Past either, the put is refused with `OUT_OF_MEMORY`. A full
+one: 1,000 (`MAX_JOB_GROUPS`). They count towards `--max-jobs-size`, as
+every tag does since #111. Past either, the put is refused with `OUT_OF_MEMORY`. A full
 disk budget refuses it with `OUT_OF_STORAGE`, since it's a put that writes.
 
 ## Storage
