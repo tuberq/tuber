@@ -1,6 +1,8 @@
 # Changes
 
-## Unreleased
+## v0.37.0
+
+**Upgrading from 0.36.0: nothing to change, unless you run the Docker image with `TUBER_METRICS_PORT` set.** Its health check then asks that port, so if something else has it, the container is unhealthy (below). The WAL and TOAST formats are unchanged, and going back to 0.36.0 loses nothing.
 
 **With `--sync-interval 0`, producers share an fsync again on one thread.** Commands that arrive together are meant to be covered by one fsync, so that more producers put more jobs a second. That needed more than one thread, and 0.35.0 made one the default: from then on each put had an fsync to itself, however many producers there were, and a server in strict mode with several lost most of its puts a second in the upgrade. On a 4-vCPU VM, 8 producers went from about 1,200 puts a second to 5,700 on one thread, and 64 from 1,200 to 25,000. One producer is no faster, as each of its puts still waits for an fsync. If you set `--threads 2` to get this back, you can take it out: one thread is now as fast here. The default mode, which syncs every 100 ms, was never affected. [More](docs/architecture.md#how-the-engine-batches-the-drain-loop).
 
