@@ -286,7 +286,7 @@ pub struct ServerArgs {
     #[arg(long, env = "TUBER_PROMOTE", hide = true)]
     pub promote: bool,
 
-    /// The WAL version to write: 10, or 11, whose records take about a third
+    /// The WAL version to write: 10, or 11, whose records take about 40%
     /// less room, or more where names and keys are short (#99). Starting
     /// with 11 on a WAL that 10 wrote needs --migrate-wal, as tuber 0.35.0
     /// and older can't read 11; this release reads both, so starting it
