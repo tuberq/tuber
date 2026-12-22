@@ -475,7 +475,7 @@ async fn gather_metrics(beanstalk_addr: &str) -> io::Result<String> {
     prom_gauge(
         &mut out,
         "tuber_jobs_size_bytes",
-        "Current in-memory size of all jobs (bodies + per-job overhead + tombstones)",
+        "Memory charged for jobs, their keys and groups, and idp: cooldowns",
         &stats,
         "current-jobs-size",
     );

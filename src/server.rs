@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::io::{self, IoSlice};
+use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -19,6 +20,7 @@ use crate::con::ConKeys;
 use crate::id_hash::IdMap;
 use crate::conn::{ConnState, ReserveMode, WatchedTube};
 use crate::job::{BodyId, BodyRef, Bury, HeldUntil, Job, JobExt, JobState, URGENT_THRESHOLD};
+use crate::memory;
 use crate::net::{self, Conn, Listener};
 use crate::protocol::{
     self, BatchJob, Command, MAX_DELETE_BATCH, MAX_LIST_JOBS, ReservedJob, Response,
@@ -37,14 +39,6 @@ const FAST_THRESHOLD: f64 = 0.1;
 /// very fast jobs from dominating selection.
 const FAIR_TIME_FLOOR: f64 = 0.01;
 
-/// Fixed memory overhead per live job, covering the Job struct baseline
-/// (~250 bytes of fields), HashMap bucket overhead (~48 bytes), the ready/delay
-/// heap entry (~16 bytes), plus a safety margin. Users budget
-/// `body_len + JOB_OVERHEAD_BYTES` per job against `--max-jobs-size`.
-///
-/// If `struct Job` in src/job.rs grows significantly, revisit this constant.
-const JOB_OVERHEAD_BYTES: u64 = 512;
-
 /// The most groups a job can be in. Each duplicate put can add one
 /// (`ServerState::join_group`), and a job that never finishes never leaves
 /// any, so something has to stop it.
@@ -54,16 +48,6 @@ const MAX_JOB_GROUPS: usize = 1000;
 /// with more has a bigger problem than finding them, and `buried` counts
 /// them all.
 const MAX_GROUP_BURIED_IDS: usize = 50;
-
-/// What each group a job joins costs in memory beyond its name: the pointer
-/// and length, and the allocator's rounding up.
-const JOINED_GROUP_OVERHEAD_BYTES: u64 = 32;
-
-/// Fixed memory overhead per idempotency-cooldown tombstone, beyond its key:
-/// its entry in the tube's cooldown map and in `cooldown_expiry`, and the
-/// key's shared allocation. Measured at ~265 B each with a million 7-byte
-/// keys, about 105 of it the expiry index.
-const TOMBSTONE_OVERHEAD_BYTES: u64 = 256;
 
 /// The state a put's reply gives a job it found buried by its `idp:` key, and
 /// kicked (`ServerState::retry_buried`).
@@ -554,6 +538,10 @@ struct GroupState {
 }
 
 impl GroupState {
+    /// What a group takes in memory, less its name and what its jobs are
+    /// charged ([`memory::job_cost`]).
+    const MEMORY: u64 = memory::in_table(size_of::<(String, GroupState)>());
+
     fn new() -> Self {
         GroupState {
             pending: 0,
@@ -602,6 +590,9 @@ struct GroupWaits {
 }
 
 impl GroupWaits {
+    /// What one group's wait on another takes, less their names.
+    const MEMORY: u64 = memory::group_wait(size_of::<GroupWaits>());
+
     fn push(&mut self, id: u64, jobs: &IdMap<u64, Box<Job>>) {
         if self.ids.len() >= self.prune_at {
             self.ids.retain(|&id| still_waits(jobs, id));
@@ -678,7 +669,7 @@ struct ServerState {
     /// (delete, release, bury, kick, touch) bypass this cap so an operator
     /// can always drain a wedged queue. `None` disables the check.
     max_storage_bytes: Option<u64>,
-    /// Running sum of `job_memory_cost` for all jobs plus `tombstone_memory_cost`
+    /// Running sum of `job_memory_cost` for all jobs plus `memory::cooldown`
     /// for every live idempotency-cooldown entry. Maintained via the
     /// `insert_job` / `take_job` / `delete_job` / `insert_tombstone` / `remove_tombstone`
     /// helpers — the raw HashMap must not be mutated directly.
@@ -738,6 +729,9 @@ struct ServerState {
     /// by that group: the other direction, for the cycle check. Kept in step
     /// by `add_group_wait`, `unlink_group_wait` and `check_group_completion`.
     group_waiters: HashMap<String, HashSet<String>>,
+    /// How many waits of one group on another `group_waiters` holds, for what
+    /// they take in memory.
+    group_links: usize,
     /// Each `con:` key's reservations and the limits its ready and reserved
     /// jobs declare. The limits are kept by `insert_job`/`take_job` and
     /// `set_job_state`, the reservations by `do_reserve_inner` and
@@ -892,6 +886,7 @@ impl ServerState {
             cooldown_expiry: BTreeSet::new(),
             groups: HashMap::new(),
             group_waiters: HashMap::new(),
+            group_links: 0,
             cons: ConKeys::default(),
             rates: RateKeys::default(),
             state_times: StateTimes::default(),
@@ -952,6 +947,8 @@ impl ServerState {
 
     // --- Memory accounting ---
     //
+    // What each thing costs is in `crate::memory`.
+    //
     // All mutations of `self.jobs` and `tube.idempotency_cooldowns` MUST go
     // through these helpers. A missed call site here causes slow drift of
     // `total_job_bytes` away from reality, which manifests as `OUT_OF_MEMORY`
@@ -959,19 +956,36 @@ impl ServerState {
     // `self.jobs.remove`, and `idempotency_cooldowns` to audit.
 
     fn job_memory_cost(job: &Job) -> u64 {
-        let joined: u64 = job
-            .joined_groups()
-            .map(Self::joined_group_memory_cost)
-            .sum();
-        job.body_size() as u64 + JOB_OVERHEAD_BYTES + joined
+        memory::job_cost(memory::body(&job.body), job.ext())
     }
 
-    fn joined_group_memory_cost(group: &str) -> u64 {
-        group.len() as u64 + JOINED_GROUP_OVERHEAD_BYTES
+    /// What the `con:` and `rate:` keys and the groups take in memory, beside
+    /// their jobs. Counted once however many jobs share one, so not in
+    /// `job_memory_cost`.
+    fn keys_memory(&self) -> u64 {
+        self.cons.memory()
+            + self.rates.memory()
+            + self.groups.len() as u64 * GroupState::MEMORY
+            + self.group_links as u64 * GroupWaits::MEMORY
     }
 
-    fn tombstone_memory_cost(key: &str) -> u64 {
-        key.len() as u64 + TOMBSTONE_OVERHEAD_BYTES
+    /// The most that the keys and groups of a job put with `ext` can add to
+    /// [`ServerState::keys_memory`], none of them being there yet. Whether
+    /// they are isn't looked up: it would cost each put more than it's worth,
+    /// to fit one more job in at the limit.
+    fn new_keys_memory(ext: &JobExt) -> u64 {
+        let con = ext.concurrency_key.as_ref();
+        let groups = ext.group.iter().count() + ext.after_group.iter().count();
+        con.map_or(0, |(key, _)| crate::con::key_memory(key))
+            + (ext.rate_key.as_deref()).map_or(0, crate::rate::key_memory)
+            + groups as u64 * GroupState::MEMORY
+            + if groups == 2 { GroupWaits::MEMORY } else { 0 }
+    }
+
+    /// What `stats` gives as `current-jobs-size`: jobs, cooldowns, and the
+    /// keys and groups they share.
+    fn jobs_memory(&self) -> u64 {
+        self.total_job_bytes.saturating_add(self.keys_memory())
     }
 
     /// Give back the room a burst left in the collections that grow with
@@ -998,11 +1012,12 @@ impl ServerState {
         }
     }
 
-    /// Everything counted against `--max-jobs-size`: jobs, and schedule
-    /// entries committed and staged. Schedule bytes are kept apart from
-    /// `total_job_bytes` so its drift detector stays about jobs alone.
+    /// Everything counted against `--max-jobs-size`: jobs with their keys and
+    /// groups, and schedule entries committed and staged. Schedule bytes are
+    /// kept apart from `total_job_bytes` so its drift detector stays about jobs
+    /// alone.
     fn memory_in_use(&self) -> u64 {
-        self.total_job_bytes
+        self.jobs_memory()
             .saturating_add(self.schedules.bytes())
             .saturating_add(self.staged_schedule_bytes)
     }
@@ -1207,7 +1222,7 @@ impl ServerState {
         let Some(tube) = self.tubes.get_mut(tube_name) else {
             return;
         };
-        let cost = Self::tombstone_memory_cost(&key);
+        let cost = memory::cooldown(&key);
         self.total_job_bytes = self.total_job_bytes.saturating_add(cost);
         let replaced = tube.idempotency_cooldowns.insert(key.clone(), cooldown);
         let tube_name = tube.name.clone();
@@ -1282,7 +1297,7 @@ impl ServerState {
             return;
         };
         if let Some((key, cooldown)) = tube.idempotency_cooldowns.remove_entry(key) {
-            let cost = Self::tombstone_memory_cost(&key);
+            let cost = memory::cooldown(&key);
             self.total_job_bytes = self.total_job_bytes.saturating_sub(cost);
             self.cooldown_expiry
                 .remove(&(cooldown.expires_at, tube.name.clone(), key));
@@ -1300,7 +1315,7 @@ impl ServerState {
         let tube_arc = tube.name.clone();
         let drained: Vec<(Arc<str>, Cooldown)> = tube.idempotency_cooldowns.drain().collect();
         for (key, cooldown) in drained {
-            let cost = Self::tombstone_memory_cost(&key);
+            let cost = memory::cooldown(&key);
             self.total_job_bytes = self.total_job_bytes.saturating_sub(cost);
             self.cooldown_expiry
                 .remove(&(cooldown.expires_at, tube_arc.clone(), key.clone()));
@@ -1501,10 +1516,12 @@ impl ServerState {
         let mut waits = GroupWaits::default();
         waits.push(id, &self.jobs);
         gs.waits_on.insert(after.to_owned(), waits);
-        self.group_waiters
+        let new = self
+            .group_waiters
             .entry(after.to_owned())
             .or_default()
             .insert(group.to_owned());
+        self.group_links += new as usize;
     }
 
     /// Forget that `group` waits on `after`, both ways.
@@ -1513,7 +1530,7 @@ impl ServerState {
             gs.waits_on.remove(after);
         }
         if let Some(waiters) = self.group_waiters.get_mut(after) {
-            waiters.remove(group);
+            self.group_links -= waiters.remove(group) as usize;
             if waiters.is_empty() {
                 self.group_waiters.remove(after);
             } else {
@@ -2094,16 +2111,13 @@ impl ServerState {
         }
 
         let job = self.jobs.get(&id)?;
-        // The job's first group is part of its fixed cost, as a put's is.
-        if job.group().is_some() {
-            if job.groups().count() >= MAX_JOB_GROUPS {
-                return Some(Response::OutOfMemory);
-            }
-            if self.memory_limit_exceeded(Self::joined_group_memory_cost(group)) {
-                self.stats.refused_memory_ct += 1;
-                self.recent_refusals.add(self.uptime_minutes());
-                return Some(Response::OutOfMemory);
-            }
+        if job.groups().count() >= MAX_JOB_GROUPS {
+            return Some(Response::OutOfMemory);
+        }
+        if self.memory_limit_exceeded(memory::joining(group) + GroupState::MEMORY) {
+            self.stats.refused_memory_ct += 1;
+            self.recent_refusals.add(self.uptime_minutes());
+            return Some(Response::OutOfMemory);
         }
         if self.storage_limit_exceeded(0) {
             self.stats.refused_storage_ct += 1;
@@ -2444,22 +2458,19 @@ impl ServerState {
         // never pass through this check because they don't add bytes.
         //
         // A body `store_body` will put in TOAST leaves RAM, so it doesn't
-        // count toward the in-memory budget. A smaller one stays with the
-        // job, `-b` or not, and does (`job_memory_cost`). The disk side is
-        // enforced separately just below.
+        // count toward the in-memory budget but for its place in the index.
+        // A smaller one stays with the job, `-b` or not, and does. The disk
+        // side is enforced separately just below.
         let tombstone_cost = ext
             .idempotency_key
             .as_ref()
             .filter(|(_, until)| until.cooldown() > 0)
-            .map(|(k, _)| k.len() as u64 + TOMBSTONE_OVERHEAD_BYTES)
+            .map(|(k, _)| memory::cooldown(k))
             .unwrap_or(0);
-        let body_in_ram = if crate::job::should_externalize(body.len(), self.body_store.is_some())
-        {
-            0
-        } else {
-            body.len() as u64
-        };
-        let job_cost = body_in_ram + JOB_OVERHEAD_BYTES;
+        let body_cost = memory::body_to_store(body.len(), self.body_store.is_some());
+        let job_cost =
+            memory::job_cost(body_cost, Some(&ext).filter(|ext| !ext.is_empty()))
+                + Self::new_keys_memory(&ext);
         if self.memory_limit_exceeded(job_cost + tombstone_cost) {
             self.stats.refused_memory_ct += 1;
             self.recent_refusals.add(self.uptime_minutes());
@@ -4464,7 +4475,7 @@ impl ServerState {
             // WAL keeps the high-water mark, so this outlasts a restart.
             self.next_job_id - 1,
             self.max_job_size,
-            self.total_job_bytes,
+            self.jobs_memory(),
             self.max_job_bytes.unwrap_or(0),
             // The batch limits, so a client can size its batches, and tell
             // a tuber with put-batch from one without (or from beanstalkd).
@@ -5885,7 +5896,7 @@ fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
                 "over --max-jobs-size: {} bytes of jobs and {} of schedules, of {max}. Puts are \
                  refused with OUT_OF_MEMORY until there's room. Work through or delete jobs, or \
                  raise the limit",
-                state.total_job_bytes,
+                state.jobs_memory(),
                 state.schedules.bytes(),
             );
         }

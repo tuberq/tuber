@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::mem::size_of;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -6,6 +7,7 @@ use crate::heap::IndexHeap;
 use crate::id_hash::IdMap;
 use crate::histogram::Histogram;
 use crate::job::{Job, JobState};
+use crate::memory;
 
 /// Ready heap key: (priority, job_id). Lower priority = higher urgency.
 pub type ReadyKey = (u32, u64);
@@ -172,6 +174,16 @@ impl TubeStats {
 
 /// A ready job's keys: its `rate:` key, and its `con:` key.
 type KeyPair = (Option<Arc<str>>, Option<Arc<str>>);
+
+/// What a job with either key takes in a [`ReadyQueue`]: its places in
+/// `keyed` and `entry_of`.
+pub(crate) const KEYED: u64 = memory::in_btree(size_of::<(KeyPair, ReadyKey)>())
+    + memory::in_table(size_of::<(u64, (KeyPair, ReadyKey))>());
+
+/// What a key takes in a [`ReadyQueue`] beside its jobs: its best job, as one
+/// of the pair of keys' heads, and for a `rate:` key as its own head too.
+pub(crate) const CON_HEAD: u64 = memory::in_btree(size_of::<(Option<Arc<str>>, ReadyKey)>());
+pub(crate) const RATE_HEADS: u64 = 2 * CON_HEAD;
 
 /// A tube's ready jobs, filed so a reserve can step past a blocked `con:` or
 /// `rate:` key in one move instead of one job at a time.

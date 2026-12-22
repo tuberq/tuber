@@ -7035,11 +7035,15 @@ async fn test_stats_tube_queue_time_no_reserves() {
 // --max-jobs-size memory limit
 // ---------------------------------------------------------------------------
 
+/// What a job with no tags is charged, without `-b`.
+fn job_cost(body: usize) -> u64 {
+    tuber::memory::job_cost(tuber::memory::body_to_store(body, false), None)
+}
+
 #[tokio::test]
 async fn test_max_jobs_size_rejects_put_over_budget() {
-    // JOB_OVERHEAD_BYTES = 512 per job. Budget for exactly one 100-byte body
-    // (100 + 512 = 612). A second 100-byte put must get OUT_OF_MEMORY.
-    let srv = TestServer::start_with_max_jobs_size(612).await;
+    // Budget for exactly one 100-byte job. A second must get OUT_OF_MEMORY.
+    let srv = TestServer::start_with_max_jobs_size(job_cost(100)).await;
     let mut c = srv.connect().await;
 
     // First put fits.
@@ -7066,7 +7070,7 @@ async fn test_max_jobs_size_rejects_put_over_budget() {
 async fn test_max_jobs_size_allows_reserve_release_at_capacity() {
     // Fill to exactly the limit, then confirm reserve/release/bury/kick/delete
     // never return OUT_OF_MEMORY.
-    let srv = TestServer::start_with_max_jobs_size(612).await;
+    let srv = TestServer::start_with_max_jobs_size(job_cost(100)).await;
     let mut c = srv.connect().await;
 
     c.mustsend("put 0 0 60 100\r\n").await;
@@ -7113,13 +7117,13 @@ async fn test_max_jobs_size_stats_fields_present() {
         "current-jobs-size should start at 0: {body}"
     );
 
-    // Put one 5-byte body, expect current-jobs-size = 5 + 512 = 517.
+    // Put one job, its body small enough to take no more.
     c.put_job(0, 0, 60, "hello").await;
     c.mustsend("stats\r\n").await;
     let body2 = c.read_ok_body().await;
     assert!(
-        body2.contains("current-jobs-size: 517"),
-        "current-jobs-size after one put should be 517: {body2}"
+        body2.contains(&format!("current-jobs-size: {}\n", tuber::memory::JOB)),
+        "current-jobs-size after one put should be one job's: {body2}"
     );
 }
 
