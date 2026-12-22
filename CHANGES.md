@@ -14,6 +14,8 @@
 
 **A web page can no longer put jobs through a visitor's browser.** The queue's port answered each line of an HTTP request `UNKNOWN_COMMAND` and went on to the next, so the lines of a POST's body ran as commands. A page can have a browser send a POST to any address it can reach, `localhost:11300` included, and `tuber work` runs a job's body as a shell command. The connection now closes at the request's first line, or at its `Host:` if the method isn't one of HTTP's own, before any of the body is read. The first line is still answered `UNKNOWN_COMMAND`, so a client given the queue's port as an `http://` address can still tell. Anything else that can reach the port can still use it, as there is no authentication. [More](docs/protocol.md).
 
+**`/status` answers `stopping` until the server exits.** The last sync of the WAL held the thread it ran on, and since 0.35.0 a server has only one unless `--threads` says more. So a request during that sync waited for it, and could be cut off by the exit: to a monitor, a clean stop looked like a crash. The sync now has a thread of its own. What it writes hasn't changed, and no job was at risk. [More](README.md#readiness--health-checks).
+
 ## v0.35.0
 
 **Upgrading from 0.34.1: a busy server may want `--threads`.** The server now runs on one thread unless `--threads` says more, where it ran one per core. In tests on a 4-core VM, one thread took about 20,000 jobs a second, each put, reserved and deleted. A server whose `threads-busy-percent` stays over 70 wants `--threads 2`. The WAL and TOAST formats are unchanged, and going back to 0.34.1 loses nothing but the new fields below. 0.34.1 refuses a flag it doesn't know, so to keep the way back open, set `TUBER_THREADS` rather than `--threads`.
