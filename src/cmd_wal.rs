@@ -10,7 +10,8 @@
 //!
 //! It only reads, so it can run on a running server's WAL without taking
 //! `lock`. The newest segment can end in a record the server is still
-//! writing, which is shown as unfinished, not as damage.
+//! writing, which is shown as unfinished, not as damage, or in zeros a
+//! strict-mode server hasn't used, shown as unused.
 //!
 //! A session's ID is left out, as `stats` and the log leave it out:
 //! whoever has it can take the jobs reserved in it. A record says only that
@@ -255,6 +256,10 @@ fn dump_segment<W: Write>(
                     &[("bytes", Value::Num(len as u64))],
                 )?;
             }
+            Scanned::Unused { at, len } => {
+                totals.unused += len as u64;
+                out.line(&file, at, "unused", &[("bytes", Value::Num(len as u64))])?;
+            }
         }
     }
     out.note(&file, "end", &totals.prose(), &totals.fields())?;
@@ -317,6 +322,7 @@ struct Totals {
     damaged: u64,
     damaged_bytes: u64,
     unfinished: u64,
+    unused: u64,
 }
 
 impl Totals {
@@ -336,6 +342,9 @@ impl Totals {
                 count(self.unfinished, "byte")
             );
         }
+        if self.unused > 0 {
+            s += &format!(", then {} not used yet", count(self.unused, "byte"));
+        }
         s
     }
 
@@ -346,6 +355,7 @@ impl Totals {
             ("damaged", Value::Num(self.damaged)),
             ("damaged-bytes", Value::Num(self.damaged_bytes)),
             ("unfinished-bytes", Value::Num(self.unfinished)),
+            ("unused-bytes", Value::Num(self.unused)),
         ]
     }
 }
@@ -1008,6 +1018,29 @@ mod tests {
         let (status, text) = run_dump(&[short], false, None);
         assert_eq!(status, CLEAN);
         assert!(text.contains(": 5 bytes, shorter than a WAL header\n0 unfinished bytes=5\n"));
+    }
+
+    /// Nor do the zeros a strict-mode server writes ahead of its records.
+    #[test]
+    fn zeros_not_used_yet_are_not_damage() {
+        let mut data = fs::read(fixture(V10)).unwrap();
+        let end = data.len();
+        data.resize(end + 4000, 0);
+        let dir = tempfile::tempdir().unwrap();
+        let live = write(dir.path(), "binlog.000002", &data);
+        let (status, text) = run_dump(std::slice::from_ref(&live), false, None);
+        assert_eq!(status, CLEAN);
+        assert!(
+            text.contains(&format!("\n{end} unused bytes=4000\n")),
+            "{text}"
+        );
+        assert!(text.ends_with(", then 4000 bytes not used yet\n"), "{text}");
+        let (_, json) = run_dump(&[live], true, None);
+        let end: serde_json::Value = serde_json::from_str(json.lines().last().unwrap()).unwrap();
+        assert_eq!(
+            (&end["unused_bytes"], &end["damaged_bytes"]),
+            (&4000.into(), &0.into())
+        );
     }
 
     #[test]

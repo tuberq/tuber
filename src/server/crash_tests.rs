@@ -52,6 +52,8 @@ use std::fs;
 const SIZES: SegmentSizes = SegmentSizes {
     wal: 4096,
     toast: 2048,
+    // Not a multiple of a sector, and small enough to be passed often.
+    wal_fill: 700,
 };
 
 /// What a restart should bring back, item by item.
@@ -680,7 +682,22 @@ type Failure = (&'static str, String);
 fn recover(image: &Image, mode: Mode) -> Result<Recovered, Failure> {
     let dir = tempfile::tempdir().unwrap();
     image.write_to(dir.path());
+    if let Some(older) = older_segment_ending_in_zeros(dir.path()) {
+        return Err(("an older segment ends in zeros", older));
+    }
     let s = open(dir.path(), mode).map_err(|e| ("the start was refused", e.to_string()))?;
+    // What a standby would be sent: of the segments the start found, all of
+    // each and no more. The last is the one it created.
+    if let Some((_, found)) = s.wal.as_ref().unwrap().durable_segments().split_last() {
+        for segment in found {
+            let path = dir.path().join(format!("binlog.{:06}", segment.seq));
+            let len = fs::metadata(&path).unwrap().len();
+            if len != segment.len {
+                let what = format!("{}: {len} bytes, and says {}", path.display(), segment.len);
+                return Err(("a manifest has a segment's length wrong", what));
+            }
+        }
+    }
     let changes: Vec<&crate::wal::StartupChange> = (s.wal.iter())
         .flat_map(|w| w.startup_changes())
         .chain(s.body_store.iter().flat_map(|b| b.startup_changes()))
@@ -704,6 +721,24 @@ fn recover(image: &Image, mode: Mode) -> Result<Recovered, Failure> {
         ));
     }
     Ok(recovered)
+}
+
+/// A WAL segment that isn't the newest and ends in zeros. This version calls
+/// that damage and so does 0.36, which would refuse to start.
+fn older_segment_ending_in_zeros(dir: &Path) -> Option<String> {
+    let mut segments: Vec<PathBuf> = (fs::read_dir(dir).unwrap())
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.extension()
+                .is_some_and(|n| n.to_str().unwrap().parse::<u64>().is_ok())
+        })
+        .collect();
+    segments.sort();
+    segments.pop();
+    segments
+        .into_iter()
+        .find(|p| crate::wal::unused_zeros(&fs::read(p).unwrap()).is_some())
+        .map(|p| p.display().to_string())
 }
 
 pub(super) fn diff(a: &View, b: &View) -> String {

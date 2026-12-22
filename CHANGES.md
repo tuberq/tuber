@@ -1,5 +1,9 @@
 # Changes
 
+## Unreleased
+
+**With `--sync-interval 0`, each fsync of the WAL costs less.** An fsync of a file that has grown waits for the filesystem's journal as well as the data. In strict mode tuber now fills its newest WAL segment with zeros ahead of the records, 1 MiB at a time, and writes over them, as beanstalkd and PostgreSQL do. It gains most with few producers and bodies of 256 bytes or less, which are in the WAL. The default mode is as it was: with 10 fsyncs a second there's little to save. `tuber wal dump` shows zeros not used yet as `unused`, and `binlog-total-bytes` counts them. **Going back:** nothing changes after a clean stop. After a crash or a `kill -9`, 0.37.0 and earlier start with every job, but take the zeros for a torn record: they log an ERROR and keep a `.corrupt` copy, which you can delete. [More](docs/wal-format.md#zeros-ahead-of-the-records).
+
 ## v0.37.0
 
 **Upgrading from 0.36.0: two things to check, and nothing to change otherwise.** With the Docker image and `TUBER_METRICS_PORT` set, the health check now asks that port, so if something else has it, the container is unhealthy (below). And if you're trying out replication, `--follow`, `--promote` and `--resync` are gone: give both servers `--replication-listen` and `--peer`, and upgrade both (below). The WAL and TOAST formats are unchanged, and without replication, going back to 0.36.0 loses nothing.

@@ -160,6 +160,17 @@ async fn run(strict: bool, format: Option<u32>) {
 
         check(&dir, format).await;
         server = start(&dir, strict, format).await;
+        if strict {
+            // A kill tears no record, and the zeros written ahead of them
+            // aren't damage.
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let name = entry.unwrap().file_name().into_string().unwrap();
+                assert!(
+                    !name.contains(".corrupt"),
+                    "round {round}: the start kept {name}"
+                );
+            }
+        }
         let found = verify(
             server.port,
             &mut jobs_now,

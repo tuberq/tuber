@@ -13,14 +13,19 @@
 //!   written after it: the kernel writes pages back in any order, so the tail
 //!   can end anywhere, mid-record included. A file cut short since its last
 //!   fsync may still have its old bytes.
+//! - A WAL segment's records can go over zeros written ahead of them, in
+//!   bytes the file already had. Each 512-byte sector of those is, by itself,
+//!   as it was at the last fsync or as it is now, so a good record can follow
+//!   a hole ([`overwritten`]).
 //! - A file or directory created since its directory's last fsync may be
 //!   missing, and one removed since may still be there, as its last fsync
 //!   left it. A name a rename has put another file under since may still be
 //!   the old file's.
 //!
-//! Not modelled: a tail of zeros or garbage (every cut is a prefix), pages of
-//! one file written back out of order, and a rename seen half done (its two
-//! names are taken as independent entries).
+//! Not modelled: a tail of garbage, pages of one file written back out of
+//! order past what an fsync made durable (every cut there is a prefix, or in
+//! the WAL one with zeros after it), and a rename seen half done (its two names
+//! are taken as independent entries).
 //!
 //! A hook costs other tests one thread-local lookup.
 
@@ -612,14 +617,91 @@ fn contents(path: &Path, durable: &Bytes, now: &Bytes) -> Vec<Left> {
     }
     let shared = durable.iter().zip(now.iter()).take_while(|(a, b)| a == b).count();
     let mut out = Vec::new();
-    // Cut short since: the cut may not have reached the disk.
+    // Cut short or written over since: neither may have reached the disk.
     if shared < durable.len() {
         out.push(Left::File(durable.clone()));
     }
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    for cut in cut_points(name, now, shared) {
+    let mut from = shared;
+    if is_segment(name, "binlog.") {
+        // What the file already had can't be missing, only old.
+        from = shared.max(durable.len().min(now.len()));
+        out.extend(
+            overwritten(durable, now, shared)
+                .into_iter()
+                .map(|b| Left::File(b.into())),
+        );
+    }
+    for cut in cut_points(name, now, from) {
         out.push(Left::File(Arc::from(&now[..cut])));
     }
+    out
+}
+
+/// What a disk writes whole or not at all.
+const SECTOR: usize = 512;
+
+/// What a crash could leave of a WAL segment whose bytes from `shared` on
+/// were written over since its last fsync: with the old bytes past each point
+/// a prefix could end, with one sector lost and the rest there, and with
+/// sectors lost at random. Each at the length it was and, if it's been cut
+/// short since, at the length it is.
+///
+/// The bytes written over are those it had at its last fsync, or if it ends
+/// in unused zeros now, those too: they reached the file before the records
+/// that went over them, and may have reached the disk without them.
+fn overwritten(durable: &[u8], now: &[u8], shared: usize) -> Vec<Vec<u8>> {
+    let mut bases = Vec::new();
+    if shared < durable.len() {
+        bases.push(durable.to_vec());
+    }
+    if now.len() > durable.len() && crate::wal::unused_zeros(now).is_some() {
+        let mut filled = durable.to_vec();
+        filled.resize(now.len(), 0);
+        bases.push(filled);
+    }
+    let mut out = Vec::new();
+    for base in bases {
+        let end = base.len().min(now.len());
+        // `base`, with `now`'s bytes where `new` says so.
+        let mix = |new: &dyn Fn(usize) -> bool| -> Vec<u8> {
+            let mut bytes = base.clone();
+            for at in (shared..end).filter(|&at| new(at)) {
+                bytes[at] = now[at];
+            }
+            bytes
+        };
+        let mut mixes: Vec<Vec<u8>> = cut_points("binlog.1", now, shared)
+            .into_iter()
+            .map(|cut| mix(&|at| at < cut))
+            .collect();
+        let changed: BTreeSet<usize> = (shared..end)
+            .filter(|&at| base[at] != now[at])
+            .map(|at| at / SECTOR)
+            .collect();
+        for &lost in &changed {
+            mixes.push(mix(&|at| at / SECTOR != lost));
+        }
+        if changed.len() > 2 {
+            let mut rng = Rng::new((now.len() * 31 + shared) as u64);
+            for _ in 0..4 {
+                let kept: BTreeSet<usize> = changed
+                    .iter()
+                    .copied()
+                    .filter(|_| rng.below(2) == 0)
+                    .collect();
+                mixes.push(mix(&|at| kept.contains(&(at / SECTOR))));
+            }
+        }
+        for bytes in mixes {
+            if now.len() < bytes.len() {
+                out.push(bytes[..now.len()].to_vec());
+            }
+            out.push(bytes);
+        }
+    }
+    let mut seen = BTreeSet::new();
+    out.retain(|bytes| bytes != durable && bytes != now && seen.insert(bytes.clone()));
     out
 }
 
@@ -883,6 +965,59 @@ mod tests {
         let images = all_images(points.last().unwrap());
         assert_eq!(images.len(), 2, "{images:?}");
         assert!(images.contains(&BTreeMap::from([("sub".into(), None), ("sub/f".into(), None)])));
+    }
+
+    #[test]
+    fn a_segment_written_over_keeps_any_of_its_sectors_and_its_length() {
+        let durable = vec![0u8; 4 * SECTOR];
+        let mut now = durable.clone();
+        now[..3 * SECTOR].fill(7); // No header, so cut only where it's synced.
+        let left = contents(
+            Path::new("binlog.000001"),
+            &durable.clone().into(),
+            &now.clone().into(),
+        );
+        let files: Vec<&[u8]> = (left.iter())
+            .map(|l| match l {
+                Left::File(b) => &b[..],
+                _ => panic!("{l:?}"),
+            })
+            .collect();
+        assert_eq!(
+            files.first(),
+            Some(&&durable[..]),
+            "first, only what was synced"
+        );
+        assert_eq!(files.last(), Some(&&now[..]), "last, all that was written");
+        assert!(
+            files.iter().all(|f| f.len() == now.len()),
+            "the file was this long already"
+        );
+        // Sector 0 lost, with the two after it there.
+        let mut hole = now.clone();
+        hole[..SECTOR].fill(0);
+        assert!(files.contains(&&hole[..]));
+
+        // The same bytes in a file that isn't a WAL segment: prefixes only.
+        let left = contents(Path::new("f"), &durable.into(), &now.into());
+        assert_eq!(left.len(), 3, "{}", left.len());
+    }
+
+    #[test]
+    fn a_segment_cut_to_its_records_may_have_its_zeros_still() {
+        let (mut durable, mut now) = (vec![1u8; 10], vec![1u8; 10]);
+        durable.resize(100, 0);
+        now.extend([2; 20]);
+        let left = contents(Path::new("binlog.000001"), &durable.into(), &now.into());
+        let mut whole = vec![1u8; 10];
+        whole.extend([2; 20]);
+        let cut = Left::File(whole.clone().into());
+        whole.resize(100, 0);
+        assert!(
+            left.contains(&Left::File(whole.into())),
+            "the records, and not the cut"
+        );
+        assert_eq!(left.last(), Some(&cut), "both");
     }
 
     #[test]
