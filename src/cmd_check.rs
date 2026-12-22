@@ -25,7 +25,7 @@ use clap::Args;
 use crate::body_store::{TOAST_VERSION, TOAST_VERSION_NO_HEADER_CRC};
 use crate::outln;
 use crate::server::{CheckConfig, StartupCheck};
-use crate::standby;
+use crate::standby::{self, Ask, MirrorFile, Request, State};
 use crate::wal::{
     Damaged, FormatVersions, NewerFormat, WAL_VERSION, WAL_VERSION_MAX, WAL_VERSION_MIN, Wal,
     WalConfig, format_bytes,
@@ -89,10 +89,11 @@ pub struct CheckArgs {
     #[arg(long, env = "TUBER_WAL_SKIP_CORRUPT")]
     pub wal_skip_corrupt: bool,
 
-    /// As for `tuber server`. Without it, a standby's copy is reported as a
-    /// refusal, and the copy of that is promoted anyway, to show the result.
-    // Hidden as the server's is.
-    #[arg(long, env = "TUBER_PROMOTE", hide = true)]
+    /// Say what a start would do once `tuber promote` has asked it to serve
+    /// from a standby's copy. Without it, one is reported as a refusal, and the
+    /// copy of that is promoted anyway, to show the result.
+    // Hidden as `tuber promote` is.
+    #[arg(long, hide = true)]
     pub promote: bool,
 
     /// As for `tuber server`: the WAL version the start writes, which an
@@ -141,11 +142,7 @@ pub async fn run(args: CheckArgs) -> i32 {
     // running: remove the copy here, then die of the signal, as a shell
     // running this in a script expects.
     remove_copy();
-    unsafe {
-        libc::signal(signo, libc::SIG_DFL);
-        libc::raise(signo);
-    }
-    128 + signo
+    crate::server::die_of(signo)
 }
 
 async fn check_and_report(args: CheckArgs) -> i32 {
@@ -240,12 +237,32 @@ fn check(args: &CheckArgs, report: &mut Report) -> Result<i32, String> {
     let in_source =
         |text: &str| text.replace(&copy.0.display().to_string(), &source.display().to_string());
 
-    // A standby's copy, which a start refuses without --promote. With it,
-    // the start first makes the directory what the copy's list says, so only
-    // the segments that leaves count below.
+    // A directory that isn't a primary's, which a start refuses until it's
+    // asked to promote it. Then it first makes a standby's copy what the copy's
+    // list says, so only the segments that leaves count below.
     let is_standbys = standby::is_standbys(&copy.0).map_err(|e| e.to_string())?;
-    if is_standbys && let Err(e) = standby::settle_as_promoted(&copy.0, args.wal_skip_corrupt) {
-        return stopped(report, &e, &in_source);
+    let mut wal_skip_corrupt = args.wal_skip_corrupt;
+    let mut promoted = None;
+    if is_standbys {
+        let asked = Request::pending(&copy.0).map_err(|e| e.to_string())?;
+        let asked = asked.map(|r| r.ask);
+        wal_skip_corrupt |= asked == Some(Ask::Promote { skip_corrupt: true });
+        if let Err(e) = standby::settle_as_promoted(&copy.0, wal_skip_corrupt) {
+            return stopped(report, &e, &in_source);
+        }
+        let state = MirrorFile::read(&copy.0).map_err(|e| e.to_string())?.state;
+        let (why, does) = match state {
+            State::Following(_) => ("it's a standby's copy", "promoting a standby's copy"),
+            State::Promoting { .. } => ("", "finishing a promotion"),
+            State::Replaced { .. } => (
+                "another server has replaced it",
+                "going back to a server that was replaced",
+            ),
+        };
+        let given = args.promote
+            || matches!(asked, Some(Ask::Promote { .. }))
+            || matches!(state, State::Promoting { .. });
+        promoted = Some((why, does, given));
     }
 
     // The format gate, first, as a start has it: a refusal only without
@@ -279,8 +296,8 @@ fn check(args: &CheckArgs, report: &mut Report) -> Result<i32, String> {
         max_job_size: args.max_job_size,
         max_job_bytes,
         migrate_wal: args.migrate_wal || needs_migrate.is_some(),
-        wal_skip_corrupt: args.wal_skip_corrupt,
-        promote: args.promote || is_standbys,
+        wal_skip_corrupt,
+        promote: is_standbys,
         wal_format,
     });
     let check = match outcome {
@@ -301,13 +318,8 @@ fn check(args: &CheckArgs, report: &mut Report) -> Result<i32, String> {
             args.migrate_wal,
         ));
     }
-    if is_standbys {
-        takes.push((
-            "--promote",
-            "it's a standby's copy".to_string(),
-            "promoting a standby's copy".to_string(),
-            args.promote,
-        ));
+    if let Some((why, does, given)) = promoted {
+        takes.push(("tuber promote", why.into(), does.into(), given));
     }
     let needs: Vec<String> = (takes.iter().filter(|(.., given)| !given))
         .map(|(flag, why, ..)| format!("{flag} ({why})"))

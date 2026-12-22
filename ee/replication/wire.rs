@@ -21,9 +21,10 @@ use std::io;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tuber::mirror::{Durable, Manifest, Store};
+use tuber::standby::DirId;
 
 /// The version of all this. Each end refuses another.
-pub const LINK_VERSION: u32 = 1;
+pub const LINK_VERSION: u32 = 2;
 
 /// The most of a segment that goes in one frame. Small enough that a frame a
 /// second gets through a slow link, so its other end knows it's alive.
@@ -45,7 +46,8 @@ pub enum Frame {
     /// The standby's first.
     Hello(Hello),
     /// The primary has checked what the standby holds, and will send the rest.
-    Welcome,
+    /// With its directory's id, for one that has none yet.
+    Welcome(DirId),
     /// It won't. `resync` is whether copying everything again would do.
     Refused { resync: bool, why: String },
     /// `bytes` of a segment, from `offset`: where the standby's copy of it
@@ -75,6 +77,8 @@ pub struct Hello {
     pub toast_version: u32,
     /// Of what's in its directory, even if that's to be emptied.
     pub generation: u32,
+    /// Its directory's id, unless it's one that has never had a primary.
+    pub id: Option<DirId>,
     pub segments: Vec<HeldSegment>,
 }
 
@@ -116,7 +120,7 @@ where
 fn encode(frame: &Frame) -> Vec<u8> {
     let kind = match frame {
         Frame::Hello(_) => HELLO,
-        Frame::Welcome => WELCOME,
+        Frame::Welcome(_) => WELCOME,
         Frame::Refused { .. } => REFUSED,
         Frame::Data { .. } => DATA,
         Frame::Manifest(_) => MANIFEST,
@@ -133,6 +137,8 @@ fn encode(frame: &Frame) -> Vec<u8> {
             put32(&mut out, hello.wal_version);
             put32(&mut out, hello.toast_version);
             put32(&mut out, hello.generation);
+            // Random, so never all zeros.
+            out.extend_from_slice(&hello.id.map_or([0; 16], |id| id.0));
             for s in &hello.segments {
                 out.push(store_byte(s.store));
                 put64(&mut out, s.seq);
@@ -140,7 +146,7 @@ fn encode(frame: &Frame) -> Vec<u8> {
                 put32(&mut out, s.tail_crc);
             }
         }
-        Frame::Welcome => {}
+        Frame::Welcome(id) => out.extend_from_slice(&id.0),
         Frame::Refused { resync, why } => {
             out.push(*resync as u8);
             out.extend_from_slice(why.as_bytes());
@@ -217,6 +223,7 @@ fn decode(kind: u8, mut payload: Vec<u8>) -> Option<Frame> {
             hello.wal_version = rest.u32()?;
             hello.toast_version = rest.u32()?;
             hello.generation = rest.u32()?;
+            hello.id = Some(rest.id()?).filter(|id| id.0 != [0; 16]);
             while !rest.0.is_empty() {
                 hello.segments.push(HeldSegment {
                     store: rest.store()?,
@@ -227,7 +234,7 @@ fn decode(kind: u8, mut payload: Vec<u8>) -> Option<Frame> {
             }
             Frame::Hello(hello)
         }
-        WELCOME => Frame::Welcome,
+        WELCOME => Frame::Welcome(rest.id()?),
         REFUSED => {
             let resync = rest.u8()? != 0;
             let why = String::from_utf8_lossy(std::mem::take(&mut rest.0)).into_owned();
@@ -296,6 +303,10 @@ impl Rest<'_> {
         self.take().map(u64::from_le_bytes)
     }
 
+    fn id(&mut self) -> Option<DirId> {
+        self.take().map(DirId)
+    }
+
     fn store(&mut self) -> Option<Store> {
         match self.u8()? {
             0 => Some(Store::Wal),
@@ -317,6 +328,7 @@ mod tests {
                 wal_version: 11,
                 toast_version: 2,
                 generation: 3,
+                id: Some(DirId([7; 16])),
                 segments: vec![
                     HeldSegment {
                         store: Store::Wal,
@@ -332,7 +344,11 @@ mod tests {
                     },
                 ],
             }),
-            Frame::Welcome,
+            Frame::Hello(Hello {
+                link: LINK_VERSION,
+                ..Hello::default()
+            }),
+            Frame::Welcome(DirId([7; 16])),
             Frame::Refused {
                 resync: true,
                 why: "WAL segment 7 isn't this primary’s".into(),

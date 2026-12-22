@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 pub use self::losses::{
     DEFAULT_LOSS_DELAY_SECS, DEFAULT_MAX_LOSSES, LossPolicy, MAX_LOSS_DELAY_SECS,
@@ -5427,6 +5427,8 @@ struct StateConfig<'a> {
     sync_interval: Duration,
     migrate_wal: bool,
     wal_skip_corrupt: bool,
+    /// Make a directory that isn't a primary's one, though nobody has asked by
+    /// a `request` in it: for `tuber check`, which works on a copy.
     promote: bool,
     /// The WAL version to write (`--wal-format`).
     wal_format: u32,
@@ -5620,11 +5622,14 @@ fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
         // a newer tuber wrote (`wal::NewerFormat`): a rollback mustn't take
         // it for damage.
         //
-        // Before that, a standby's copy is refused, or with --promote made
-        // what its `mirror` file says it is.
+        // Before that, a directory that isn't a primary's is refused, or if
+        // it's to be promoted made what its `mirror` file says it is.
         let lock = crate::wal::DirLock::take(dir)?;
         let mut promotion =
             crate::standby::Promotion::begin(dir, promote, wal_skip_corrupt, &lock)?;
+        let wal_skip_corrupt = promotion
+            .as_ref()
+            .map_or(wal_skip_corrupt, |p| p.skip_corrupt);
         let mut wal = Wal::open_locked(
             dir,
             crate::wal::WalConfig {
@@ -5678,6 +5683,10 @@ fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
         // the start writes.
         if let Some(promotion) = &mut promotion {
             promotion.starting(wal.generation())?;
+        }
+        // Before anything is published for a standby, which copies it.
+        if let Some(hub) = &mirror {
+            hub.set_id(crate::standby::DirId::of(dir)?);
         }
 
         // Body store sits next to the WAL in `<dir>/toast/`. Open it after
@@ -5902,7 +5911,8 @@ fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
         }
 
         // Only a start that can serve is one that promoted the standby. If
-        // its WAL failed, the next start with --promote tries again.
+        // its WAL failed, the next start tries again. The request that asked
+        // for it stays until the server serves (`serve`).
         if let Some(promotion) = promotion
             && !state.wal_failed
         {
@@ -5936,8 +5946,10 @@ pub const DEFAULT_PORT: u16 = 11300;
 /// hook `cli::run` takes does, or build one with [`Default::default`] and
 /// hand it to [`run`].
 ///
-/// `mirror` has no flag, being a hook and not a knob. Only code can build one
-/// (`ee/`'s replication does), so a command line has nothing to say.
+/// `mirror`, `status` and `stop` have no flags, being hooks and not knobs. Only
+/// code can build them (`ee/`'s replication does), so a command line has nothing
+/// to say. A clone shares them.
+#[derive(Clone)]
 pub struct ServerConfig {
     /// Listen address, or `unix:<path>` for a Unix socket; see
     /// [`DEFAULT_LISTEN_ADDR`].
@@ -5959,10 +5971,6 @@ pub struct ServerConfig {
     /// Start past a damaged WAL or TOAST segment, keeping it as
     /// `<segment>.corrupt`, instead of refusing (`--wal-skip-corrupt`).
     pub wal_skip_corrupt: bool,
-    /// Serve from a standby's copy, instead of refusing to start on one
-    /// (`--promote`, [`crate::standby`]). Nothing changes for a directory
-    /// that isn't one.
-    pub promote: bool,
     /// The WAL version to write (`--wal-format`), [`crate::wal::WAL_VERSION`]
     /// by default.
     pub wal_format: u32,
@@ -5991,6 +5999,10 @@ pub struct ServerConfig {
     /// Where a standby's sender gets what it sends ([`crate::mirror`]).
     /// Ignored when `wal_dir` is `None`.
     pub mirror: Option<Arc<crate::mirror::Hub>>,
+    /// Where the server says how it is, for whatever else answers for it.
+    pub status: Arc<Status>,
+    /// The server stops, as on a SIGTERM, once this is `true`.
+    pub stop: Option<watch::Receiver<bool>>,
 }
 
 impl Default for ServerConfig {
@@ -6005,7 +6017,6 @@ impl Default for ServerConfig {
             sync_interval: crate::wal::DEFAULT_SYNC_INTERVAL,
             migrate_wal: false,
             wal_skip_corrupt: false,
-            promote: false,
             wal_format: crate::wal::WAL_VERSION,
             loss_policy: LossPolicy::default(),
             metrics_port: None,
@@ -6017,6 +6028,8 @@ impl Default for ServerConfig {
             conn_idle_timeout: None,
             tcp_keepalive: Some(Duration::from_secs(DEFAULT_TCP_KEEPALIVE_SECS)),
             mirror: None,
+            status: Arc::default(),
+            stop: None,
         }
     }
 }
@@ -6078,10 +6091,11 @@ const LAST_SEND: Duration = Duration::from_secs(5);
 /// so `/status` can say that's what it's doing. The replay holds this thread,
 /// so that takes a runtime with others.
 pub async fn run(config: ServerConfig) -> io::Result<()> {
-    let status = Arc::new(Status::default());
+    let status = Arc::clone(&config.status);
     if let Some(reports) = config.mirror.as_ref().and_then(|hub| hub.reports()) {
         status.report_mirror(reports);
     }
+    status.starting();
     let metrics_addr = open_metrics(&config, &status).await;
     let ServerConfig {
         addr,
@@ -6093,7 +6107,6 @@ pub async fn run(config: ServerConfig) -> io::Result<()> {
         sync_interval,
         migrate_wal,
         wal_skip_corrupt,
-        promote,
         wal_format,
         loss_policy,
         metrics_port: _,
@@ -6105,6 +6118,8 @@ pub async fn run(config: ServerConfig) -> io::Result<()> {
         conn_idle_timeout,
         tcp_keepalive,
         mirror,
+        status: _,
+        stop,
     } = config;
     let on_unix_socket = net::unix_path(&addr).is_some();
     let http_front = http_front_addr(http_port, http_listen.as_deref())?;
@@ -6146,7 +6161,7 @@ pub async fn run(config: ServerConfig) -> io::Result<()> {
         sync_interval,
         migrate_wal,
         wal_skip_corrupt,
-        promote,
+        promote: false,
         wal_format,
         loss_policy,
         name: name.clone(),
@@ -6232,7 +6247,7 @@ pub async fn run(config: ServerConfig) -> io::Result<()> {
         );
     }
 
-    let served = serve(listener, state, max_job_size).await;
+    let served = serve(listener, state, max_job_size, stop).await;
     // So promoting the standby after a clean stop loses nothing.
     if let Some(hub) = mirror
         && !hub.sent_all(LAST_SEND).await
@@ -6284,8 +6299,14 @@ struct HttpFront {
 /// They count toward the same connection ceiling as the queue's.
 async fn serve_http_front(listener: Listener, front: Arc<HttpFront>) {
     let mut last_refuse_warn: Option<std::time::Instant> = None;
+    // They close with the front, as the queue's do (`serve`).
+    let mut conns = tokio::task::JoinSet::new();
     loop {
-        let conn = match listener.accept().await {
+        let accepted = tokio::select! {
+            accepted = listener.accept() => accepted,
+            Some(_) = conns.join_next() => continue,
+        };
+        let conn = match accepted {
             Ok(conn) => conn,
             // Such as being out of file descriptors, which passes. Giving up
             // would leave the front closed for good.
@@ -6315,7 +6336,7 @@ async fn serve_http_front(listener: Listener, front: Arc<HttpFront>) {
             }
         }
         let front = Arc::clone(&front);
-        tokio::spawn(async move {
+        conns.spawn(async move {
             match conn {
                 Conn::Tcp(socket, _) => {
                     let (reader, writer) = socket.into_split();
@@ -6412,7 +6433,7 @@ pub async fn run_with_http_listener(listener: TcpListener, http: TcpListener) ->
         max_job_size: crate::job::JOB_DATA_SIZE_LIMIT_DEFAULT,
     };
     tokio::spawn(serve_http_front(Listener::Tcp(http), Arc::new(front)));
-    serve(listener, state, crate::job::JOB_DATA_SIZE_LIMIT_DEFAULT).await
+    serve(listener, state, crate::job::JOB_DATA_SIZE_LIMIT_DEFAULT, None).await
 }
 
 /// Like [`run_with_listener`] but with explicit memory and storage budgets.
@@ -6436,7 +6457,7 @@ pub async fn run_with_listener_limited(
         name,
         ..Default::default()
     })?;
-    serve(listener, state, max_job_size).await
+    serve(listener, state, max_job_size, None).await
 }
 
 /// Test-only: same as [`run_with_listener`] but with `--sync-interval 0`,
@@ -6457,7 +6478,7 @@ pub async fn run_with_listener_sync_zero(
         migrate_wal: true,
         ..Default::default()
     })?;
-    serve(listener, state, max_job_size).await
+    serve(listener, state, max_job_size, None).await
 }
 
 /// Test-only: run with an explicit connection ceiling, bypassing the
@@ -6473,7 +6494,7 @@ pub async fn run_with_listener_max_connections(
         fd_budget: Arc::new(FdBudget::new(Some(max_connections))),
         ..Default::default()
     })?;
-    serve(listener, state, max_job_size).await
+    serve(listener, state, max_job_size, None).await
 }
 
 /// Test-only: run with idle pruning enabled at `idle_timeout`, which
@@ -6489,7 +6510,7 @@ pub async fn run_with_listener_idle_timeout(
         fd_budget: Arc::new(FdBudget::new(Some(0)).with_idle_timeout(Some(idle_timeout))),
         ..Default::default()
     })?;
-    serve(listener, state, max_job_size).await
+    serve(listener, state, max_job_size, None).await
 }
 
 /// Test-only: run with TCP keepalive at `idle` (`None` = off), which production
@@ -6504,7 +6525,7 @@ pub async fn run_with_listener_tcp_keepalive(
         fd_budget: Arc::new(FdBudget::new(Some(0)).with_tcp_keepalive(idle)),
         ..Default::default()
     })?;
-    serve(listener, state, max_job_size).await
+    serve(listener, state, max_job_size, None).await
 }
 
 /// Maximum number of acks the engine will buffer before forcing a sync.
@@ -6817,11 +6838,34 @@ async fn on_its_own_thread<F: FnOnce() + Send + 'static>(work: F) {
     }
 }
 
-/// Run the engine task and accept loop with a fully-built [`ServerState`].
+/// End the process by `signal`, as it would have if this hadn't been listening
+/// for it.
+pub fn die_of(signal: i32) -> ! {
+    unsafe {
+        libc::signal(signal, libc::SIG_DFL);
+        libc::raise(signal);
+    }
+    std::process::exit(128 + signal)
+}
+
+/// Wait until `stop` is `true`. For ever, without one, or once nobody is left
+/// to say so.
+pub async fn told_to(stop: &mut Option<watch::Receiver<bool>>) {
+    if let Some(stop) = stop
+        && stop.wait_for(|stop| *stop).await.is_ok()
+    {
+        return;
+    }
+    std::future::pending().await
+}
+
+/// Run the engine task and accept loop with a fully-built [`ServerState`],
+/// until a signal, or `stop` ([`ServerConfig::stop`]).
 async fn serve(
     listener: impl Into<Listener>,
     mut state: ServerState,
     max_job_size: u32,
+    mut stop: Option<watch::Receiver<bool>>,
 ) -> io::Result<()> {
     let listener = listener.into();
     // Grabbed before `state` moves into the engine task.
@@ -6830,6 +6874,11 @@ async fn serve(
     state.restart_session_clocks();
     let (engine_tx, mut engine_rx) = mpsc::channel::<EngineMsg>(1024);
     status.serving(&engine_tx);
+    // Not before `/status` says `primary`: whoever asked for a standby to be
+    // promoted waits for this to go.
+    if let Some(wal) = &state.wal {
+        crate::standby::Request::remove(wal.dir())?;
+    }
 
     // TOAST compaction lives in its own task: when a sealed segment's live
     // ratio drops below the threshold, copy its surviving bodies into the
@@ -7052,8 +7101,13 @@ async fn serve(
     // the log in duplicates of the same condition.
     let mut last_accept_warn: Option<std::time::Instant> = None;
 
+    // Closed on return, idle ones too: the process may go on without this
+    // server (`ServerConfig::stop`), and its clients have to find another.
+    let mut conns = tokio::task::JoinSet::new();
+
     loop {
         tokio::select! {
+            Some(_) = conns.join_next() => {}
             result = listener.accept() => {
                 let conn = match result {
                     Ok(conn) => conn,
@@ -7129,7 +7183,7 @@ async fn serve(
                 let tx = engine_tx.clone();
                 let budget = Arc::clone(&fd_budget);
                 let idle_timeout = fd_budget.idle_timeout();
-                tokio::spawn(async move {
+                conns.spawn(async move {
                     match conn {
                         Conn::Tcp(socket, _) => {
                             let (reader, writer) = socket.into_split();
@@ -7156,6 +7210,8 @@ async fn serve(
                 tracing::info!("received SIGTERM, shutting down gracefully");
                 break;
             }
+            // Whoever says so says why.
+            _ = told_to(&mut stop) => break,
         }
     }
 

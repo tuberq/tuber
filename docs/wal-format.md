@@ -22,7 +22,9 @@ side by side:
 ```
 wal-dir/
   lock              # flock — prevents concurrent access
-  mirror            # only in a standby's copy: what it holds (src/standby.rs)
+  mirror            # unless it's a primary's: what a standby's copy holds (src/standby.rs)
+  request           # what tuber promote or resync asked for, until it's done
+  id                # which queue's it is, once it can have a standby
   binlog.000001     # oldest WAL segment
   binlog.000002
   binlog.000003     # current writable WAL segment

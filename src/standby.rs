@@ -1,25 +1,34 @@
-//! A standby's directory (design: `ee/docs/replication.md`): the `mirror` file
-//! that says what it holds, and `--promote`, which makes it a primary's.
+//! What a WAL directory says of the server it's for, when there are two
+//! (design: `ee/docs/replication.md`): a primary, and a standby that copies its
+//! files. Three small files, beside `lock`:
 //!
-//! A standby copies its primary's WAL and TOAST segments. Once it has every
-//! byte a manifest names ([`crate::mirror::Manifest`]), fsynced, it writes
-//! down in `mirror` which segments those are and how long each is ([`Held`]),
-//! and only then removes the ones the manifest leaves out. So wherever it was
-//! stopped, [`settle`] can make the directory exactly what the file says, and
-//! that's one a crash of the primary could have left:
+//! - **`mirror`** ([`MirrorFile`]) is there unless the directory is a primary's.
+//!   It says the directory is a standby's copy, and of what; or that it was a
+//!   primary's until another server replaced it; or that it's being promoted.
+//! - **`request`** ([`Request`]) is what `tuber promote` or `tuber resync` asked
+//!   for, until it's done.
+//! - **`id`** ([`DirId`]) is the same in both servers' directories, and in no
+//!   others.
+//!
+//! **A start on a directory with a `mirror` file is refused** unless `tuber
+//! promote` has asked for it: a server that isn't the primary mustn't hand out
+//! old jobs. Then the start makes it a primary's, and raises the WAL's
+//! generation before anything is answered ([`Promotion`]).
+//!
+//! **A standby's copy.** Once it has every byte a manifest names
+//! ([`crate::mirror::Manifest`]), fsynced, the standby writes down in `mirror`
+//! which segments those are and how long each is ([`Held`]), and only then
+//! removes the ones the manifest leaves out. So wherever it was stopped,
+//! [`settle`] can make the directory exactly what the file says, and that's one
+//! a crash of the primary could have left:
 //!
 //! - stopped before the file was written, what was appended since the last
 //!   manifest is cut off again;
 //! - stopped after, the removals are finished.
 //!
-//! **A start on a directory with a `mirror` file is refused** without
-//! `--promote`: a standby restarted with the wrong flags mustn't hand out old
-//! jobs. With it, the start settles the directory, starts on it as after a
-//! crash, and raises the WAL's generation before anything is answered
-//! ([`Promotion`]).
-//!
-//! The file is text, replaced whole by a rename. Its last line is a CRC32 of
-//! the lines before it, since what it says decides what gets cut:
+//! Each file is text, replaced whole by a rename. Its last line is a CRC32 of
+//! the lines before it, since what it says decides what gets cut, and which
+//! server serves:
 //!
 //! ```text
 //! tuber-mirror 1
@@ -32,7 +41,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use jiff::{SignedDuration, Timestamp};
@@ -50,10 +59,73 @@ pub const CHECK_FOLDER: &str = "mirror-check";
 
 const FIRST_LINE: &str = "tuber-mirror 1";
 
+/// `text`, and a last line with its CRC.
+fn with_crc(text: String) -> String {
+    let crc = crc32fast::hash(text.as_bytes());
+    format!("{text}crc {crc:08x}\n")
+}
+
+/// Replace `dir`'s file `name` with `text` and its CRC, durably.
+fn write_checked(dir: &Path, name: &str, text: String) -> io::Result<()> {
+    let text = with_crc(text);
+    let path = dir.join(name);
+    let tmp = dir.join(format!("{name}.tmp"));
+    let written = File::create(&tmp)
+        .and_then(|mut f| {
+            f.write_all(text.as_bytes())?;
+            fsync_file(&tmp, || f.sync_all())
+        })
+        .and_then(|()| {
+            #[cfg(test)]
+            crate::crash_sim::before("rename", &tmp);
+            fs::rename(&tmp, &path)
+        });
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    #[cfg(test)]
+    crate::crash_sim::renamed(&tmp, &path);
+    fsync_dir(dir)
+}
+
+/// The lines [`write_checked`] was given for a file that now holds `text`, or
+/// what's wrong with it. They have to start with `first`, a name and a version.
+fn checked<'a>(text: &'a [u8], first: &str) -> Result<&'a str, String> {
+    let text = std::str::from_utf8(text).map_err(|_| "it isn't text")?;
+    let (name, _) = first.split_once(' ').expect("a name and a version");
+    // First, so another tuber's format isn't taken for damage.
+    match text.lines().next() {
+        Some(line) if line == first => {}
+        Some(line) if line.split(' ').next() == Some(name) => {
+            return Err(format!("another version of tuber wrote it: {line:?}"));
+        }
+        _ => return Err(format!("it isn't a {name} file")),
+    }
+    let (rest, crc) = (text.strip_suffix('\n'))
+        .and_then(|t| t.rsplit_once("\ncrc "))
+        .ok_or("it ends early")?;
+    let lines = &text[..rest.len() + 1];
+    if u32::from_str_radix(crc, 16) != Ok(crc32fast::hash(lines.as_bytes())) {
+        return Err("its CRC is wrong".into());
+    }
+    Ok(lines)
+}
+
+/// Read `dir`'s file `name`, if it has one.
+fn read_if_there(dir: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
+    match fs::read(dir.join(name)) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// What a directory's `mirror` file says.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MirrorFile {
-    /// The primary it's a copy of, as the standby was given it.
+    /// The other server, as this one was given it: the primary this is a copy
+    /// of, or that replaced it.
     pub from: String,
     pub state: State,
 }
@@ -62,9 +134,12 @@ pub struct MirrorFile {
 pub enum State {
     /// The standby's receiver has the directory.
     Following(Held),
-    /// `--promote` has begun to start on it, which changes it, so it isn't the
-    /// primary's copy any more. Done once the WAL's generation is this.
+    /// A start has begun to make it a primary's, which changes it, so it isn't
+    /// the other's copy any more. Done once the WAL's generation is this.
     Promoting { generation: u32 },
+    /// It was a primary's until another server was found to be of this
+    /// generation, a newer one.
+    Replaced { generation: u32 },
 }
 
 /// The segments a standby holds, oldest first, each to where it's fsynced.
@@ -95,8 +170,8 @@ impl Held {
     }
 }
 
-/// Why a start won't run on a standby's directory. Nothing is lost by it, as
-/// nothing was changed.
+/// Why a start won't run on a directory that isn't a primary's. Nothing is lost
+/// by it, as nothing was changed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refused(pub String);
 
@@ -114,13 +189,39 @@ impl From<Refused> for io::Error {
     }
 }
 
-/// Whether `dir` is a standby's, which is whether it has a `mirror` file,
-/// readable or not.
+/// Whether `dir` isn't a primary's, which is whether it has a `mirror` file,
+/// readable or not: a standby's, or one whose server was replaced.
 pub fn is_standbys(dir: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(dir.join(FILE)) {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
+    }
+}
+
+/// Whose a directory is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Whose {
+    /// Nobody's yet: it has no segments, or isn't there.
+    Nobodys,
+    Primarys,
+    /// Not a primary's, by its `mirror` file.
+    Standbys(MirrorFile),
+}
+
+impl Whose {
+    /// Whose `dir` is. [`Refused`] if it has a `mirror` file that can't be
+    /// read.
+    pub fn is(dir: &Path) -> io::Result<Whose> {
+        if is_standbys(dir)? {
+            return Ok(Whose::Standbys(MirrorFile::read(dir)?));
+        }
+        for store in [Store::Wal, Store::Toast] {
+            if !store.segments(dir)?.is_empty() {
+                return Ok(Whose::Primarys);
+            }
+        }
+        Ok(Whose::Nobodys)
     }
 }
 
@@ -148,25 +249,7 @@ impl MirrorFile {
                 format!("{:?} can't name a primary", self.from),
             ));
         }
-        let path = dir.join(FILE);
-        let tmp = dir.join(format!("{FILE}.tmp"));
-        let written = File::create(&tmp)
-            .and_then(|mut f| {
-                f.write_all(self.to_text().as_bytes())?;
-                fsync_file(&tmp, || f.sync_all())
-            })
-            .and_then(|()| {
-                #[cfg(test)]
-                crate::crash_sim::before("rename", &tmp);
-                fs::rename(&tmp, &path)
-            });
-        if let Err(e) = written {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
-        }
-        #[cfg(test)]
-        crate::crash_sim::renamed(&tmp, &path);
-        fsync_dir(dir)
+        write_checked(dir, FILE, self.to_text())
     }
 
     fn to_text(&self) -> String {
@@ -186,45 +269,30 @@ impl MirrorFile {
             State::Promoting { generation } => {
                 text.push_str(&format!("promoting {generation}\n"));
             }
+            State::Replaced { generation } => {
+                text.push_str(&format!("replaced {generation}\n"));
+            }
         }
-        let crc = crc32fast::hash(text.as_bytes());
-        text.push_str(&format!("crc {crc:08x}\n"));
         text
     }
 
     fn parse(text: &[u8]) -> Result<MirrorFile, String> {
-        let text = std::str::from_utf8(text).map_err(|_| "it isn't text")?;
-        // First, so another tuber's format isn't taken for damage.
-        match text.lines().next() {
-            Some(FIRST_LINE) => {}
-            Some(line) if line.starts_with("tuber-mirror ") => {
-                return Err(format!("another version of tuber wrote it: {line:?}"));
-            }
-            _ => return Err("it isn't a tuber-mirror file".into()),
-        }
-        let (rest, crc) = (text.strip_suffix('\n'))
-            .and_then(|t| t.rsplit_once("\ncrc "))
-            .ok_or("it ends early")?;
-        let body = &text[..rest.len() + 1];
-        if u32::from_str_radix(crc, 16) != Ok(crc32fast::hash(body.as_bytes())) {
-            return Err("its CRC is wrong".into());
-        }
-
-        let mut lines = body.lines().skip(1);
+        let mut lines = checked(text, FIRST_LINE)?.lines().skip(1);
         let from = (lines.next())
             .and_then(|l| l.strip_prefix("from "))
             .ok_or("it names no primary")?
             .to_string();
         let what = lines.next().ok_or("it doesn't say what it holds")?;
         let mut held = Held::default();
-        if let Some(generation) = what.strip_prefix("promoting ") {
+        if let Some((state @ ("promoting" | "replaced"), generation)) = what.split_once(' ') {
             let generation = generation
                 .parse()
                 .map_err(|_| format!("bad line {what:?}"))?;
-            return Ok(MirrorFile {
-                from,
-                state: State::Promoting { generation },
-            });
+            let state = match state {
+                "promoting" => State::Promoting { generation },
+                _ => State::Replaced { generation },
+            };
+            return Ok(MirrorFile { from, state });
         } else if let Some(at) = what.strip_prefix("updated ") {
             held.updated = Some(at.parse().map_err(|_| format!("bad line {what:?}"))?);
         } else if what != "incomplete" {
@@ -254,6 +322,221 @@ impl MirrorFile {
             from,
             state: State::Following(held),
         })
+    }
+
+    /// The generation to raise this directory's WAL to, which is at `now`, to
+    /// make it a primary's: past the other server's, as far as it's known.
+    pub fn promoted_generation(&self, now: u32) -> u32 {
+        match self.state {
+            State::Following(_) => now + 1,
+            State::Promoting { generation } => generation,
+            State::Replaced { generation } => now.max(generation) + 1,
+        }
+    }
+}
+
+/// What the file is called that [`Request`] is kept in.
+pub const REQUEST_FILE: &str = "request";
+
+const REQUEST_FIRST_LINE: &str = "tuber-request 1";
+
+/// What a person asked to be done with a directory that isn't a primary's, by
+/// `tuber promote` or `tuber resync`. In a file, so that it needs no port, and a
+/// crash or a restart doesn't lose it: whoever has the directory does it, or
+/// else the next start on it. The file goes once that's done, or says why it
+/// couldn't be ([`Request::fail`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Request {
+    pub ask: Ask,
+    /// When, which tells one from another.
+    pub at: Timestamp,
+    /// Why it wasn't done. It won't be: it has to be asked again.
+    pub failed: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ask {
+    /// Make it a primary's, and serve from it. With `skip_corrupt`, without
+    /// what a damaged copy lacks, as `--wal-skip-corrupt` has a start do.
+    Promote { skip_corrupt: bool },
+    /// Empty it, and copy everything from the other server.
+    Resync,
+}
+
+impl Request {
+    pub fn new(ask: Ask) -> Request {
+        Request {
+            ask,
+            at: Timestamp::now(),
+            failed: None,
+        }
+    }
+
+    /// `dir`'s, if it has one: done with or not.
+    pub fn read(dir: &Path) -> io::Result<Option<Request>> {
+        let Some(text) = read_if_there(dir, REQUEST_FILE)? else {
+            return Ok(None);
+        };
+        let request = Self::parse(&text).map_err(|why| {
+            let path = dir.join(REQUEST_FILE);
+            let why = format!("{} can't be read ({why}): ask again", path.display());
+            io::Error::new(io::ErrorKind::InvalidData, why)
+        })?;
+        Ok(Some(request))
+    }
+
+    /// What `dir` has been asked for and hasn't got yet. One that can't be read
+    /// is nothing to go by, and an error in the log.
+    pub fn pending(dir: &Path) -> io::Result<Option<Request>> {
+        match Self::read(dir) {
+            Ok(request) => Ok(request.filter(|r| r.failed.is_none())),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                tracing::error!("{e}");
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Leave it in `dir`, durably, in place of any there.
+    pub fn write(&self, dir: &Path) -> io::Result<()> {
+        write_checked(dir, REQUEST_FILE, self.to_text())
+    }
+
+    /// It can't be done: have the file say why, for whoever asked, unless
+    /// something else has been asked for since.
+    pub fn fail(mut self, dir: &Path, why: &str) -> io::Result<()> {
+        if !Self::pending(dir)?.is_some_and(|now| now.at == self.at) {
+            return Ok(());
+        }
+        // In one line.
+        self.failed = Some(why.replace(char::is_control, " "));
+        self.write(dir)
+    }
+
+    /// Whatever `dir` was asked for is done, or doesn't matter any more.
+    pub fn remove(dir: &Path) -> io::Result<()> {
+        let path = dir.join(REQUEST_FILE);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => remove(&path),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn to_text(&self) -> String {
+        let ask = match self.ask {
+            Ask::Promote {
+                skip_corrupt: false,
+            } => "promote",
+            Ask::Promote { skip_corrupt: true } => "promote skip-corrupt",
+            Ask::Resync => "resync",
+        };
+        let mut text = format!("{REQUEST_FIRST_LINE}\n{ask}\nat {}\n", self.at);
+        if let Some(why) = &self.failed {
+            text.push_str(&format!("failed {why}\n"));
+        }
+        text
+    }
+
+    fn parse(text: &[u8]) -> Result<Request, String> {
+        let mut lines = checked(text, REQUEST_FIRST_LINE)?.lines().skip(1);
+        let ask = match lines.next().unwrap_or("") {
+            "promote" => Ask::Promote {
+                skip_corrupt: false,
+            },
+            "promote skip-corrupt" => Ask::Promote { skip_corrupt: true },
+            "resync" => Ask::Resync,
+            other => return Err(format!("bad line {other:?}")),
+        };
+        let at = (lines.next())
+            .and_then(|l| l.strip_prefix("at ")?.parse().ok())
+            .ok_or("it doesn't say when")?;
+        let failed = match lines.next() {
+            None => None,
+            Some(line) => Some(
+                line.strip_prefix("failed ")
+                    .ok_or_else(|| format!("bad line {line:?}"))?
+                    .to_string(),
+            ),
+        };
+        Ok(Request { ask, at, failed })
+    }
+}
+
+/// What the file is called that a directory's [`DirId`] is in.
+pub const ID_FILE: &str = "id";
+
+const ID_FIRST_LINE: &str = "tuber-id 1";
+
+/// Which queue's a directory is: random, made by the first start on it that can
+/// have a standby, and copied to that. So a server can tell its peer from some
+/// other tuber at a mistyped address.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct DirId(pub [u8; 16]);
+
+impl std::fmt::Display for DirId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))
+    }
+}
+
+impl std::fmt::Debug for DirId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DirId({self})")
+    }
+}
+
+impl std::str::FromStr for DirId {
+    type Err = ();
+
+    fn from_str(hex: &str) -> Result<DirId, ()> {
+        if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(());
+        }
+        let id = u128::from_str_radix(hex, 16).map_err(|_| ())?;
+        Ok(DirId(id.to_be_bytes()))
+    }
+}
+
+impl DirId {
+    /// `dir`'s, if it has one.
+    pub fn read(dir: &Path) -> io::Result<Option<DirId>> {
+        let Some(text) = read_if_there(dir, ID_FILE)? else {
+            return Ok(None);
+        };
+        let id = checked(&text, ID_FIRST_LINE).and_then(|lines| {
+            let id = lines.lines().nth(1).and_then(|l| l.strip_prefix("id "));
+            id.and_then(|id| id.parse().ok())
+                .ok_or("it has no id".into())
+        });
+        // Not made anew: its peer would take this for another queue's, and
+        // both would serve.
+        id.map(Some).map_err(|why| {
+            let path = dir.join(ID_FILE);
+            io::Error::other(format!(
+                "{} can't be read ({why}). Copy the other server's, if it has one, or else \
+                 remove it",
+                path.display()
+            ))
+        })
+    }
+
+    /// Give `dir` this one, durably.
+    pub fn write(&self, dir: &Path) -> io::Result<()> {
+        write_checked(dir, ID_FILE, format!("{ID_FIRST_LINE}\nid {self}\n"))
+    }
+
+    /// `dir`'s, made now if it has none.
+    pub(crate) fn of(dir: &Path) -> io::Result<DirId> {
+        if let Some(id) = Self::read(dir)? {
+            return Ok(id);
+        }
+        let mut bytes = [0; 16];
+        File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+        let id = DirId(bytes);
+        id.write(dir)?;
+        Ok(id)
     }
 }
 
@@ -310,9 +593,9 @@ pub fn settle(dir: &Path, held: &Held, skip_corrupt: bool) -> io::Result<Vec<Sta
             n => format!(" (and {} more like it)", n - 1),
         };
         return Err(Damaged(format!(
-            "{} {}{more}. If the primary can still run, make the copy again. If this copy is all \
-             there is, start with --wal-skip-corrupt (env TUBER_WAL_SKIP_CORRUPT) to promote it \
-             without what it lacks",
+            "{} {}{more}. If the primary can still run, copy it all again (tuber resync). If this \
+             copy is all there is, `tuber promote --wal-skip-corrupt` goes on without what it \
+             lacks",
             first.path.display(),
             first.found,
         ))
@@ -375,8 +658,8 @@ pub fn remove(path: &Path) -> io::Result<()> {
     fsync_dir(path.parent().unwrap_or(Path::new(".")))
 }
 
-/// The `mirror` file of `dir`, which is to be promoted. [`Refused`] if its
-/// first copy was never finished.
+/// The `mirror` file of `dir`, which is to be promoted. [`Refused`] if it's a
+/// first copy that was never finished.
 fn read_whole_copy(dir: &Path) -> io::Result<MirrorFile> {
     let file = MirrorFile::read(dir)?;
     if let State::Following(Held { updated: None, .. }) = file.state {
@@ -391,8 +674,8 @@ fn read_whole_copy(dir: &Path) -> io::Result<MirrorFile> {
     Ok(file)
 }
 
-/// Do to `dir`, a standby's, what a start with `--promote` does before it
-/// opens any segment, so `tuber check` sees the ones that start would.
+/// Do to `dir`, which isn't a primary's, what a start that promotes it does
+/// before it opens any segment, so `tuber check` sees the ones that start would.
 pub(crate) fn settle_as_promoted(dir: &Path, skip_corrupt: bool) -> io::Result<()> {
     if let State::Following(held) = read_whole_copy(dir)?.state {
         settle(dir, &held, skip_corrupt)?;
@@ -400,25 +683,31 @@ pub(crate) fn settle_as_promoted(dir: &Path, skip_corrupt: bool) -> io::Result<(
     Ok(())
 }
 
-/// A start with `--promote` on a standby's directory, making it a primary's.
+/// A start that makes a directory a primary's: a standby's copy, or one that
+/// was a primary's until it was replaced.
 ///
 /// The start changes the directory (it cuts torn tails, compacts, writes
 /// records), so from its first write what the standby listed no longer holds.
 /// Before that, the `mirror` file is rewritten to say a promotion is under
 /// way, and to which generation. A crash after that is an ordinary server's,
-/// and a start with `--promote` again finishes the job: it raises the
-/// generation, unless the last one got that far, and removes the file.
+/// and the next start finishes the job without being asked again: it raises the
+/// generation, unless the last one got that far, and removes the file. The
+/// `request` goes last of all, once the server serves.
 pub(crate) struct Promotion {
     dir: PathBuf,
     file: MirrorFile,
+    /// Go on without what a damaged directory lacks. As the start was told, or
+    /// as the request says.
+    pub(crate) skip_corrupt: bool,
     /// What the copy lacked, for the WAL's list of what the start did.
     changes: Vec<StartupChange>,
 }
 
 impl Promotion {
-    /// Begin, if `dir` is a standby's: settle its files, for the start to open.
-    /// [`Refused`] if it is and the start wasn't given `--promote`, or if
-    /// there's no whole copy to promote. `skip_corrupt` as in [`settle`].
+    /// Begin, if `dir` isn't a primary's: settle its files, for the start to
+    /// open. [`Refused`] if nobody asked for that, by `promote` or a `request`
+    /// in the directory, or if there's no whole copy to promote. `skip_corrupt`
+    /// as in [`settle`].
     pub(crate) fn begin(
         dir: &Path,
         promote: bool,
@@ -428,16 +717,37 @@ impl Promotion {
         if !is_standbys(dir)? {
             return Ok(None);
         }
-        if !promote {
+        let asked = Request::pending(dir)?.map(|r| r.ask);
+        let skip_corrupt = skip_corrupt || asked == Some(Ask::Promote { skip_corrupt: true });
+        let promote = promote || matches!(asked, Some(Ask::Promote { .. }));
+        let file = MirrorFile::read(dir);
+        // One that has begun was asked for.
+        let begun = matches!(&file, Ok(f) if matches!(f.state, State::Promoting { .. }));
+        if !promote && !begun {
+            let (why, or) = match file {
+                Ok(MirrorFile {
+                    from,
+                    state: State::Replaced { generation },
+                }) => (
+                    format!(
+                        "was a primary's until {from} replaced it, at generation {generation}, \
+                         which may be serving"
+                    ),
+                    format!("--peer {from} to become its standby"),
+                ),
+                Ok(MirrorFile { from, .. }) => (
+                    format!("is a standby's copy of {from}, which may still be running"),
+                    format!("--peer {from} to go on following it"),
+                ),
+                Err(_) => (
+                    "is a standby's copy, and its primary may still be running".into(),
+                    "--peer and its primary's address to go on following it".into(),
+                ),
+            };
+            let dir = dir.display();
             return Err(Refused(format!(
-                "{} is a standby's copy{}, and its primary may still be running. Once that is \
-                 stopped for good, start with --promote (env TUBER_PROMOTE) to serve from this \
-                 copy instead",
-                dir.display(),
-                match MirrorFile::read(dir) {
-                    Ok(file) => format!(" of {}", file.from),
-                    Err(_) => String::new(),
-                }
+                "{dir} {why}. Start with {or}. Or once that is stopped for good, `tuber promote \
+                 -b {dir}` and start again, to serve from this directory instead"
             ))
             .into());
         }
@@ -446,19 +756,20 @@ impl Promotion {
         match &file.state {
             State::Following(held) => {
                 if let Some(updated) = held.updated {
-                    // A primary with nothing to do sends nothing, so an old
-                    // time isn't always an old copy.
-                    let ago = Timestamp::now().as_second() - updated.as_second();
                     tracing::warn!(
-                        "promoting this standby's copy of {}, last changed at {updated} ({:#} ago)",
+                        "promoting this standby's copy of {}, last changed at {updated} ({} ago)",
                         file.from,
-                        SignedDuration::from_secs(ago.max(0)),
+                        ago(updated),
                     );
                 }
                 changes = settle(dir, held, skip_corrupt)?;
             }
             State::Promoting { .. } => tracing::warn!(
-                "finishing the promotion of this standby's copy of {}, which was cut short",
+                "finishing the promotion that put this server in place of {}, which was cut short",
+                file.from
+            ),
+            State::Replaced { generation } => tracing::warn!(
+                "going back to this server from {}, which replaced it at generation {generation}",
                 file.from
             ),
         }
@@ -472,6 +783,7 @@ impl Promotion {
         Ok(Some(Promotion {
             dir: dir.to_path_buf(),
             file,
+            skip_corrupt,
             changes,
         }))
     }
@@ -484,10 +796,9 @@ impl Promotion {
     /// The start is about to change the directory, whose WAL is at
     /// `generation`.
     pub(crate) fn starting(&mut self, generation: u32) -> io::Result<()> {
-        if let State::Following(_) = self.file.state {
-            self.file.state = State::Promoting {
-                generation: generation + 1,
-            };
+        if !matches!(self.file.state, State::Promoting { .. }) {
+            let generation = self.file.promoted_generation(generation);
+            self.file.state = State::Promoting { generation };
             self.file.write(&self.dir)?;
         }
         Ok(())
@@ -499,12 +810,13 @@ impl Promotion {
         if let State::Promoting { generation } = self.file.state
             && wal.generation() < generation
         {
-            wal.promote()?;
+            wal.promote_to(generation)?;
         }
         Ok(())
     }
 
-    /// The start is done: the directory is a primary's.
+    /// The start is done: the directory is a primary's. The request that asked
+    /// for it is left for the caller to remove.
     pub(crate) fn finish(self) -> io::Result<()> {
         remove(&self.dir.join(FILE))?;
         tracing::warn!(
@@ -513,6 +825,12 @@ impl Promotion {
         );
         Ok(())
     }
+}
+
+/// How long ago `then` was, to the second, as `1h 2m 3s`.
+pub fn ago(then: Timestamp) -> String {
+    let secs = Timestamp::now().as_second() - then.as_second();
+    format!("{:#}", SignedDuration::from_secs(secs.max(0)))
 }
 
 #[cfg(test)]
@@ -576,6 +894,10 @@ mod tests {
                 from: "unix:/run/a socket".into(),
                 state: State::Promoting { generation: 3 },
             },
+            MirrorFile {
+                from: "http://b/tuber".into(),
+                state: State::Replaced { generation: 7 },
+            },
         ];
         for file in files {
             file.write(dir.path()).unwrap();
@@ -588,7 +910,7 @@ mod tests {
 
     #[test]
     fn a_damaged_or_unknown_file_is_refused() {
-        let whole = following(held(&[(12, 4096)], &[(3, 100)])).to_text();
+        let whole = with_crc(following(held(&[(12, 4096)], &[(3, 100)])).to_text());
         assert!(MirrorFile::parse(whole.as_bytes()).is_ok());
         // Any one byte changed, or the end missing.
         for i in 0..whole.len() {
@@ -612,6 +934,84 @@ mod tests {
             let mut file = following(Held::default());
             file.from = from.into();
             assert!(file.write(dir.path()).is_err(), "{from:?}");
+        }
+    }
+
+    #[test]
+    fn a_directory_is_nobodys_a_primarys_or_neither() {
+        let dir = dir_of(&[], &[]);
+        assert_eq!(Whose::is(dir.path()).unwrap(), Whose::Nobodys);
+        // What a server that's never had a job leaves there.
+        DirId::of(dir.path()).unwrap();
+        assert_eq!(Whose::is(dir.path()).unwrap(), Whose::Nobodys);
+        for (wal, toast) in [(&[(1, 12)][..], &[][..]), (&[], &[(0, 16)])] {
+            let dir = dir_of(wal, toast);
+            assert_eq!(Whose::is(dir.path()).unwrap(), Whose::Primarys);
+            let file = following(Held::default());
+            file.write(dir.path()).unwrap();
+            assert_eq!(Whose::is(dir.path()).unwrap(), Whose::Standbys(file));
+            fs::write(dir.path().join(FILE), b"?").unwrap();
+            let e = Whose::is(dir.path()).unwrap_err();
+            assert!(e.get_ref().unwrap().is::<Refused>(), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_request_stays_until_it_is_done_or_says_why_it_was_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let pending = || Request::pending(dir.path()).unwrap();
+        assert_eq!(pending(), None);
+        Request::remove(dir.path()).unwrap();
+        let asks = [
+            Ask::Promote {
+                skip_corrupt: false,
+            },
+            Ask::Promote { skip_corrupt: true },
+            Ask::Resync,
+        ];
+        for ask in asks {
+            let request = Request::new(ask);
+            request.write(dir.path()).unwrap();
+            assert_eq!(pending(), Some(request));
+        }
+
+        // The last. One that it replaced has nobody to be told.
+        let last = pending().unwrap();
+        let before = Request {
+            at: "2026-12-22T21:20:00Z".parse().unwrap(),
+            ..Request::new(Ask::Resync)
+        };
+        before.fail(dir.path(), "too late").unwrap();
+        assert_eq!(pending(), Some(last.clone()));
+        last.clone().fail(dir.path(), "two\nlines").unwrap();
+        assert_eq!(pending(), None);
+        let failed = Request::read(dir.path()).unwrap().unwrap();
+        assert_eq!(failed.at, last.at);
+        assert_eq!(failed.failed.as_deref(), Some("two lines"));
+        Request::remove(dir.path()).unwrap();
+        assert_eq!(Request::read(dir.path()).unwrap(), None);
+
+        // Nothing is done on the word of a damaged one.
+        fs::write(dir.path().join(REQUEST_FILE), b"tuber-request 1\nresync\n").unwrap();
+        assert_eq!(pending(), None);
+        assert!(Request::read(dir.path()).is_err());
+    }
+
+    #[test]
+    fn a_directory_keeps_the_id_it_was_given() {
+        let (one, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        assert_eq!(DirId::read(one.path()).unwrap(), None);
+        let id = DirId::of(one.path()).unwrap();
+        assert_eq!(DirId::of(one.path()).unwrap(), id);
+        assert_eq!(id.to_string().parse(), Ok(id));
+        assert_ne!(DirId::of(other.path()).unwrap(), id);
+        id.write(other.path()).unwrap();
+        assert_eq!(DirId::read(other.path()).unwrap(), Some(id));
+        // Another would have its peer ignore it.
+        fs::write(one.path().join(ID_FILE), b"tuber-id 1\nid ?\n").unwrap();
+        assert!(DirId::of(one.path()).is_err());
+        for not in ["", "+0112233445566778899aabbccddeeff", "00"] {
+            assert_eq!(not.parse::<DirId>(), Err(()), "{not}");
         }
     }
 
@@ -649,7 +1049,7 @@ mod tests {
         let rec = Recorder::start(dir.path());
         let new = held(&[(2, 50)], &[]);
         let (tmp, file) = (dir.path().join("mirror.tmp"), dir.path().join(FILE));
-        fs::write(&tmp, following(new.clone()).to_text()).unwrap();
+        fs::write(&tmp, with_crc(following(new.clone()).to_text())).unwrap();
         fsync_file(&tmp, || Ok(())).unwrap();
         fs::rename(&tmp, &file).unwrap();
         crate::crash_sim::renamed(&tmp, &file);

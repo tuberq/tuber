@@ -1,19 +1,23 @@
-//! Crash tests of `--promote` ([`crate::standby`]). The crash tests' workload
-//! runs on a primary, and gives the directory each of its manifests describes.
-//! A standby holding one of those then applies a later one, and on every
-//! directory a crash of the standby there could leave, a start is tried:
+//! Crash tests of promoting a standby ([`crate::standby`]). The crash tests'
+//! workload runs on a primary, and gives the directory each of its manifests
+//! describes. A standby holding one of those then applies a later one, and on
+//! every directory a crash of the standby there could leave, a start is tried:
 //!
-//! - **Without `--promote`, it's refused.**
-//! - **With it, it finds exactly what one of the two manifests had**: the one
+//! - **Until somebody asks, it's refused.**
+//! - **Asked, it finds exactly what one of the two manifests had**: the one
 //!   the `mirror` file lists, whichever that is. It loses nothing and has
 //!   nothing left to cut.
-//! - **The WAL's generation is raised by one, once**, and the `mirror` file is
-//!   gone, so a restart needs no flag.
-//! - **A crash during that start changes none of this**: until it's done the
-//!   directory takes `--promote`, and the start after finds the same.
+//! - **The WAL's generation is raised by one, once**, and the `mirror` file and
+//!   the request are gone.
+//! - **A crash from the request to its removal changes none of this**: the next
+//!   start finishes what was asked, without being asked again, and finds the
+//!   same.
 //! - **Nor does a process killed, the standby's or that start, and then a power
 //!   cut** after the next start has taken a job: what the killed one hadn't
 //!   fsynced is there for the next to go by, and then may not be.
+//!
+//! So too for a server that was replaced and is gone back to, but its
+//! generation is raised past the other's.
 //!
 //! The later manifest is often not the next one. Then the segments between
 //! were never sent, as after an outage, and partway through the apply the
@@ -33,7 +37,7 @@ use super::*;
 use crate::body_store::{fsync_dir, fsync_file};
 use crate::crash_sim::{CrashPoint, Image, Recorder, Rng, Steps};
 use crate::mirror::{Durable, Store};
-use crate::standby::{Held, MirrorFile, Refused, State, is_standbys};
+use crate::standby::{Ask, Held, MirrorFile, Refused, Request, State, is_standbys};
 use std::fs;
 use std::io::Write;
 
@@ -131,13 +135,35 @@ fn is_refused(started: io::Result<ServerState>) -> bool {
     started.is_err_and(|e| e.get_ref().is_some_and(|e| e.is::<Refused>()))
 }
 
-/// Promote the standby `dir`, which lists what had `expected`, and check what
-/// the start found and left.
-fn promote(dir: &Path, mode: Mode, expected: &View) -> Result<(), String> {
-    if !is_refused(start_on(dir, mode, false)) {
-        return Err("a start without --promote wasn't refused".into());
+/// Whether a start on `dir` as it is gets nowhere.
+pub(crate) fn refuses_to_serve(dir: &Path, mode: Mode) -> bool {
+    is_refused(start_on(dir, mode, false))
+}
+
+/// What `tuber promote` leaves in `dir`.
+fn ask(dir: &Path) {
+    let request = Request::new(Ask::Promote {
+        skip_corrupt: false,
+    });
+    request.write(dir).unwrap();
+}
+
+/// The generation a standby's copy is at once it's promoted: the primaries here
+/// are at 0.
+const NEXT: u32 = 1;
+
+/// Promote `dir`, which isn't a primary's and has what had `expected`, and
+/// check what the start found and left. It isn't asked again, if it was.
+fn promote(dir: &Path, mode: Mode, expected: &View, generation: u32) -> Result<(), String> {
+    let asked = Request::pending(dir).unwrap().is_some();
+    let state = MirrorFile::read(dir).unwrap().state;
+    if !asked && !matches!(state, State::Promoting { .. }) {
+        if !refuses_to_serve(dir, mode) {
+            return Err("a start nobody asked to promote it wasn't refused".into());
+        }
+        ask(dir);
     }
-    let s = start_on(dir, mode, true).map_err(|e| format!("the start was refused: {e}"))?;
+    let s = start_on(dir, mode, false).map_err(|e| format!("the start was refused: {e}"))?;
     let got = view(&s);
     if got != *expected {
         return Err(format!(
@@ -149,18 +175,26 @@ fn promote(dir: &Path, mode: Mode, expected: &View) -> Result<(), String> {
         return Err("a job was missing its body".into());
     }
     drop(s);
-    serves_as_promoted(dir, mode, expected)
+    serves_as_promoted(dir, mode, expected, generation)
 }
 
-/// Check `dir` is a primary's, promoted once.
-fn serves_as_promoted(dir: &Path, mode: Mode, expected: &View) -> Result<(), String> {
+/// Check `dir` is a primary's, promoted once, to `generation`.
+fn serves_as_promoted(
+    dir: &Path,
+    mode: Mode,
+    expected: &View,
+    generation: u32,
+) -> Result<(), String> {
     if is_standbys(dir).unwrap() {
         return Err("the `mirror` file is still there".into());
     }
     let s = start_on(dir, mode, false).map_err(|e| format!("the restart was refused: {e}"))?;
-    let generation = s.wal.as_ref().unwrap().generation();
-    if generation != 1 {
-        return Err(format!("its WAL is at generation {generation}"));
+    if Request::read(dir).unwrap().is_some() {
+        return Err("the request is still there".into());
+    }
+    let is_at = s.wal.as_ref().unwrap().generation();
+    if is_at != generation {
+        return Err(format!("its WAL is at generation {is_at}"));
     }
     if view(&s) != *expected {
         return Err(format!(
@@ -171,19 +205,22 @@ fn serves_as_promoted(dir: &Path, mode: Mode, expected: &View) -> Result<(), Str
     Ok(())
 }
 
-/// Crash while the standby `dir` is promoted, at each of its points, and
-/// promote what that leaves. Returns how many that was, and the points.
+/// Crash while `dir`, which holds `image`, is promoted, from the request on, at
+/// each of its points, and go on from what that leaves. Returns how many that
+/// was, and the points.
 fn crash_promoting(
     image: &Image,
     mode: Mode,
     expected: &View,
+    generation: u32,
     max: usize,
     rng: &mut Rng,
 ) -> (usize, Vec<CrashPoint>) {
     let dir = tempfile::tempdir().unwrap();
     image.write_to(dir.path());
     let rec = Recorder::start(dir.path());
-    drop(start_on(dir.path(), mode, true).unwrap());
+    ask(dir.path());
+    drop(start_on(dir.path(), mode, false).unwrap());
     rec.point("the end of the start");
     let mut tried = 0;
     let points = rec.finish();
@@ -193,8 +230,8 @@ fn crash_promoting(
             let dir = tempfile::tempdir().unwrap();
             image.write_to(dir.path());
             let checked = match is_standbys(dir.path()).unwrap() {
-                true => promote(dir.path(), mode, expected),
-                false => serves_as_promoted(dir.path(), mode, expected),
+                true => promote(dir.path(), mode, expected, generation),
+                false => serves_as_promoted(dir.path(), mode, expected, generation),
             };
             checked.unwrap_or_else(|e| {
                 panic!(
@@ -222,18 +259,20 @@ fn kill_then_crash(
     let lists = |dir: &Path| match is_standbys(dir).unwrap() {
         true => match MirrorFile::read(dir).unwrap().state {
             State::Following(held) => Some(held),
-            State::Promoting { .. } => None,
+            State::Promoting { .. } | State::Replaced { .. } => None,
         },
         false => None,
     };
     let dir = tempfile::tempdir().unwrap();
     let rec = Recorder::after_kill(dir.path(), point);
-    let promote_it = is_standbys(dir.path()).unwrap();
+    if is_standbys(dir.path()).unwrap() && Request::pending(dir.path()).unwrap().is_none() {
+        ask(dir.path());
+    }
     let before = expected(lists(dir.path()).as_ref());
     let failed = |e: String| -> ! {
         panic!("killed at {:?}, then started again: {e}", point.what);
     };
-    let mut s = start_on(dir.path(), mode, promote_it).unwrap_or_else(|e| failed(e.to_string()));
+    let mut s = start_on(dir.path(), mode, false).unwrap_or_else(|e| failed(e.to_string()));
     if view(&s) != before {
         failed(format!(
             "it found something else:\n{}",
@@ -265,8 +304,8 @@ fn kill_then_crash(
                 None => before.clone(),
             };
             let check = |found: &View| match standbys {
-                true => promote(dir.path(), mode, found),
-                false => serves_as_promoted(dir.path(), mode, found),
+                true => promote(dir.path(), mode, found, NEXT),
+                false => serves_as_promoted(dir.path(), mode, found, NEXT),
             };
             // Which of the two is there, so a start doesn't have to be tried
             // twice on one directory.
@@ -378,14 +417,15 @@ pub(crate) fn promotion_test(mode: Mode, apply: Apply) {
                     panic!("an apply doesn't promote");
                 };
                 let checked = if same(&lists, &b.held) {
-                    promote(dir.path(), mode, &b.view)
+                    promote(dir.path(), mode, &b.view, NEXT)
                 } else if let Some(a) = &a {
                     assert!(same(&lists, &a.held), "{lists:?}");
                     taken_back += 1;
-                    promote(dir.path(), mode, &a.view)
+                    promote(dir.path(), mode, &a.view, NEXT)
                 } else {
                     first_copies += 1;
-                    match is_refused(start_on(dir.path(), mode, true)) {
+                    ask(dir.path());
+                    match refuses_to_serve(dir.path(), mode) {
                         true => Ok(()),
                         false => Err("part of a first copy was promoted".into()),
                     }
@@ -410,7 +450,7 @@ pub(crate) fn promotion_test(mode: Mode, apply: Apply) {
         let mut promoting = Vec::new();
         for k in [1, 2, 3] {
             let (image, expected) = &to_crash_again[(to_crash_again.len() - 1) * k / 3];
-            let (tried, points) = crash_promoting(image, mode, expected, 3, &mut rng);
+            let (tried, points) = crash_promoting(image, mode, expected, NEXT, 3, &mut rng);
             crashed_again += tried;
             promoting.push((points, *expected));
         }
@@ -455,6 +495,31 @@ fn a_standby_can_be_promoted_wherever_it_stopped_in_relaxed_mode() {
     promotion_test(Mode::RELAXED.writing(OTHER_FORMAT), apply);
 }
 
+/// An old primary gone back to, after its standby had been promoted. That one
+/// has to find itself replaced, so this one's generation goes past it.
+#[test]
+fn a_replaced_server_can_be_gone_back_to_wherever_that_stopped() {
+    let mode = Mode::STRICT;
+    let mut rng = Rng::new(env("TUBER_CRASH_SEED", 14));
+    let _fast = crate::crash_sim::skip_fsyncs();
+    let manifests = manifests(mode, &mut rng);
+    let mut tried = 0;
+    for _ in 0..3 {
+        let had = Copied::of(&manifests[rng.below(manifests.len())], mode);
+        let replaced = MirrorFile {
+            from: PRIMARY.into(),
+            state: State::Replaced { generation: 4 },
+        };
+        replaced.write(had.dir.path()).unwrap();
+        assert!(refuses_to_serve(had.dir.path(), mode));
+        let rec = Recorder::start(had.dir.path());
+        rec.point("replaced");
+        let image = &rec.finish()[0].images(1, &mut rng)[0];
+        tried += crash_promoting(image, mode, &had.view, 5, 6, &mut rng).0;
+    }
+    eprintln!("going back to a replaced server: {tried} images of a crash");
+}
+
 /// A start that's refused before it writes leaves a standby's copy as it was,
 /// so its receiver can go on with it.
 #[test]
@@ -475,7 +540,8 @@ fn a_promotion_refused_at_the_gate_leaves_the_copy_a_standbys() {
     });
     file.write(dir.path()).unwrap();
 
-    let err = start_on(dir.path(), Mode::STRICT, true)
+    ask(dir.path());
+    let err = start_on(dir.path(), Mode::STRICT, false)
         .err()
         .unwrap()
         .to_string();

@@ -152,6 +152,26 @@ pub fn http_addr_at(addr: &str, default_path: &str) -> Option<io::Result<HttpAdd
     }))
 }
 
+/// Where `path` is on the `--replication-listen` address of the server that
+/// `peer` names (`--peer`): `host:port`, or `http://host[:port][/base]` for a
+/// proxy that has it under a path.
+pub fn peer_addr(peer: &str, path: &str) -> io::Result<HttpAddr> {
+    let expected = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected host:port, or an http:// address",
+        )
+    };
+    let url = match peer.contains("://") {
+        true => peer.to_string(),
+        false if unix_path(peer).is_none() && peer.contains(':') => format!("http://{peer}"),
+        false => return Err(expected()),
+    };
+    let mut addr = http_addr_at(&url, "").unwrap_or_else(|| Err(expected()))?;
+    addr.path = format!("{}{path}", addr.path.trim_end_matches('/'));
+    Ok(addr)
+}
+
 /// What the server accepts connections on.
 pub enum Listener {
     Tcp(TcpListener),
