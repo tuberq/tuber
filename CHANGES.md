@@ -20,6 +20,8 @@
 
 **`/status` answers `stopping` until the server exits.** The last sync of the WAL held the thread it ran on, and since 0.35.0 a server has only one unless `--threads` says more. So a request during that sync waited for it, and could be cut off by the exit: to a monitor, a clean stop looked like a crash. The sync now has a thread of its own. What it writes hasn't changed, and no job was at risk. [More](README.md#readiness--health-checks).
 
+**`tuber work` says so when the server buries a job it tried to release.** A worker told to stop partway through a job releases it for another. beanstalkd, though not tuber, buries the job instead if it has no memory to queue it, and `tuber work` logged "released job 7 (BURIED)". It now says the job won't run again until it's kicked. Nor does it say "released" of a job that was no longer the worker's to release.
+
 ## v0.35.0
 
 **Upgrading from 0.34.1: a busy server may want `--threads`.** The server now runs on one thread unless `--threads` says more, where it ran one per core. In tests on a 4-core VM, one thread took about 20,000 jobs a second, each put, reserved and deleted. A server whose `threads-busy-percent` stays over 70 wants `--threads 2`. The WAL and TOAST formats are unchanged, and going back to 0.34.1 loses nothing but the new fields below. 0.34.1 refuses a flag it doesn't know, so to keep the way back open, set `TUBER_THREADS` rather than `--threads`.
