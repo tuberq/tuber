@@ -8469,6 +8469,68 @@ fn stats_group_names_its_buried_jobs() {
     assert_eq!(stuck(&mut s), "0");
 }
 
+/// A restart puts a held `aft:` job back on its group's waiting list before
+/// it serves anyone, so the stats don't miss it. Nothing here ticks: a
+/// server's first tick can come after its first command.
+#[test]
+fn an_aft_job_is_counted_as_held_from_the_start_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = reopen(dir.path());
+    let c = register(&mut s);
+    let member = put_new(&mut s, c, "put 0 0 60 1 grp:g");
+    let held = put_new(&mut s, c, "put 0 0 60 1 aft:g");
+    let delayed = put_new(&mut s, c, "put 0 600 60 1 aft:g");
+    bury(&mut s, c, member);
+    let before = ask(&mut s, c, "stats");
+    drop(s);
+
+    let mut s = reopen(dir.path());
+    let c = register(&mut s);
+    let after = ask(&mut s, c, "stats");
+    for (name, want) in [
+        ("current-groups-stuck", "1"),
+        ("current-jobs-held", "1"),
+        // The one still in its delay, which looks at its group after that.
+        ("current-jobs-delayed", "1"),
+    ] {
+        assert_eq!(field(&before, name), want, "{name} before");
+        assert_eq!(field(&after, name), want, "{name} after");
+    }
+    let group = ask(&mut s, c, "stats-group g");
+    assert_eq!(field(&group, "waiting-jobs"), "1");
+
+    // Its group still lets it go, and only it.
+    assert_eq!(say(&mut s, c, &format!("delete {member}")), Response::Deleted);
+    assert_eq!(s.jobs[&held].state, JobState::Ready);
+    assert_eq!(s.jobs[&delayed].state, JobState::Delayed);
+    assert_eq!(field(&ask(&mut s, c, "stats"), "current-jobs-held"), "0");
+}
+
+/// An `aft:` job whose group finished before the restart, with its release
+/// not written, isn't held: the first tick releases it, and writes that.
+#[test]
+fn an_aft_job_whose_group_is_done_is_released_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = reopen(dir.path());
+    let c = register(&mut s);
+    // Due by the restart, and with no tick to have looked at its group.
+    let id = put_new(&mut s, c, "put 0 1 60 1 aft:g");
+    drop(s);
+    std::thread::sleep(Duration::from_millis(1100));
+
+    let mut s = reopen(dir.path());
+    assert_eq!(s.tubes["default"].stat.held_ct, 0);
+    s.tick();
+    assert_eq!(s.jobs[&id].state, JobState::Ready);
+
+    // Written, so a job that joins the group since doesn't hold it again.
+    let c = register(&mut s);
+    put_new(&mut s, c, "put 0 0 60 1 grp:g");
+    drop(s);
+    let s = reopen(dir.path());
+    assert_eq!(s.jobs[&id].state, JobState::Ready);
+}
+
 /// A group with more buried members than `buried-jobs` holds names the
 /// ones buried first, and `buried` counts them all.
 #[test]
