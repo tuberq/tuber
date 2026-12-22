@@ -27,8 +27,7 @@ Other key types are refused. There are three kinds:
 | **Client** | each client, its own | the server, against `clients.txt` |
 
 - **A standby holds no service key.** It serves no clients until promoted,
-  so the deploy that swaps `--follow` for `--promote` also mounts the
-  service key. A lost standby then costs one line in `peers.txt`.
+  so promoting it has to mount the service key too. A lost standby then costs one line in `peers.txt`.
 - **A certificate only carries the key.** Every TLS stack can send a
   self-signed certificate, and once the key is pinned nothing else in it
   counts. tuber makes its certificate in memory from the key at startup, so
@@ -60,7 +59,7 @@ tuber server -b /data -l unix:/run/tuber/tuber.sock \
 A standby:
 
 ```
-tuber server -b /data --follow tls://primary:11310 \
+tuber server -b /data --peer tls://primary:11310 \
              --tls-key /run/secrets/standby-b.key --server-id 5b02...9d
 ```
 

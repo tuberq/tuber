@@ -13,6 +13,7 @@ use tokio::io::BufReader;
 
 use crate::net::{self, HttpAddr};
 use crate::server::{DEFAULT_LISTEN_ADDR, metrics_host};
+use crate::standby::DirId;
 
 const PATH: &str = "/status";
 /// How long to wait for an answer, which can take a second from a server whose
@@ -25,9 +26,9 @@ const TIMEOUT: Duration = Duration::from_secs(3);
 pub async fn run(addr: Option<&str>) -> i32 {
     let asked = async {
         let addr = resolve(addr, |var| std::env::var(var).ok())?;
-        let (json, state) = ask(&addr).await?;
-        crate::cli_output::out(format_args!("{json}"))?;
-        Ok::<_, io::Error>(is_well(&state))
+        let answer = ask(&addr).await?;
+        crate::cli_output::out(format_args!("{}", answer.json))?;
+        Ok::<_, io::Error>(is_well(&answer.state))
     };
     match asked.await {
         Ok(true) => 0,
@@ -42,13 +43,27 @@ pub async fn run(addr: Option<&str>) -> i32 {
 /// Whether a server in `state` is doing what it's there for. One that's
 /// draining is, though it takes no new jobs: it was told to, its workers need
 /// it, and a restart would end the drain. `/status` answers 503 for that and
-/// for a standby, as neither is where to send a client.
+/// for a standby, as neither is where to send a client. One that's `replaced`,
+/// or `waiting` for a primary to copy, needs somebody to do something.
 fn is_well(state: &str) -> bool {
     matches!(state, "primary" | "standby" | "draining")
 }
 
-/// What `/status` at `addr` says, and the state in it.
-async fn ask(addr: &HttpAddr) -> io::Result<(String, String)> {
+/// What a server's `/status` says.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Answer {
+    /// All of it, as it came.
+    pub json: String,
+    pub state: String,
+    /// Its WAL's generation. Not there without `-b`, or if it has none yet.
+    pub generation: Option<u32>,
+    /// Its directory's id, if it can have a standby.
+    pub id: Option<DirId>,
+}
+
+/// What `/status` at `addr` says. An error if nothing answers in [`TIMEOUT`], or
+/// something that isn't tuber does.
+pub async fn ask(addr: &HttpAddr) -> io::Result<Answer> {
     let asking = async {
         let (reader, mut writer) = addr.connect().await?.into_split();
         let mut reader = BufReader::new(reader);
@@ -61,27 +76,73 @@ async fn ask(addr: &HttpAddr) -> io::Result<(String, String)> {
         let why = format!("{} didn't answer in {secs} seconds", url(addr));
         io::Error::new(io::ErrorKind::TimedOut, why)
     })??;
-    match state(&body) {
-        Some(state) => {
-            let state = state.to_string();
-            Ok((body, state))
-        }
-        None => Err(io::Error::other(format!(
+    Answer::read(&body).ok_or_else(|| {
+        io::Error::other(format!(
             "{} answered {status}, and not as tuber's /status does",
             url(addr)
-        ))),
-    }
+        ))
+    })
 }
 
 fn url(addr: &HttpAddr) -> String {
     format!("http://{}{}", addr.host, addr.path)
 }
 
-/// The state in `/status`'s answer, which always starts with it
-/// (`server::Report`).
-fn state(json: &str) -> Option<&str> {
-    let (state, _) = json.strip_prefix(r#"{"state":""#)?.split_once('"')?;
-    Some(state)
+impl Answer {
+    /// `None` if it isn't one tuber's `/status` gives (`server::Report`), which
+    /// always starts with the state.
+    fn read(json: &str) -> Option<Answer> {
+        let mut answer = Answer {
+            json: json.to_string(),
+            ..Answer::default()
+        };
+        for (i, (key, value)) in members(json)?.into_iter().enumerate() {
+            let text = value.strip_prefix('"').and_then(|v| v.strip_suffix('"'));
+            match (i, key) {
+                (0, "state") => answer.state = text?.to_string(),
+                (0, _) => return None,
+                (_, "generation") => answer.generation = value.parse().ok(),
+                (_, "id") => answer.id = text.and_then(|id| id.parse().ok()),
+                _ => {}
+            }
+        }
+        (!answer.state.is_empty()).then_some(answer)
+    }
+
+    /// Whether the server `peer`, which gave this answer, leaves another free to
+    /// be promoted: not while it's there, unless its directory is empty and it's
+    /// waiting for a primary itself. Whatever else it says it is, it could be
+    /// serving in a moment. If it doesn't, why.
+    pub fn lets_another_be_promoted(&self, peer: &str) -> Result<(), String> {
+        match self.state.as_str() {
+            "waiting" => Ok(()),
+            state => Err(format!(
+                "{peer} still answers, and says it's `{state}`: stop it first, and keep it \
+                 stopped"
+            )),
+        }
+    }
+}
+
+/// The keys of a JSON object as tuber writes one, and their values, each as it's
+/// written there: what's inside another object, or a string, is passed over.
+fn members(json: &str) -> Option<Vec<(&str, &str)>> {
+    let inside = json.trim().strip_prefix('{')?.strip_suffix('}')?;
+    let (mut depth, mut in_string, mut escaped) = (0, false, false);
+    let parts = inside.split(|c| {
+        match (in_string, c) {
+            (true, _) if escaped => escaped = false,
+            (true, '\\') => escaped = true,
+            (_, '"') => in_string = !in_string,
+            (false, '{' | '[') => depth += 1,
+            (false, '}' | ']') => depth -= 1,
+            (false, ',') => return depth == 0,
+            _ => {}
+        }
+        false
+    });
+    // No key of tuber's holds a quote.
+    (parts.map(|part| part.strip_prefix('"')?.split_once("\":"))).collect()
 }
 
 /// Where to ask: `flag`, or else where the server's own env vars put its
@@ -197,13 +258,40 @@ mod tests {
 
     #[test]
     fn a_standby_and_a_draining_server_are_well() {
-        let well = |json: &str| is_well(state(json).unwrap());
+        let well = |json: &str| is_well(&Answer::read(json).unwrap().state);
         assert!(well(r#"{"state":"primary","refused_15m":0}"#));
         assert!(well(r#"{"state":"standby","generation":1}"#));
         assert!(well(r#"{"state":"draining"}"#));
-        for state in ["starting", "stopping", "stuck", "something new"] {
+        for state in [
+            "starting",
+            "stopping",
+            "stuck",
+            "waiting",
+            "replaced",
+            "something new",
+        ] {
             assert!(!well(&format!(r#"{{"state":"{state}"}}"#)), "{state}");
         }
-        assert_eq!(state("404 Not Found\n"), None);
+    }
+
+    /// Only from its own fields: not from another object's, nor out of a string
+    /// that quotes some.
+    #[test]
+    fn an_answer_is_read_for_what_tells_two_servers_apart() {
+        let id = "00112233445566778899aabbccddeeff";
+        let json = format!(
+            r#"{{"state":"standby","generation":7,"id":"{id}","mirror":{{"generation":8,"trouble":"a \"generation\":9, {{ \\","list":[1,2]}}}}"#
+        );
+        let answer = Answer::read(&format!("{json}\n")).unwrap();
+        assert_eq!(answer.state, "standby");
+        assert_eq!(answer.generation, Some(7));
+        assert_eq!(answer.id.unwrap().to_string(), id);
+
+        let nested = r#"{"state":"standby","mirror":{"generation":8,"id":"x"}}"#;
+        let answer = Answer::read(nested).unwrap();
+        assert_eq!((answer.generation, answer.id), (None, None));
+        for other in ["404 Not Found\n", "{}", r#"{"ok":true}"#, r#"{"state":3}"#] {
+            assert_eq!(Answer::read(other), None, "{other}");
+        }
     }
 }

@@ -159,9 +159,9 @@ fn open(dir: &Path, mode: Mode) -> io::Result<ServerState> {
     start_on(dir, mode, false)
 }
 
-/// Start on `dir`, with `--promote` or without.
+/// Start on `dir`. With `promote`, as `tuber check` does, whoever asked.
 pub(super) fn start_on(dir: &Path, mode: Mode, promote: bool) -> io::Result<ServerState> {
-    build_state(StateConfig {
+    let state = build_state(StateConfig {
         max_job_size: 65535,
         max_storage_bytes: Some(1 << 30),
         wal_dir: Some(dir),
@@ -174,7 +174,10 @@ pub(super) fn start_on(dir: &Path, mode: Mode, promote: bool) -> io::Result<Serv
         wal_format: mode.format,
         segment_sizes: SIZES,
         ..StateConfig::default()
-    })
+    })?;
+    // As `serve` does.
+    crate::standby::Request::remove(dir)?;
+    Ok(state)
 }
 
 fn register(s: &mut ServerState, id: u64) -> u64 {

@@ -9,12 +9,14 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream, duplex, sp
 use tokio::task::JoinHandle;
 use tuber::ee::replication::copy::Copy;
 use tuber::ee::replication::follower::{Ended, Progress, mirror};
-use tuber::ee::replication::primary::Primary;
+use tuber::ee::replication::primary::{Door, Primary};
 use tuber::ee::replication::wire::{Frame, Hello, LINK_VERSION, read_frame, write_frame};
 use tuber::ee::replication::{MIRROR_PATH, MIRROR_PROTOCOL, Timing};
 use tuber::http::{NotUpgraded, request_upgrade};
 use tuber::mirror::{Durable, Hub, Reports, Store};
-use tuber::standby::{MirrorFile, State};
+use tuber::server::Status;
+use tuber::standby::{Ask, DirId, MirrorFile, Request, State};
+use tuber::wal::DirLock;
 
 /// How long to wait for what should come soon.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -23,24 +25,36 @@ const TIMING: Timing = Timing {
     silence: Duration::from_millis(400),
 };
 
+/// Every primary's here, unless a test is about that.
+const ID: DirId = DirId([7; 16]);
+
 /// A primary's files, as this test writes them, and its end of the link.
 struct Files {
     dir: tempfile::TempDir,
     hub: Arc<Hub>,
     end: Arc<Primary>,
+    door: Arc<Door>,
     generation: u32,
 }
 
 impl Files {
     fn new() -> Files {
+        Files::with_id(ID)
+    }
+
+    fn with_id(id: DirId) -> Files {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("toast")).unwrap();
         let hub = Hub::new();
-        let end = Primary::new(dir.path(), Arc::clone(&hub), TIMING);
+        hub.set_id(id);
+        let end = Primary::new(dir.path(), Arc::clone(&hub), TIMING, None);
+        let door = Door::new(Arc::new(Status::default()));
+        door.leads_to(Some(Arc::clone(&end)));
         Files {
             dir,
             hub,
             end,
+            door,
             generation: 0,
         }
     }
@@ -96,10 +110,10 @@ impl Files {
     /// it's dropped.
     fn connect(&self) -> DuplexStream {
         let (theirs, ours) = duplex(64 * 1024);
-        let end = Arc::clone(&self.end);
+        let door = Arc::clone(&self.door);
         tokio::spawn(async move {
             let (reader, writer) = split(ours);
-            end.connection(reader, writer, "standby:1".into()).await;
+            door.connection(reader, writer, "standby:1".into()).await;
         });
         theirs
     }
@@ -127,7 +141,7 @@ impl Standby {
             if let Err(e) = asked.await {
                 return (copy, Ended::Link(e.to_string()));
             }
-            mirror(copy, &mut reader, &mut writer, TIMING, &got).await
+            mirror(copy, &mut reader, &mut writer, TIMING, &got, None).await
         });
         Standby { progress, running }
     }
@@ -162,14 +176,19 @@ async fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
 }
 
 /// The copy in `dir`, once the receiver before has let it go.
-async fn open(dir: &Path, resync: bool) -> Copy {
-    let mut copy = None;
+async fn open(dir: &Path) -> Copy {
+    let mut lock = None;
     wait_for("the last receiver to end", || {
-        copy = Copy::open(dir, "p", resync).ok();
-        copy.is_some()
+        lock = DirLock::take(dir).ok();
+        lock.is_some()
     })
     .await;
-    copy.unwrap()
+    Copy::open(lock.unwrap(), dir, "p").unwrap()
+}
+
+/// As `tuber resync` leaves it.
+fn ask_to_resync(dir: &Path) {
+    Request::new(Ask::Resync).write(dir).unwrap();
 }
 
 fn assert_same(primary: &Files, standby: &Path) {
@@ -194,7 +213,7 @@ async fn a_standby_gets_everything_then_each_change() {
     primary.write(Store::Wal, 2, 100);
     primary.publish();
     let dir = tempfile::tempdir().unwrap();
-    let standby = Standby::start(open(dir.path(), false).await, primary.connect());
+    let standby = Standby::start(open(dir.path()).await, primary.connect());
     standby.holds(1).await;
     assert_same(&primary, dir.path());
 
@@ -232,7 +251,7 @@ async fn a_segment_removed_before_it_was_sent_is_left_out() {
     primary.publish();
     primary.remove(Store::Wal, 1);
     let dir = tempfile::tempdir().unwrap();
-    let standby = Standby::start(open(dir.path(), false).await, primary.connect());
+    let standby = Standby::start(open(dir.path()).await, primary.connect());
     // It has the rest, but no manifest to be yet.
     tokio::time::sleep(TIMING.beat * 5).await;
     assert_eq!(standby.progress.number(), 0);
@@ -249,7 +268,7 @@ async fn a_segment_with_nothing_durable_is_copied_empty() {
     std::fs::write(Store::Wal.path(primary.dir.path(), 2), b"").unwrap();
     let dir = tempfile::tempdir().unwrap();
     primary.publish();
-    let standby = Standby::start(open(dir.path(), false).await, primary.connect());
+    let standby = Standby::start(open(dir.path()).await, primary.connect());
     standby.holds(1).await;
     assert_same(&primary, dir.path());
 }
@@ -264,7 +283,7 @@ async fn a_segment_that_stays_missing_ends_the_link() {
     primary.publish();
     primary.remove(Store::Wal, 1);
     let dir = tempfile::tempdir().unwrap();
-    let standby = Standby::start(open(dir.path(), false).await, primary.connect());
+    let standby = Standby::start(open(dir.path()).await, primary.connect());
     let publishing = async {
         for n in 1..u64::MAX {
             // As a server does that's busy: segment 1 is still listed.
@@ -290,7 +309,7 @@ async fn a_standby_cut_off_partway_goes_on() {
     primary.write(Store::Wal, 1, 100_000);
     primary.publish();
     let dir = tempfile::tempdir().unwrap();
-    let standby = Standby::start(open(dir.path(), false).await, primary.connect());
+    let standby = Standby::start(open(dir.path()).await, primary.connect());
     let some = || Store::Toast.segments(dir.path()).unwrap().len() >= 3;
     wait_for("part of a copy", some).await;
     standby.cut().await;
@@ -300,7 +319,7 @@ async fn a_standby_cut_off_partway_goes_on() {
     primary.write(Store::Toast, 5, 1000);
     primary.write(Store::Toast, 6, 1000);
     let last = primary.publish();
-    let copy = open(dir.path(), false).await;
+    let copy = open(dir.path()).await;
     assert!(copy.held().is_none() || copy.segments().unwrap().len() >= 7);
     assert!(copy.segments().unwrap().len() >= 2, "it kept nothing");
     let standby = Standby::start(copy, primary.connect());
@@ -331,7 +350,7 @@ async fn each_end_drops_one_that_says_nothing() {
     write_frame(&mut writer, &Frame::Hello(hello))
         .await
         .unwrap();
-    assert_eq!(read_frame(&mut reader).await.unwrap(), Frame::Welcome);
+    assert_eq!(read_frame(&mut reader).await.unwrap(), Frame::Welcome(ID));
     assert!(primary.status().contains(r#""connected":true"#));
     wait_for("the primary to drop it", || {
         primary.status().contains(r#""connected":false"#)
@@ -349,11 +368,11 @@ async fn each_end_drops_one_that_says_nothing() {
             .await
             .unwrap();
         read_frame(&mut reader).await.unwrap();
-        write_frame(&mut writer, &Frame::Welcome).await.unwrap();
+        write_frame(&mut writer, &Frame::Welcome(ID)).await.unwrap();
         std::future::pending::<()>().await;
     });
     let dir = tempfile::tempdir().unwrap();
-    let standby = Standby::start(open(dir.path(), false).await, theirs);
+    let standby = Standby::start(open(dir.path()).await, theirs);
     let (_, ended) = standby.ended().await;
     assert!(
         matches!(&ended, Ended::Link(why) if why.contains("nothing heard")),
@@ -362,7 +381,7 @@ async fn each_end_drops_one_that_says_nothing() {
     hung.abort();
 }
 
-/// What a standby is told that can't follow, and whether `--resync` would do.
+/// What a standby is told that can't follow, and whether `tuber resync` would do.
 async fn refusal(primary: &Files, copy: Copy) -> (Copy, bool, String) {
     let (copy, ended) = Standby::start(copy, primary.connect()).ended().await;
     match ended {
@@ -379,12 +398,12 @@ async fn a_copy_of_another_primary_is_refused_until_it_is_emptied() {
         primary.publish();
     }
     let dir = tempfile::tempdir().unwrap();
-    let standby = Standby::start(open(dir.path(), false).await, one.connect());
+    let standby = Standby::start(open(dir.path()).await, one.connect());
     standby.holds(1).await;
     standby.cut().await;
 
     // The same length, but other bytes.
-    let copy = open(dir.path(), false).await;
+    let copy = open(dir.path()).await;
     let (copy, resync, why) = refusal(&other, copy).await;
     assert!(resync && why.contains("isn't the start of"), "{why}");
     assert_same(&one, dir.path());
@@ -404,11 +423,71 @@ async fn a_copy_of_another_primary_is_refused_until_it_is_emptied() {
     assert!(resync && why.contains("newer than any"), "{why}");
     assert_same(&one, dir.path());
 
-    // What --resync does then.
-    copy.give_up();
+    // Not on the primary's word alone.
+    copy.give_up(why);
+    let (copy, ended) = Standby::start(copy, other.connect()).ended().await;
+    assert!(
+        matches!(&ended, Ended::Link(why) if why.contains("nobody asks for that")),
+        "{ended:?}"
+    );
+    assert_same(&one, dir.path());
+
+    ask_to_resync(dir.path());
     let standby = Standby::start(copy, other.connect());
     standby.holds(1).await;
     assert_same(&other, dir.path());
+    assert_eq!(Request::read(dir.path()).unwrap(), None);
+}
+
+/// A copy takes its primary's id, and then follows no other queue's, asked to
+/// be emptied or not: the address is wrong, and it's the only standby of the
+/// right one.
+#[tokio::test]
+async fn a_copy_follows_only_the_queue_it_began_with() {
+    let (one, other) = (Files::new(), Files::with_id(DirId([8; 16])));
+    for primary in [&one, &other] {
+        primary.write(Store::Wal, 1, 9000);
+        primary.publish();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let standby = Standby::start(open(dir.path()).await, one.connect());
+    standby.holds(1).await;
+    assert_eq!(standby.progress.id(), Some(ID));
+    standby.cut().await;
+    assert_eq!(DirId::read(dir.path()).unwrap(), Some(ID));
+
+    ask_to_resync(dir.path());
+    let copy = open(dir.path()).await;
+    let (_, resync, why) = refusal(&other, copy).await;
+    assert!(!resync && why.contains("another queue's"), "{why}");
+    assert_same(&one, dir.path());
+}
+
+/// A server that's changed what it is: those connected to it as a primary have
+/// to come again, and are told it isn't one.
+#[tokio::test]
+async fn a_server_that_is_no_longer_a_primary_drops_its_standby() {
+    let primary = Files::new();
+    primary.write(Store::Wal, 1, 100);
+    primary.publish();
+    let dir = tempfile::tempdir().unwrap();
+    let standby = Standby::start(open(dir.path()).await, primary.connect());
+    standby.holds(1).await;
+
+    primary.door.leads_to(None);
+    let (copy, ended) = standby.ended().await;
+    assert!(matches!(ended, Ended::Link(_)), "{ended:?}");
+    let (copy, ended) = Standby::start(copy, primary.connect()).ended().await;
+    assert!(
+        matches!(&ended, Ended::Link(why) if why.contains("503 Not a primary")),
+        "{ended:?}"
+    );
+
+    primary.door.leads_to(Some(Arc::clone(&primary.end)));
+    primary.write(Store::Wal, 1, 100);
+    let last = primary.publish();
+    Standby::start(copy, primary.connect()).holds(last).await;
+    assert_same(&primary, dir.path());
 }
 
 /// Copying everything again wouldn't help either of these, and would throw
@@ -420,7 +499,7 @@ async fn an_older_primary_and_an_older_standby_are_refused() {
     primary.write(Store::Wal, 1, 100);
     primary.publish();
     let dir = tempfile::tempdir().unwrap();
-    let standby = Standby::start(open(dir.path(), false).await, primary.connect());
+    let standby = Standby::start(open(dir.path()).await, primary.connect());
     standby.holds(1).await;
     assert_eq!(standby.progress.generation(), Some(2));
     standby.cut().await;
@@ -428,19 +507,20 @@ async fn an_older_primary_and_an_older_standby_are_refused() {
     let old = Files::new();
     old.write(Store::Wal, 1, 100);
     old.publish();
-    let copy = open(dir.path(), false).await;
+    let copy = open(dir.path()).await;
     let (_, resync, why) = refusal(&old, copy).await;
     assert!(!resync && why.contains("generation 2"), "{why}");
 
-    // Nor may --resync empty a server that was promoted for the old primary it
+    // Nor may a resync empty a server that was promoted for the old primary it
     // replaced.
     let promoted = Files {
         generation: 1,
         ..Files::new()
     };
     promoted.write(Store::Wal, 7, 100);
-    let copy = Copy::open(promoted.dir.path(), "p", true).unwrap();
-    let (_, resync, why) = refusal(&old, copy).await;
+    was_replaced(promoted.dir.path(), 1);
+    ask_to_resync(promoted.dir.path());
+    let (_, resync, why) = refusal(&old, open(promoted.dir.path()).await).await;
     assert!(!resync && why.contains("generation 1"), "{why}");
     assert!(Store::Wal.path(promoted.dir.path(), 7).exists());
 
@@ -518,20 +598,32 @@ async fn a_primary_takes_one_standby_and_only_once_it_has_started() {
     assert!(answer.starts_with("HTTP/1.1 4"), "{answer}");
 }
 
-/// A directory that isn't a copy, or is a damaged one, is left alone without
-/// `--resync`. With it, nothing goes until there's a primary to copy.
+/// Write down that `dir`'s server was replaced.
+fn was_replaced(dir: &Path, generation: u32) {
+    let file = MirrorFile {
+        from: "p".into(),
+        state: State::Replaced { generation },
+    };
+    file.write(dir).unwrap();
+}
+
+/// A directory that isn't a copy, or is a damaged one, is left alone until a
+/// resync is asked for. Then, nothing goes until there's a primary to copy.
 #[tokio::test]
-async fn only_resync_empties_a_directory_and_only_once_there_is_a_primary() {
+async fn only_a_resync_empties_a_directory_and_only_once_there_is_a_primary() {
     let old = Files::new();
     old.write(Store::Wal, 5, 100);
     old.write(Store::Toast, 3, 100);
-    let refused = Copy::open(old.dir.path(), "p", false).err().unwrap();
-    let why = refused.to_string();
-    assert!(
-        why.contains("may be a primary's") && why.contains("--resync"),
-        "{why}"
-    );
-    let copy = Copy::open(old.dir.path(), "p", true).unwrap();
+    // Not even then, if it's a primary's.
+    ask_to_resync(old.dir.path());
+    let lock = DirLock::take(old.dir.path()).unwrap();
+    let refused = Copy::open(lock, old.dir.path(), "p").err().unwrap();
+    assert!(refused.to_string().contains("is a primary's"), "{refused}");
+
+    was_replaced(old.dir.path(), 1);
+    let copy = open(old.dir.path()).await;
+    assert_eq!(copy.state(), "replaced");
+    assert!(copy.unfit().unwrap().contains("replaced it"));
     assert!(copy.segments().unwrap().is_empty());
     assert!(Store::Wal.path(old.dir.path(), 5).exists());
 
@@ -540,27 +632,33 @@ async fn only_resync_empties_a_directory_and_only_once_there_is_a_primary() {
     new.publish();
     let standby = Standby::start(copy, new.connect());
     standby.holds(1).await;
+    assert_eq!(standby.progress.state(), "standby");
     assert_same(&new, old.dir.path());
     standby.cut().await;
+    assert_eq!(Request::read(old.dir.path()).unwrap(), None);
 
-    // Healthy, --resync changes nothing.
-    let copy = open(old.dir.path(), true).await;
+    // Healthy, it isn't emptied, and whoever asked is told.
+    ask_to_resync(old.dir.path());
+    let copy = open(old.dir.path()).await;
     assert_eq!(copy.segments().unwrap().len(), 1);
-    drop(copy);
+    let standby = Standby::start(copy, new.connect());
+    standby.holds(1).await;
+    standby.cut().await;
+    let asked = Request::read(old.dir.path()).unwrap().unwrap();
+    assert!(asked.failed.unwrap().contains("can follow p as it is"));
 
     // A segment it lists is gone.
-    new_segment_lost(&new, old.dir.path()).await;
-}
-
-async fn new_segment_lost(primary: &Files, dir: &Path) {
-    std::fs::remove_file(Store::Wal.path(dir, 1)).unwrap();
-    let why = Copy::open(dir, "p", false).err().unwrap().to_string();
-    assert!(why.contains("--resync"), "{why}");
-    let State::Following(held) = MirrorFile::read(dir).unwrap().state else {
+    std::fs::remove_file(Store::Wal.path(old.dir.path(), 1)).unwrap();
+    let copy = open(old.dir.path()).await;
+    assert_eq!(copy.state(), "standby");
+    let why = copy.unfit().unwrap();
+    assert!(why.contains("tuber resync"), "{why}");
+    let State::Following(held) = MirrorFile::read(old.dir.path()).unwrap().state else {
         panic!("still a standby's");
     };
     assert_eq!(held.wal.len(), 1, "nothing changed");
-    let standby = Standby::start(open(dir, true).await, primary.connect());
+    ask_to_resync(old.dir.path());
+    let standby = Standby::start(copy, new.connect());
     standby.holds(1).await;
-    assert_same(primary, dir);
+    assert_same(&new, old.dir.path());
 }
