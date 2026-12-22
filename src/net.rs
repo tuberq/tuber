@@ -72,6 +72,12 @@ impl HttpAddr {
 /// 1 to 65535, or an IPv6 host outside its brackets, where it can't be told
 /// which colon starts the port.
 pub fn http_addr(addr: &str) -> Option<io::Result<HttpAddr>> {
+    http_addr_at(addr, crate::http::TUBER_PATH)
+}
+
+/// [`http_addr`], for what's asked for at `default_path` where the address
+/// gives no path.
+pub fn http_addr_at(addr: &str, default_path: &str) -> Option<io::Result<HttpAddr>> {
     if addr.starts_with("https://") {
         return Some(Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -132,7 +138,7 @@ pub fn http_addr(addr: &str) -> Option<io::Result<HttpAddr>> {
         )));
     }
     let path = match path {
-        "" | "/" => crate::http::TUBER_PATH,
+        "" | "/" => default_path,
         path => path,
     };
     let host = match bracketed {

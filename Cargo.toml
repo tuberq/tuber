@@ -35,18 +35,6 @@ harness = false
 
 # ee/'s tests live beside it, outside tests/, so the BUSL code stays in one
 # directory.
-[[test]]
-name = "ee_stream"
-path = "ee/tests/stream_test.rs"
-
-[[test]]
-name = "ee_catchup"
-path = "ee/tests/catchup_test.rs"
-
-[[test]]
-name = "ee_binary"
-path = "ee/tests/binary_test.rs"
-
 # Compiles ee/ as a separate crate would see tuber; see the file.
 [[test]]
 name = "ee_boundary"

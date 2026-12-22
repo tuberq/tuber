@@ -1775,7 +1775,6 @@ fn cooldowns_restored_from_the_wal_still_end_on_time() {
         name: None,
         fd_budget: Arc::new(FdBudget::new(Some(0))),
         status: Arc::default(),
-        wal_observer: None,
         mirror: None,
         segment_sizes: SegmentSizes::default(),
     })
@@ -6465,7 +6464,6 @@ fn start_on(dir: &std::path::Path, wal_skip_corrupt: bool) -> std::io::Result<Se
         name: None,
         fd_budget: Arc::new(FdBudget::new(Some(0))),
         status: Arc::default(),
-        wal_observer: None,
         mirror: None,
         segment_sizes: SegmentSizes::default(),
     })
@@ -6952,89 +6950,6 @@ fn a_sync_under_a_clock_far_ahead_does_not_silence_the_entry() {
 
     s.fire_due_schedules(t);
     assert_eq!(next_fire(&s, "ping"), t + mins(1));
-}
-
-// --- WalObserver wiring (ServerConfig → build_state → Wal) ---
-
-/// Minimal observer for wiring tests: records the job id of every teed
-/// record that names a job, behind a shared handle, and whether attach
-/// delivered a body store (the server must hand one over — it always sets
-/// it before the observer).
-struct JobIdObserver {
-    seen: std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
-    got_body_store: std::sync::Arc<std::sync::Mutex<Option<bool>>>,
-}
-
-impl crate::wal::WalObserver for JobIdObserver {
-    fn on_attach(&mut self, ctx: crate::wal::ObserverContext) {
-        *self.got_body_store.lock().unwrap() = Some(ctx.body_store.is_some());
-    }
-
-    fn on_record(&mut self, _pos: crate::wal::Position, event: crate::wal::WalEvent<'_>) {
-        let id = match event {
-            crate::wal::WalEvent::Put { job } => job.id,
-            crate::wal::WalEvent::StateChange(change) => change.job_id,
-            crate::wal::WalEvent::Tombstone { job_id, .. } => job_id,
-            crate::wal::WalEvent::IdMark { .. }
-            | crate::wal::WalEvent::ToastMark(_)
-            | crate::wal::WalEvent::ScheduleSet { .. }
-            | crate::wal::WalEvent::ScheduleFired { .. }
-            | crate::wal::WalEvent::Setting(_) => return,
-        };
-        self.seen.lock().unwrap().push(id);
-    }
-}
-
-#[test]
-fn test_wal_observer_attaches_after_replay() {
-    let dir = tempfile::tempdir().unwrap();
-    let cfg = |observer: Option<Box<dyn crate::wal::WalObserver>>| StateConfig {
-        max_job_size: 65535,
-        max_storage_bytes: Some(1024 * 1024 * 1024),
-        wal_dir: Some(dir.path()),
-        sync_interval: Duration::ZERO,
-        wal_observer: observer,
-        ..Default::default()
-    };
-
-    // Seed the WAL with one job, observer-free, and make it durable.
-    {
-        let mut s = build_state(cfg(None)).unwrap();
-        let c = register(&mut s);
-        let resp = s.handle_command(c, put_cmd(0, 0, 10, 3), Some(b"old".to_vec()));
-        assert_eq!(resp, Response::Inserted(1));
-        s.wal.as_mut().unwrap().flush_and_sync();
-    }
-
-    // Reopen with an observer: replayed history must not tee — the tee
-    // covers only what happens after the attach point; everything before
-    // it is the WalReader's territory.
-    let seen: std::sync::Arc<std::sync::Mutex<Vec<u64>>> = Default::default();
-    let got_body_store: std::sync::Arc<std::sync::Mutex<Option<bool>>> = Default::default();
-    let mut s = build_state(cfg(Some(Box::new(JobIdObserver {
-        seen: seen.clone(),
-        got_body_store: got_body_store.clone(),
-    }))))
-    .unwrap();
-    assert_eq!(s.jobs.len(), 1, "seeded job must survive replay");
-    assert_eq!(
-        *got_body_store.lock().unwrap(),
-        Some(true),
-        "attach must deliver the server's body store"
-    );
-    assert!(
-        seen.lock().unwrap().is_empty(),
-        "observer must not see replayed history"
-    );
-
-    let c = register(&mut s);
-    let resp = s.handle_command(c, put_cmd(0, 0, 10, 3), Some(b"new".to_vec()));
-    assert_eq!(resp, Response::Inserted(2));
-    assert_eq!(
-        *seen.lock().unwrap(),
-        vec![2],
-        "post-attach writes must reach the observer"
-    );
 }
 
 #[test]

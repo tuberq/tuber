@@ -28,7 +28,6 @@ use crate::state_times::StateTimes;
 use crate::tube::{Cooldown, EWMA_ALPHA, Tube, TubeStats};
 use crate::wal::{
     IdpTombstone, RecordRef, StateChange, StateChangeReason, StoredPause, StoredSetting, Wal,
-    WalObserver,
 };
 
 /// Threshold separating "fast" from "slow" jobs for dual EWMA tracking (seconds).
@@ -715,8 +714,8 @@ struct ServerState {
     /// here when persistence is enabled, addressed by `BodyId` in the WAL's
     /// `FullJob` records (v5+).
     body_store: Option<Arc<BodyStore>>,
-    /// Where a standby's sender gets the manifests, and the segments the
-    /// stores remove ([`crate::mirror`]). `None` without one.
+    /// Where a standby's sender gets the manifests ([`crate::mirror`]).
+    /// `None` without one.
     mirror: Option<Arc<crate::mirror::Hub>>,
     /// Bodies of jobs deleted since the last WAL sync, kept in TOAST until
     /// the sync makes their deletes durable ([`ServerState::free_body`]).
@@ -5165,16 +5164,9 @@ impl ServerState {
         !self.wal_failed
     }
 
-    /// Have the stores hand each segment they remove to `hub`, and publish
-    /// to it what's durable now and after every sync, for a standby's
-    /// sender.
+    /// Publish to `hub` what's durable now and after every sync, for a
+    /// standby's sender.
     fn attach_mirror(&mut self, hub: Arc<crate::mirror::Hub>) {
-        if let Some(wal) = self.wal.as_mut() {
-            wal.set_mirror(Arc::clone(&hub));
-        }
-        if let Some(bs) = &self.body_store {
-            bs.set_mirror(Arc::clone(&hub));
-        }
         self.mirror = Some(hub);
         self.publish_manifest();
     }
@@ -5429,7 +5421,6 @@ struct StateConfig<'a> {
     name: Option<String>,
     fd_budget: Arc<FdBudget>,
     status: Arc<Status>,
-    wal_observer: Option<Box<dyn WalObserver>>,
     mirror: Option<Arc<crate::mirror::Hub>>,
     segment_sizes: SegmentSizes,
 }
@@ -5452,7 +5443,7 @@ impl Default for SegmentSizes {
 }
 
 impl Default for StateConfig<'_> {
-    /// In-memory, unbudgeted, no observer — what the `run_with_listener*`
+    /// In-memory and unbudgeted — what the `run_with_listener*`
     /// variants all start from, so each one spells out only the knob it
     /// exists to exercise and a new field costs one edit here instead of
     /// one per call site.
@@ -5473,7 +5464,6 @@ impl Default for StateConfig<'_> {
             // the host's `ulimit -n` as a connection ceiling.
             fd_budget: Arc::new(FdBudget::new(Some(0))),
             status: Arc::default(),
-            wal_observer: None,
             mirror: None,
             segment_sizes: SegmentSizes::default(),
         }
@@ -5583,7 +5573,6 @@ fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
         name,
         fd_budget,
         status,
-        wal_observer,
         mirror,
         segment_sizes,
     } = cfg;
@@ -5874,13 +5863,6 @@ fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
             promotion.raise(&mut wal)?;
         }
 
-        // Attach the observer only now, after replay and the reap pass
-        // above, so the tee begins at a well-defined point: everything
-        // below `wal.end_position()` is history (reachable by `WalReader`
-        // scan), everything teed is new.
-        if let Some(obs) = wal_observer {
-            wal.set_observer(obs);
-        }
         state.wal = Some(wal);
         state.body_store = Some(body_store);
         state.persist_legacy_cooldowns();
@@ -5924,13 +5906,9 @@ fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
             tombstone_count,
             dir
         );
-    } else if wal_observer.is_some() || mirror.is_some() {
-        // Same reflex as the other knobs that can't take effect (see the
-        // --max-storage-bytes check above and `cli::server_config`'s
-        // warnings): a hook that wires a replication observer without a WAL
-        // directory gets a quietly non-replicating server otherwise. `ee/`'s
-        // own hook refuses that before it gets here.
-        tracing::warn!("wal_observer and mirror ignored: no WAL directory configured");
+    } else if mirror.is_some() {
+        // `ee/`'s own hook refuses that before it gets here.
+        tracing::warn!("mirror ignored: no WAL directory configured");
     }
 
     Ok(state)
@@ -5949,9 +5927,8 @@ pub const DEFAULT_PORT: u16 = 11300;
 /// hook `cli::run` takes does, or build one with [`Default::default`] and
 /// hand it to [`run`].
 ///
-/// The fields with no flag, `wal_observer` and `mirror`, are hooks, not
-/// knobs. Only code can build one (`ee/`'s replication does), so a command
-/// line has nothing to say.
+/// `mirror` has no flag, being a hook and not a knob. Only code can build one
+/// (`ee/`'s replication does), so a command line has nothing to say.
 pub struct ServerConfig {
     /// Listen address, or `unix:<path>` for a Unix socket; see
     /// [`DEFAULT_LISTEN_ADDR`].
@@ -6002,10 +5979,6 @@ pub struct ServerConfig {
     /// TCP keepalive idle time on accepted sockets; `None` = off, as it
     /// always is on a Unix socket.
     pub tcp_keepalive: Option<Duration>,
-    /// Tap on the WAL write path, attached after replay and before the
-    /// first serving write; see [`WalObserver`]. Ignored (dropped) when
-    /// `wal_dir` is `None` — with no WAL there are no records to observe.
-    pub wal_observer: Option<Box<dyn WalObserver>>,
     /// Where a standby's sender gets what it sends ([`crate::mirror`]).
     /// Ignored when `wal_dir` is `None`.
     pub mirror: Option<Arc<crate::mirror::Hub>>,
@@ -6034,11 +6007,50 @@ impl Default for ServerConfig {
             max_connections: None,
             conn_idle_timeout: None,
             tcp_keepalive: Some(Duration::from_secs(DEFAULT_TCP_KEEPALIVE_SECS)),
-            wal_observer: None,
             mirror: None,
         }
     }
 }
+
+/// The status a server exits with when its WAL fails: `EX_IOERR`, from
+/// sysexits.h.
+pub const EXIT_WAL_FAILED: i32 = 74;
+
+/// End a server whose WAL failed ([`ServerState::fail_wal`]). A supervisor
+/// restarts it, and the start recovers from what's on disk.
+fn exit_after_wal_failure() -> ! {
+    std::process::exit(EXIT_WAL_FAILED)
+}
+
+/// Open `--metrics-port`, if `config` has one, for `status` to answer on, and
+/// return where. It listens where the queue does, or on loopback for want of
+/// an address, unless `--metrics-listen` says. One that can't be opened is an
+/// error in the log, and doesn't stop the start.
+pub async fn open_metrics(
+    config: &ServerConfig,
+    status: &Arc<Status>,
+) -> Option<std::net::SocketAddr> {
+    let port = config.metrics_port?;
+    let listen = match &config.metrics_listen {
+        Some(listen) => listen,
+        None if net::unix_path(&config.addr).is_some() => "127.0.0.1",
+        None => &config.addr,
+    };
+    let listener = match crate::metrics::bind(listen, port).await {
+        Ok(listener) => listener,
+        Err(e) => {
+            tracing::error!("metrics server can't listen on {listen}:{port}: {e}");
+            return None;
+        }
+    };
+    let addr = listener.local_addr().ok();
+    tokio::spawn(crate::metrics::serve(listener, Arc::clone(status)));
+    addr
+}
+
+/// How long a stopped server waits for its standby to have the last of what
+/// it wrote. Well under the 10 seconds Docker gives a container to stop in.
+const LAST_SEND: Duration = Duration::from_secs(5);
 
 /// Start the beanstalkd server.
 ///
@@ -6051,17 +6063,12 @@ impl Default for ServerConfig {
 /// The HTTP port, for `/metrics` and `/status`, is bound before the replay,
 /// so `/status` can say that's what it's doing. The replay holds this thread,
 /// so that takes a runtime with others.
-/// The status a server exits with when its WAL fails: `EX_IOERR`, from
-/// sysexits.h.
-pub const EXIT_WAL_FAILED: i32 = 74;
-
-/// End a server whose WAL failed ([`ServerState::fail_wal`]). A supervisor
-/// restarts it, and the start recovers from what's on disk.
-fn exit_after_wal_failure() -> ! {
-    std::process::exit(EXIT_WAL_FAILED)
-}
-
 pub async fn run(config: ServerConfig) -> io::Result<()> {
+    let status = Arc::new(Status::default());
+    if let Some(reports) = config.mirror.as_ref().and_then(|hub| hub.reports()) {
+        status.report_mirror(reports);
+    }
+    let metrics_addr = open_metrics(&config, &status).await;
     let ServerConfig {
         addr,
         port,
@@ -6075,15 +6082,14 @@ pub async fn run(config: ServerConfig) -> io::Result<()> {
         promote,
         wal_format,
         loss_policy,
-        metrics_port,
-        metrics_listen,
+        metrics_port: _,
+        metrics_listen: _,
         http_port,
         http_listen,
         name,
         max_connections,
         conn_idle_timeout,
         tcp_keepalive,
-        wal_observer,
         mirror,
     } = config;
     let on_unix_socket = net::unix_path(&addr).is_some();
@@ -6098,23 +6104,6 @@ pub async fn run(config: ServerConfig) -> io::Result<()> {
             .with_idle_timeout(conn_idle_timeout)
             .with_tcp_keepalive(tcp_keepalive.filter(|_| takes_tcp)),
     );
-    let status = Arc::new(Status::default());
-    let mut metrics_addr = None;
-    if let Some(mp) = metrics_port {
-        // Where the queue listens, or loopback for want of an address.
-        let listen = metrics_listen.as_deref().unwrap_or(match on_unix_socket {
-            true => "127.0.0.1",
-            false => &addr,
-        });
-        let status = Arc::clone(&status);
-        match crate::metrics::bind(listen, mp).await {
-            Ok(listener) => {
-                metrics_addr = Some(listener.local_addr()?);
-                tokio::spawn(crate::metrics::serve(listener, status));
-            }
-            Err(e) => tracing::error!("metrics server can't listen on {listen}:{mp}: {e}"),
-        }
-    }
     // Before the WAL is read too, so its `/status` can say that's what's
     // happening; `/tuber` is refused until the server serves. Unlike the
     // metrics port, one that can't listen stops the start: clients connect
@@ -6149,8 +6138,7 @@ pub async fn run(config: ServerConfig) -> io::Result<()> {
         name: name.clone(),
         fd_budget: Arc::clone(&fd_budget),
         status: Arc::clone(&status),
-        wal_observer,
-        mirror,
+        mirror: mirror.clone(),
         segment_sizes: SegmentSizes::default(),
     })?;
     // A write the start made failed (a schedule moved in, a cooldown
@@ -6231,6 +6219,15 @@ pub async fn run(config: ServerConfig) -> io::Result<()> {
     }
 
     let served = serve(listener, state, max_job_size).await;
+    // So promoting the standby after a clean stop loses nothing.
+    if let Some(hub) = mirror
+        && !hub.sent_all(LAST_SEND).await
+    {
+        tracing::warn!(
+            "stopping before the standby had everything: promoted, it would lack the last \
+             of what this server answered"
+        );
+    }
     // Answering `stopping` until here. Closed and awaited, so a Unix socket's
     // file is removed before the process exits.
     if let Some(task) = http_front_task {
@@ -6337,7 +6334,10 @@ where
                 let _ = writer.write_all(refused.as_bytes()).await;
                 return;
             };
-            if crate::http::switch(&mut writer).await.is_ok() {
+            if crate::http::switch(&mut writer, crate::http::TUBER_PROTOCOL)
+                .await
+                .is_ok()
+            {
                 let idle_timeout = front.fd_budget.idle_timeout();
                 handle_connection(reader, writer, engine_tx, front.max_job_size, idle_timeout)
                     .await;
@@ -6924,6 +6924,9 @@ async fn serve(
                             if let Some(wal) = &mut state.wal {
                                 wal.flush_and_sync();
                             }
+                            // The last, for a standby to have everything
+                            // (`run` waits for it).
+                            state.publish_manifest();
                         })
                         .await;
                         break;
@@ -7861,6 +7864,6 @@ mod tick;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-mod crash_tests;
+pub(crate) mod crash_tests;
 #[cfg(test)]
-mod promote_tests;
+pub(crate) mod promote_tests;

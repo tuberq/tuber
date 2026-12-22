@@ -1,8 +1,7 @@
 //! Crash tests of `--promote` ([`crate::standby`]). The crash tests' workload
 //! runs on a primary, and gives the directory each of its manifests describes.
-//! A standby holding one of those then applies a later one, as `ee/`'s
-//! receiver does, and on every directory a crash of the standby there could
-//! leave, a start is tried:
+//! A standby holding one of those then applies a later one, and on every
+//! directory a crash of the standby there could leave, a start is tried:
 //!
 //! - **Without `--promote`, it's refused.**
 //! - **With it, it finds exactly what one of the two manifests had**: the one
@@ -20,6 +19,9 @@
 //! were never sent, as after an outage, and partway through the apply the
 //! standby holds what no crash of the primary could have left.
 //!
+//! The apply here is the least that keeps to the design. `ee/`'s receiver is
+//! put through the same by its own tests (`ee/tests/crash.rs`).
+//!
 //! `TUBER_CRASH_SEED`, `TUBER_CRASH_STEPS` and `TUBER_CRASH_IMAGES` change the
 //! run as they do the crash tests', `TUBER_CRASH_APPLIES` how many applies are
 //! tried, and `TUBER_CRASH_KILLS` how many kills, over all of them.
@@ -36,14 +38,14 @@ use std::fs;
 use std::io::Write;
 
 /// A manifest's directory, and what a start on it finds.
-struct Copied {
-    dir: tempfile::TempDir,
-    held: Held,
+pub(crate) struct Copied {
+    pub(crate) dir: tempfile::TempDir,
+    pub(crate) held: Held,
     view: View,
 }
 
 impl Copied {
-    fn of(image: &Image, mode: Mode) -> Copied {
+    pub(crate) fn of(image: &Image, mode: Mode) -> Copied {
         let write = || {
             let dir = tempfile::tempdir().unwrap();
             image.write_to(dir.path());
@@ -68,15 +70,26 @@ impl Copied {
     }
 }
 
+/// The primary a standby's `mirror` file names.
+pub(crate) const PRIMARY: &str = "primary:11310";
+
+/// Whether two lists are of the same segments. A receiver notes the time, too.
+fn same(a: &Held, b: &Held) -> bool {
+    (&a.wal, &a.toast, a.updated.is_some()) == (&b.wal, &b.toast, b.updated.is_some())
+}
+
 fn mirror_file(held: Held) -> MirrorFile {
     MirrorFile {
-        from: "primary:11310".into(),
+        from: PRIMARY.into(),
         state: State::Following(held),
     }
 }
 
-/// Make the standby `dir` hold `to`, as the receiver does: append TOAST, then
-/// the WAL, write down what it holds, then remove the rest.
+/// Make a standby's directory hold what a later manifest describes.
+pub(crate) type Apply = fn(&Path, &Copied);
+
+/// Make the standby `dir` hold `to`: append TOAST, then the WAL, write down
+/// what it holds, then remove the rest.
 fn apply(dir: &Path, to: &Copied) {
     for store in [Store::Toast, Store::Wal] {
         let folder = store.folder(dir);
@@ -281,54 +294,71 @@ fn kill_then_crash(
     tried
 }
 
-fn promotion_test(mode: Mode) {
+/// The directories the manifests of a run of the crash tests' workload
+/// described.
+pub(crate) fn manifests(mode: Mode, rng: &mut Rng) -> Vec<Image> {
+    let primary = tempfile::tempdir().unwrap();
+    let mut d = Driver::start(primary.path(), mode, Faults::None);
+    workload(&mut d, rng, env("TUBER_CRASH_STEPS", 160) as usize);
+    d.mirrored.drain(..).map(|(_, image)| image).collect()
+}
+
+/// What standby `i` of a test holds, and what it's to hold next: a first
+/// copy, the next manifest, one a little later, and one after any gap.
+pub(crate) fn pick(
+    i: usize,
+    manifests: &[Image],
+    mode: Mode,
+    rng: &mut Rng,
+) -> (Option<Copied>, Copied) {
+    let b = manifests.len() / 2 + rng.below(manifests.len() / 2);
+    let a = match i % 4 {
+        0 => None,
+        1 => Some(b - 1),
+        2 => Some(b - 1 - rng.below(8)),
+        _ => Some(rng.below(b)),
+    };
+    let a = a.map(|a| Copied::of(&manifests[a], mode));
+    (a, Copied::of(&manifests[b], mode))
+}
+
+/// A standby holding `a`, or whose first copy hasn't begun.
+pub(crate) fn standby_holding(a: Option<&Copied>) -> tempfile::TempDir {
+    let standby = tempfile::tempdir().unwrap();
+    let held = match a {
+        None => Held::default(),
+        Some(a) => {
+            for store in [Store::Wal, Store::Toast] {
+                fs::create_dir_all(store.folder(standby.path())).unwrap();
+                for seg in a.held.segments(store) {
+                    fs::copy(
+                        store.path(a.dir.path(), seg.seq),
+                        store.path(standby.path(), seg.seq),
+                    )
+                    .unwrap();
+                }
+            }
+            a.held.clone()
+        }
+    };
+    mirror_file(held).write(standby.path()).unwrap();
+    standby
+}
+
+pub(crate) fn promotion_test(mode: Mode, apply: Apply) {
     let seed = env("TUBER_CRASH_SEED", 14);
-    let steps = env("TUBER_CRASH_STEPS", 160) as usize;
     let per_point = env("TUBER_CRASH_IMAGES", 6) as usize;
     let applies = env("TUBER_CRASH_APPLIES", 8) as usize;
     let kills = env("TUBER_CRASH_KILLS", 24) as usize;
     let mut rng = Rng::new(seed);
     let _fast = crate::crash_sim::skip_fsyncs();
 
-    let primary = tempfile::tempdir().unwrap();
-    let mut d = Driver::start(primary.path(), mode, Faults::None);
-    workload(&mut d, &mut rng, steps);
-    let manifests: Vec<Image> = d.mirrored.drain(..).map(|(_, image)| image).collect();
-    drop(d);
-
+    let manifests = manifests(mode, &mut rng);
     let (mut images_tried, mut first_copies, mut taken_back, mut crashed_again) = (0, 0, 0, 0);
     let mut after_kills = 0;
     for i in 0..applies {
-        // The standby's first copy, the next manifest, one a little later,
-        // and one after any gap.
-        let b = manifests.len() / 2 + rng.below(manifests.len() / 2);
-        let a = match i % 4 {
-            0 => None,
-            1 => Some(b - 1),
-            2 => Some(b - 1 - rng.below(8)),
-            _ => Some(rng.below(b)),
-        };
-        let a = a.map(|a| Copied::of(&manifests[a], mode));
-        let b = Copied::of(&manifests[b], mode);
-
-        let standby = tempfile::tempdir().unwrap();
-        let held = match &a {
-            None => Held::default(),
-            Some(a) => {
-                for store in [Store::Wal, Store::Toast] {
-                    fs::create_dir_all(store.folder(standby.path())).unwrap();
-                    for seg in a.held.segments(store) {
-                        fs::copy(
-                            store.path(a.dir.path(), seg.seq),
-                            store.path(standby.path(), seg.seq),
-                        )
-                        .unwrap();
-                    }
-                }
-                a.held.clone()
-            }
-        };
-        mirror_file(held.clone()).write(standby.path()).unwrap();
+        let (a, b) = pick(i, &manifests, mode, &mut rng);
+        let standby = standby_holding(a.as_ref());
 
         let rec = Recorder::start(standby.path());
         apply(standby.path(), &b);
@@ -347,10 +377,10 @@ fn promotion_test(mode: Mode) {
                 let State::Following(lists) = MirrorFile::read(dir.path()).unwrap().state else {
                     panic!("an apply doesn't promote");
                 };
-                let checked = if lists == b.held {
+                let checked = if same(&lists, &b.held) {
                     promote(dir.path(), mode, &b.view)
                 } else if let Some(a) = &a {
-                    assert_eq!(lists, a.held);
+                    assert!(same(&lists, &a.held), "{lists:?}");
                     taken_back += 1;
                     promote(dir.path(), mode, &a.view)
                 } else {
@@ -369,7 +399,7 @@ fn promotion_test(mode: Mode) {
                     );
                 }
                 if let Some(expected) = match &a {
-                    _ if lists == b.held => Some(&b.view),
+                    _ if same(&lists, &b.held) => Some(&b.view),
                     a => a.as_ref().map(|a| &a.view),
                 } {
                     to_crash_again.push((image, expected));
@@ -396,7 +426,7 @@ fn promotion_test(mode: Mode) {
                 }
             };
             let expected = |lists: Option<&Held>| match lists {
-                Some(held) if *held == b.held => b.view.clone(),
+                Some(held) if same(held, &b.held) => b.view.clone(),
                 _ => older.clone(),
             };
             let point = &points[rng.below(points.len())];
@@ -416,13 +446,13 @@ fn promotion_test(mode: Mode) {
 
 #[test]
 fn a_standby_can_be_promoted_wherever_it_stopped_in_strict_mode() {
-    promotion_test(Mode::STRICT);
+    promotion_test(Mode::STRICT, apply);
 }
 
 // In the WAL version that isn't the default.
 #[test]
 fn a_standby_can_be_promoted_wherever_it_stopped_in_relaxed_mode() {
-    promotion_test(Mode::RELAXED.writing(OTHER_FORMAT));
+    promotion_test(Mode::RELAXED.writing(OTHER_FORMAT), apply);
 }
 
 /// A start that's refused before it writes leaves a standby's copy as it was,

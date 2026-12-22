@@ -367,11 +367,11 @@ pub fn settle(dir: &Path, held: &Held, skip_corrupt: bool) -> io::Result<Vec<Sta
 }
 
 /// Remove a file, durably, before the next thing is done.
-fn remove(path: &Path) -> io::Result<()> {
+pub fn remove(path: &Path) -> io::Result<()> {
     #[cfg(test)]
     crate::crash_sim::before("remove", path);
     fs::remove_file(path)?;
-    tracing::info!("{}: removed", path.display());
+    tracing::debug!("{}: removed", path.display());
     fsync_dir(path.parent().unwrap_or(Path::new(".")))
 }
 

@@ -40,7 +40,7 @@ use crate::wal::{
 
 // --- Constants ---
 
-const TOAST_MAGIC: &[u8; 4] = b"TBOD";
+pub const TOAST_MAGIC: &[u8; 4] = b"TBOD";
 /// The TOAST version this binary writes.
 pub const TOAST_VERSION: u32 = 2;
 /// The first format, without `header_crc32`. Still read; new segments are
@@ -285,9 +285,6 @@ pub struct BodyStore {
     /// Set once the fd-pressure warning has been emitted, so it fires at most
     /// once per process instead of on every rotation past the threshold.
     fd_warning_emitted: AtomicBool,
-    /// Where a standby's sender gets each segment compaction removes
-    /// ([`crate::mirror`]). Unset without one.
-    mirror: std::sync::OnceLock<Arc<crate::mirror::Hub>>,
     inner: Mutex<Inner>,
 }
 
@@ -644,7 +641,6 @@ impl BodyStore {
             bodies_migrated_total: AtomicU64::new(0),
             bodies_dropped_corrupted: AtomicU64::new(0),
             fd_warning_emitted: AtomicBool::new(false),
-            mirror: std::sync::OnceLock::new(),
             inner: Mutex::new(Inner {
                 segments,
                 current_seq,
@@ -994,12 +990,6 @@ impl BodyStore {
                 crate::mirror::Durable { seq, len }
             })
             .collect()
-    }
-
-    /// Hand each segment compaction removes to `hub` first, for a standby's
-    /// sender.
-    pub fn set_mirror(&self, hub: Arc<crate::mirror::Hub>) {
-        let _ = self.mirror.set(hub);
     }
 
     /// Whether an fsync failed, which stops the store until a restart.
@@ -1364,12 +1354,6 @@ impl BodyStore {
         self.total_bytes
             .fetch_sub(segment_total, Ordering::Relaxed);
         self.segment_count.fetch_sub(1, Ordering::Relaxed);
-        // A standby's sender may not have sent it all yet. Sealed, it was
-        // fsynced whole.
-        if let Some(hub) = self.mirror.get() {
-            let open = || Ok(Arc::clone(&seg_file));
-            hub.removing(crate::mirror::Store::Toast, seq, segment_total, open);
-        }
         #[cfg(test)]
         crate::crash_sim::before("remove", &path);
         if std::fs::remove_file(&path).is_ok() {
@@ -1546,7 +1530,7 @@ pub(crate) fn list_segment_seqs(dir: &Path) -> io::Result<Vec<u64>> {
 /// fsync a directory so file creations/unlinks inside it survive a crash.
 /// POSIX only persists dirents when the directory itself is synced; an
 /// fsynced file can still vanish wholesale if its dirent never lands.
-pub(crate) fn fsync_dir(dir: &Path) -> io::Result<()> {
+pub fn fsync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(test)]
     return crate::crash_sim::fsync_dir(dir, || File::open(dir)?.sync_all());
     #[cfg(not(test))]
@@ -1555,7 +1539,7 @@ pub(crate) fn fsync_dir(dir: &Path) -> io::Result<()> {
 
 /// Run `fsync`, an fsync of `path`. A test's crash recorder sees each one
 /// ([`crate::crash_sim`]).
-pub(crate) fn fsync_file(path: &Path, fsync: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+pub fn fsync_file(path: &Path, fsync: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
     #[cfg(test)]
     return crate::crash_sim::fsync_file(path, fsync);
     #[cfg(not(test))]
@@ -2642,33 +2626,6 @@ mod tests {
             panic!("one segment")
         };
         assert_eq!((seg.seq, seg.len), (0, on_disk));
-    }
-
-    /// Compaction gives a standby's sender the segment before removing it,
-    /// so one whose standby doesn't have it whole can still send it.
-    #[test]
-    fn compaction_hands_the_segment_it_removes_to_a_standby() {
-        let tmp = TempDir::new().unwrap();
-        let bs = BodyStore::open(tmp.path(), 80).unwrap();
-        let hub = crate::mirror::Hub::new();
-        let tap = hub.tap();
-        bs.set_mirror(Arc::clone(&hub));
-        let dead = bs.write_body(&[0xAA; 40]).unwrap(); // seg 0
-        let alive = bs.write_body(&[0xBB; 40]).unwrap(); // seg 1, current
-        let before = fs::read(segment_path(tmp.path(), 0)).unwrap();
-        bs.delete(dead);
-        bs.compact_segment(0).unwrap();
-        assert!(!segment_path(tmp.path(), 0).exists());
-        let removed = tap.take_removed();
-        let [r] = &removed[..] else {
-            panic!("one segment removed")
-        };
-        assert_eq!(r.store, crate::mirror::Store::Toast);
-        assert_eq!((r.seq, r.len), (0, before.len() as u64));
-        let mut read = vec![0; before.len()];
-        r.file.read_exact_at(&mut read, 0).unwrap();
-        assert_eq!(read, before);
-        assert_eq!(bs.read_body(alive).unwrap(), vec![0xBB; 40]);
     }
 
     #[test]

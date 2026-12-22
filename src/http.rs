@@ -54,6 +54,11 @@ impl Head {
             .map(|(_, v)| v.as_str())
     }
 
+    /// The path a request asks for, without its query.
+    pub fn path(&self) -> &str {
+        path_of(&self.start)
+    }
+
     /// Whether any `name` header lists `token`, as in `Connection: keep-alive,
     /// Upgrade`. Case is ignored in both.
     pub fn lists(&self, name: &str, token: &str) -> bool {
@@ -176,8 +181,8 @@ fn status_code(line: &str) -> Option<u16> {
 }
 
 /// A short response that closes the connection: an error, with its reason as
-/// the body.
-fn refusal(status: &str, extra: &str) -> String {
+/// the body. `extra` is headers, each with its line ending.
+pub fn refusal(status: &str, extra: &str) -> String {
     let body = format!("{status}\n");
     format!(
         "HTTP/1.1 {status}\r\n\
@@ -195,7 +200,7 @@ fn refusal(status: &str, extra: &str) -> String {
 #[derive(Debug, PartialEq, Eq)]
 ///
 /// Both requests the caller answers come with their head, headers and all:
-/// what `/mirror` will need to check its own upgrade, and both paths the
+/// what `ee/`'s `/mirror` needs to check its own upgrade, and both paths the
 /// identity a proxy passes in `Remote-User` and `Remote-Groups`
 /// (`docs/auth.md`, phase two).
 pub enum Request {
@@ -218,8 +223,8 @@ where
     W: AsyncWrite + Unpin,
 {
     let refused = match read_head(reader, READ_TIMEOUT, is_request_line).await {
-        Ok(head) if path_of(&head.start) != TUBER_PATH => return Request::Other(head),
-        Ok(head) => match check_upgrade(&head) {
+        Ok(head) if head.path() != TUBER_PATH => return Request::Other(head),
+        Ok(head) => match check_upgrade(&head, TUBER_PROTOCOL) {
             Ok(()) => return Request::Tuber(head),
             Err(refused) => refused,
         },
@@ -235,13 +240,13 @@ where
     Request::Done
 }
 
-/// Answer an upgrade to tuber with `101`: from then on, the connection
-/// speaks the protocol.
-pub async fn switch<W: AsyncWrite + Unpin>(writer: &mut W) -> io::Result<()> {
+/// Answer an upgrade to `protocol` with `101`: from then on, that's what the
+/// connection speaks.
+pub async fn switch<W: AsyncWrite + Unpin>(writer: &mut W, protocol: &str) -> io::Result<()> {
     let switched = format!(
         "HTTP/1.1 101 Switching Protocols\r\n\
          Connection: Upgrade\r\n\
-         Upgrade: {TUBER_PROTOCOL}\r\n\
+         Upgrade: {protocol}\r\n\
          \r\n"
     );
     writer.write_all(switched.as_bytes()).await
@@ -259,9 +264,9 @@ fn path_of(request_line: &str) -> &str {
     target.split('?').next().unwrap_or(target)
 }
 
-/// Whether a request for [`TUBER_PATH`] is an upgrade to tuber, or else what
-/// to answer it with.
-fn check_upgrade(head: &Head) -> Result<(), String> {
+/// Whether a request is an upgrade to `protocol`, on a path where it can be,
+/// or else what to answer it with.
+pub fn check_upgrade(head: &Head, protocol: &str) -> Result<(), String> {
     let mut words = head.start.split(' ');
     let (method, version) = (words.next().unwrap_or(""), words.nth(1).unwrap_or(""));
     // An upgrade is HTTP/1.1's: 1.0 has none, and 2 does it differently.
@@ -271,20 +276,20 @@ fn check_upgrade(head: &Head) -> Result<(), String> {
     if method != "GET" {
         return Err(refusal("405 Method Not Allowed", "Allow: GET\r\n"));
     }
-    // A request for anything but tuber, a websocket say, is told what it can
-    // have, as RFC 9110 has a 426 do.
-    if !head.lists("Connection", "upgrade") || !head.lists("Upgrade", TUBER_PROTOCOL) {
+    // A request for anything else, a websocket say, is told what it can have,
+    // as RFC 9110 has a 426 do.
+    if !head.lists("Connection", "upgrade") || !head.lists("Upgrade", protocol) {
         return Err(refusal(
             "426 Upgrade Required",
-            &format!("Connection: Upgrade\r\nUpgrade: {TUBER_PROTOCOL}\r\n"),
+            &format!("Connection: Upgrade\r\nUpgrade: {protocol}\r\n"),
         ));
     }
     Ok(())
 }
 
-/// The client's side: ask the server to switch this connection to tuber, and
-/// read its answer. `host` goes in `Host`, and `path` is where it's asked:
-/// [`TUBER_PATH`], unless a proxy in front puts tuber elsewhere.
+/// The client's side: ask the server to switch this connection to `protocol`,
+/// and read its answer. `host` goes in `Host`, and `path` is where it's asked:
+/// [`TUBER_PATH`] for tuber, unless a proxy in front puts it elsewhere.
 ///
 /// A refusal is an error naming the status, as `401 Unauthorized`. A 401 or
 /// 403 is `PermissionDenied`, which trying again won't change.
@@ -293,6 +298,7 @@ pub async fn request_upgrade<R, W>(
     writer: &mut W,
     host: &str,
     path: &str,
+    protocol: &str,
 ) -> io::Result<()>
 where
     R: AsyncBufRead + Unpin,
@@ -302,7 +308,7 @@ where
         "GET {path} HTTP/1.1\r\n\
          Host: {host}\r\n\
          Connection: Upgrade\r\n\
-         Upgrade: {TUBER_PROTOCOL}\r\n\
+         Upgrade: {protocol}\r\n\
          User-Agent: tuber/{}\r\n\
          \r\n",
         env!("CARGO_PKG_VERSION")
@@ -329,7 +335,7 @@ where
         }
     };
     let code = status_code(&head.start).unwrap_or(0);
-    if code == 101 && head.lists("Upgrade", TUBER_PROTOCOL) {
+    if code == 101 && head.lists("Upgrade", protocol) {
         return Ok(());
     }
     let status = head.start.split_once(' ').map_or("", |(_, status)| status);
@@ -339,7 +345,7 @@ where
     };
     let why = match code {
         101 => format!(
-            "switched to {:?}, not tuber",
+            "switched to {:?}, not {protocol}",
             head.header("Upgrade").unwrap_or("")
         ),
         _ => format!("answered {status}"),
@@ -352,7 +358,7 @@ where
 }
 
 /// The error inside the `io::Error` [`request_upgrade`] gives for an answer
-/// in HTTP that isn't a switch to tuber: a `401` from a proxy that wants a
+/// in HTTP that isn't the switch asked for: a `401` from a proxy that wants a
 /// credential, a `503` from a tuber starting, a `101` to another protocol.
 #[derive(Debug)]
 pub struct NotUpgraded {
@@ -435,7 +441,7 @@ mod tests {
     #[tokio::test]
     async fn the_switch_and_the_refusal_while_not_serving() {
         let mut switched = Vec::new();
-        switch(&mut switched).await.unwrap();
+        switch(&mut switched, TUBER_PROTOCOL).await.unwrap();
         assert_eq!(
             String::from_utf8(switched).unwrap(),
             "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tuber\r\n\r\n"
@@ -461,7 +467,7 @@ mod tests {
         let mut reader = BufReader::new(server_read);
         let came_to = accept(&mut reader, &mut server_write).await;
         assert!(matches!(came_to, Request::Tuber(_)), "{came_to:?}");
-        switch(&mut server_write).await.unwrap();
+        switch(&mut server_write, TUBER_PROTOCOL).await.unwrap();
         let mut line = String::new();
         reader.read_line(&mut line).await.unwrap();
         assert_eq!(line, "use orders\r\n");
@@ -596,7 +602,14 @@ mod tests {
             head
         });
         let mut reader = BufReader::new(client_read);
-        let asked = request_upgrade(&mut reader, &mut client_write, "q:80", "/tuber").await;
+        let asked = request_upgrade(
+            &mut reader,
+            &mut client_write,
+            "q:80",
+            "/tuber",
+            TUBER_PROTOCOL,
+        )
+        .await;
         let head = server.await.unwrap();
         let sent = format!(
             "{} | {} | {}",

@@ -22,8 +22,7 @@
 //!
 //! Each run mirrors itself too, as a standby would: at each manifest it
 //! publishes ([`crate::mirror`]), the directory that manifest describes is
-//! taken, from the files or from the segments handed over before their
-//! removal, and started on in the same way. A start there must also change
+//! taken from the files and started on in the same way. A start there must also change
 //! nothing on disk: a manifest names only fsynced bytes, which end on a
 //! record, so there's no torn tail to cut.
 //!
@@ -44,7 +43,7 @@
 
 use super::*;
 use crate::crash_sim::{CrashPoint, Image, Recorder, Rng, Steps};
-use crate::mirror::{Hub, Manifest, Removed, Store, Tap};
+use crate::mirror::{Hub, Manifest, Store};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
@@ -56,10 +55,10 @@ const SIZES: SegmentSizes = SegmentSizes {
 };
 
 /// What a restart should bring back, item by item.
-pub(super) type View = BTreeMap<Item, String>;
+pub(crate) type View = BTreeMap<Item, String>;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Item {
+pub(crate) enum Item {
     Job(u64),
     Cooldown(String, String),
     LastFire(String, String),
@@ -125,26 +124,26 @@ const CON_KEY: &str = "k";
 /// How the server under test runs: its sync mode, and the WAL version it
 /// writes.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Mode {
+pub(crate) struct Mode {
     /// Strict mode: a write is fsynced before it's answered
     /// (`--sync-interval 0`). Otherwise group commits every 100 ms.
-    pub(super) strict: bool,
+    pub(crate) strict: bool,
     /// `--wal-format`.
-    pub(super) format: u32,
+    pub(crate) format: u32,
 }
 
 impl Mode {
-    pub(super) const STRICT: Mode = Mode {
+    pub(crate) const STRICT: Mode = Mode {
         strict: true,
         format: crate::wal::WAL_VERSION,
     };
-    pub(super) const RELAXED: Mode = Mode {
+    pub(crate) const RELAXED: Mode = Mode {
         strict: false,
         format: crate::wal::WAL_VERSION,
     };
 
     /// The same, writing WAL `format`.
-    pub(super) const fn writing(self, format: u32) -> Mode {
+    pub(crate) const fn writing(self, format: u32) -> Mode {
         Mode { format, ..self }
     }
 }
@@ -208,12 +207,10 @@ pub(super) struct Driver {
     joins: u32,
     /// How many buried jobs were given a new body.
     replaced: u32,
-    /// The mirror: the manifests published, the segments handed over, and
-    /// the directory each manifest described, with the steps then.
+    /// The mirror: the manifests published, and the directory each manifest
+    /// described, with the steps then.
     dir: PathBuf,
     manifests: tokio::sync::watch::Receiver<Arc<Manifest>>,
-    tap: Arc<Tap>,
-    removed: HashMap<(Store, u64), Removed>,
     pub(super) mirrored: Vec<(Steps, Image)>,
 }
 
@@ -235,7 +232,6 @@ impl Driver {
         let conn = register(&mut s, 1);
         let history = vec![view(&s)];
         let hub = Hub::new();
-        let tap = hub.tap();
         let manifests = hub.subscribe();
         s.attach_mirror(hub);
         let mut d = Driver {
@@ -253,8 +249,6 @@ impl Driver {
             replaced: 0,
             dir: dir.to_path_buf(),
             manifests,
-            tap,
-            removed: HashMap::new(),
             mirrored: Vec::new(),
         };
         d.mirror();
@@ -262,41 +256,48 @@ impl Driver {
     }
 
     /// If a manifest was published, take the directory it describes, as a
-    /// standby's sender would send it: each segment to where it's durable,
-    /// from the file or, if it's been removed since, from what was handed
-    /// over before.
+    /// standby's sender would send it: each segment to where it's durable. One
+    /// that names a segment removed since is passed over for the next, which
+    /// the engine's tick would publish by now.
     fn mirror(&mut self) {
-        for r in self.tap.take_removed() {
-            self.removed.insert((r.store, r.seq), r);
+        while self.manifests.has_changed().unwrap() {
+            let m = Arc::clone(&self.manifests.borrow_and_update());
+            if let Some(image) = self.described_by(&m) {
+                self.mirrored.push((self.steps, image));
+                return;
+            }
+            self.s.publish_manifest();
+            assert!(
+                self.s.wal.is_none() || self.manifests.has_changed().unwrap(),
+                "manifest {} names a segment that's gone, and so does the next",
+                m.number
+            );
         }
-        if !self.manifests.has_changed().unwrap() {
-            return;
-        }
-        let m = Arc::clone(&self.manifests.borrow_and_update());
+    }
+
+    /// The directory `m` describes; `None` if a segment it names is gone.
+    fn described_by(&self, m: &Manifest) -> Option<Image> {
         let mut files = Vec::new();
         for store in [Store::Wal, Store::Toast] {
             for seg in m.segments(store) {
-                let name = match store {
-                    Store::Wal => format!("binlog.{:06}", seg.seq),
-                    Store::Toast => format!("toast/body.{:06}", seg.seq),
-                };
+                let path = store.path(&self.dir, seg.seq);
                 let mut bytes = vec![0; seg.len as usize];
-                match fs::File::open(self.dir.join(&name)) {
-                    Ok(f) => std::os::unix::fs::FileExt::read_exact_at(&f, &mut bytes, 0),
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                        let r = (self.removed.get(&(store, seg.seq)))
-                            .unwrap_or_else(|| panic!("{name} was removed, not handed over"));
-                        std::os::unix::fs::FileExt::read_exact_at(&*r.file, &mut bytes, 0)
-                    }
-                    Err(e) => Err(e),
+                let read = fs::File::open(&path)
+                    .and_then(|f| std::os::unix::fs::FileExt::read_exact_at(&f, &mut bytes, 0));
+                match read {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+                    Err(e) => panic!(
+                        "manifest {} names {} of {}: {e}",
+                        m.number,
+                        seg.len,
+                        path.display()
+                    ),
                 }
-                .unwrap_or_else(|e| {
-                    panic!("manifest {} names {} of {name}: {e}", m.number, seg.len)
-                });
-                files.push((PathBuf::from(name), bytes));
+                files.push((path.strip_prefix(&self.dir).unwrap().to_path_buf(), bytes));
             }
         }
-        self.mirrored.push((self.steps, Image::of_files(files)));
+        Some(Image::of_files(files))
     }
 
     fn step<R>(&mut self, f: impl FnOnce(&mut ServerState, u64) -> R) -> R {
@@ -789,7 +790,7 @@ fn judge(
     failures
 }
 
-pub(super) fn env(name: &str, default: u64) -> u64 {
+pub(crate) fn env(name: &str, default: u64) -> u64 {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
@@ -1035,7 +1036,7 @@ fn kill_test(mode: Mode) {
 }
 
 /// The WAL version that isn't the default, which the same tests run on too.
-pub(super) const OTHER_FORMAT: u32 = if crate::wal::WAL_VERSION == 10 {
+pub(crate) const OTHER_FORMAT: u32 = if crate::wal::WAL_VERSION == 10 {
     11
 } else {
     10

@@ -802,7 +802,8 @@ fn json_secs(d: Duration) -> String {
     format!("{}.{}", d.as_secs(), frac.trim_end_matches('0'))
 }
 
-fn json_string(s: &mut String, t: &str) {
+/// Add `t` to `s` as a JSON string, quotes and all.
+pub fn json_string(s: &mut String, t: &str) {
     s.push('"');
     for c in t.chars() {
         match c {
