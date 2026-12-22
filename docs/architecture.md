@@ -124,11 +124,12 @@ msg = engine_rx.recv() => {                  // suspend until a message arrives
     process_message(msg);                    // handle the one we just got
 
     if strict {                              // only when batching pays off
-        while pending.len() < MAX_BATCH {
-            match engine_rx.try_recv() {     // non-blocking: empty? exit
-                Ok(m) => process_message(m),
-                Err(_) => break,
+        loop {                               // gather_batch
+            while let Ok(m) = engine_rx.try_recv() {
+                process_message(m);          // up to MAX_BATCH
             }
+            yield_now().await;               // let the connections read
+            if engine_rx.is_empty() { break; }   // or after 4 yields
         }
         sync_wal();                          // ONE fsync covers the whole batch
         drain_pending();                     // release every deferred ack
@@ -138,12 +139,26 @@ msg = engine_rx.recv() => {                  // suspend until a message arrives
 }
 ```
 
-The two phases:
+The three phases:
 
 1. **`recv()`** awaits — the engine yields the runtime until at least one
    message lands on the channel.
 2. **`try_recv()`** in a loop — once we're awake, greedily pull every other
    message that's *already queued* without blocking. This is the drain.
+3. **`yield_now()`** — let the connections with a command to read queue it,
+   then drain again, until a yield brings nothing or there have been 4
+   (`GATHER_YIELDS`).
+
+The yield is what makes group commit work on one thread, the default. A
+connection that queues a command wakes the engine, and tokio runs a task woken
+like that next, ahead of every other task that's ready. So the engine woke to
+a channel with one message in it, and fsynced for that one, while the other
+connections, their sockets readable, waited their turn. With 8 producers and
+one thread, 0.36.0 made 8,000 fsyncs for 8,000 puts. A task that yields goes
+behind those already waiting, and tokio polls the sockets again before coming
+back to it. That's microseconds, against hundreds for an fsync.
+`#[tokio::test]`'s scheduler doesn't run a woken task next, so a test of this
+needs a `new_multi_thread` runtime with one worker.
 
 In strict mode, every command's ack is deferred onto a `pending` list and
 released only after one shared fsync. In relaxed mode each ack goes out
@@ -154,16 +169,18 @@ deliver their `oneshot` replies to client sockets.
 ### Group commit walkthrough (strict mode, 12 concurrent producers)
 
 ```
-t=0    producers 1..12 each fire a put → 12 EngineMsgs queued on the channel
+t=0    producers 1..12 each fire a put → 12 sockets readable
 
-t=tiny engine task wakes:
+t=tiny connection 1 reads its put and queues it, which wakes the engine:
        recv()      → msg 1   → buffer to WAL+TOAST, defer ack
                                 pending = [(tx_1, INSERTED 1)]
+       try_recv()  → Empty
+       yield_now()           → connections 2..12 read and queue theirs
        try_recv()  → msg 2   → ...               → pending = [..., (tx_2, ...)]
        try_recv()  → msg 3                                    [..., (tx_3, ...)]
        ...
        try_recv()  → msg 12                                   [..., (tx_12, ...)]
-       try_recv()  → Empty   → exit drain
+       yield_now() → nothing more → exit
 
 t=tiny state.sync_wal():
          fsync TOAST  (~7 ms)

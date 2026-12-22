@@ -2227,7 +2227,7 @@ pub struct Wal {
     generation: u32,
     _lock: DirLock,
     #[cfg(test)]
-    sync_count: u64,
+    sync_count: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Test-only: when set, every write and sync after this many more fails
     /// as a full disk would.
     #[cfg(test)]
@@ -2384,7 +2384,7 @@ impl Wal {
             generation: 0,
             _lock: lock,
             #[cfg(test)]
-            sync_count: 0,
+            sync_count: Default::default(),
             #[cfg(test)]
             fail_io_after: None,
         };
@@ -2686,7 +2686,8 @@ impl Wal {
     fn record_sync(&mut self) {
         #[cfg(test)]
         {
-            self.sync_count += 1;
+            self.sync_count
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         self.last_sync_at = Instant::now();
         self.synced_ops = self.ops_written;
@@ -3945,7 +3946,14 @@ impl Wal {
     /// Test-only: number of `sync_all` calls observed since the WAL was opened.
     #[cfg(test)]
     pub fn sync_count(&self) -> u64 {
-        self.sync_count
+        self.sync_count.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Test-only: [`sync_count`](Self::sync_count) as it goes on, for a WAL a
+    /// running server has taken.
+    #[cfg(test)]
+    pub fn sync_counter(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+        std::sync::Arc::clone(&self.sync_count)
     }
 
     /// Close a WAL that has failed without flushing its write buffer.

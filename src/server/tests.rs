@@ -5228,6 +5228,74 @@ fn test_strict_batch_wal_write_failure_acks_nothing() {
     );
 }
 
+/// Strict-mode puts from 8 connections that all arrive while the server's one
+/// thread is held, as an fsync holds it. How many fsyncs they took.
+fn syncs_for_puts_that_arrive_together() -> u64 {
+    use std::io::{BufRead, Write};
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = make_wal_state(dir.path(), Duration::ZERO);
+    let syncs = state.wal.as_ref().unwrap().sync_counter();
+
+    // The scheduler `tuber server` runs on. `#[tokio::test]`'s has no slot
+    // for a task just woken to run next, so it can't show the engine going
+    // ahead of the other connections.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let listener = rt.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+    let addr = listener.local_addr().unwrap();
+    rt.spawn(serve(listener, state, 65535, None));
+
+    let mut clients: Vec<_> = (0..8)
+        .map(|_| std::io::BufReader::new(std::net::TcpStream::connect(addr).unwrap()))
+        .collect();
+    let ask = |client: &mut std::io::BufReader<std::net::TcpStream>, line: &str| {
+        client.get_mut().write_all(line.as_bytes()).unwrap();
+    };
+    let answer = |client: &mut std::io::BufReader<std::net::TcpStream>| {
+        let mut line = String::new();
+        client.read_line(&mut line).unwrap();
+        line
+    };
+    for client in &mut clients {
+        ask(client, "use t\r\n");
+        assert_eq!(answer(client), "USING t\r\n");
+    }
+
+    let before = syncs.load(Relaxed);
+    let (holding, held) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    rt.spawn(async move {
+        holding.send(()).unwrap();
+        let _ = released.recv();
+    });
+    held.recv().unwrap();
+    for client in &mut clients {
+        ask(client, "put 0 0 60 1\r\na\r\n");
+    }
+    // A write to a loopback socket can return before the other end can read
+    // it, on macOS at least.
+    std::thread::sleep(Duration::from_millis(50));
+    release.send(()).unwrap();
+    for client in &mut clients {
+        let line = answer(client);
+        assert!(line.starts_with("INSERTED "), "{line:?}");
+    }
+    syncs.load(Relaxed) - before
+}
+
+/// On one thread, the default, a connection that queues a put wakes the
+/// engine, which tokio then runs ahead of the other connections: each put had
+/// an fsync to itself, however many had arrived (0.35.0 and 0.36.0).
+#[test]
+fn puts_that_arrive_together_share_an_fsync_on_one_thread() {
+    assert_eq!(syncs_for_puts_that_arrive_together(), 1);
+}
+
 /// Once the WAL has failed, puts are refused: there is nowhere to persist
 /// them. Holds in relaxed mode too, where the failure is usually first seen
 /// by the tick's backstop fsync. State changes on existing jobs still apply
