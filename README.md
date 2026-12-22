@@ -68,7 +68,7 @@ Tuber is wire-compatible with [beanstalkd](https://github.com/beanstalkd/beansta
 
 Tuber's defining design choice is splitting job storage between RAM and disk. Job *metadata* (state, priority, timing, tags) lives in RAM for fast reserve/release/delete. Large job *bodies* live on disk in an append-only body store, addressed by an opaque `BodyId` in the WAL. Small bodies (≤ 256 B) stay inline inside their WAL record — they're never written to the body store, so they skip the TOAST overhead and per-body fsync coordination entirely.
 
-- **Per-job RAM cost is ~512 bytes for externalised bodies regardless of body size.** A 1 MB job uses the same RAM as a 10 KB job. In practice, 1058 active jobs with 1 MB bodies cost ~1 GiB on disk and ~540 KB in RAM — roughly 2000× more capacity at the same RAM budget vs. an in-memory queue. The queue scales by job *count*, not job *size*.
+- **Per-job RAM cost is ~500 bytes for externalised bodies regardless of body size**, and more [with tags](#sizing---max-jobs-size). A 1 MB job uses the same RAM as a 10 KB job. In practice, 1058 active jobs with 1 MB bodies cost ~1 GiB on disk and ~520 KB in RAM — roughly 2000× more capacity at the same RAM budget vs. an in-memory queue. The queue scales by job *count*, not job *size*.
 - **Cheap fsyncs for large-body workloads.** WAL records for externalised bodies carry metadata plus an 8-byte body reference, so the latency-critical WAL fsync flushes a constant ~100 bytes per record. fsync overhead stays flat as body size grows.
 - **Optional persistence.** Pass `-b <dir>` to enable the WAL + body store. Without it, tuber runs fully in-memory and loses state on restart — fine for ephemeral workloads.
 - **Replay-aware readiness.** When persistence is on, tuber binds the listener *only after* WAL replay completes. Connect-refused during replay, accepting once ready. Docker's `HEALTHCHECK` and external TCP probes get an accurate signal even on a multi-minute replay. See [Readiness & Health Checks](#readiness--health-checks).
@@ -124,7 +124,7 @@ The cost is that tuber can't tell a killed worker from one that's reconnecting, 
 
 Tuber has two independent budgets — RAM and disk — and both gate **only `put`**. Workers can always reserve, release, bury, kick, touch, and delete, even at capacity. The queue keeps draining when it's full; producers get an explicit `OUT_OF_*` rather than a silent crash, and there's no consumer-blocking deadlock of the kind RabbitMQ's memory alarm can produce.
 
-- **Memory budget** — `--max-jobs-size` caps in-memory job footprint (metadata + idempotency tombstones with persistence on; full job bytes without). Defaults to 1 GiB, so backpressure is on out of the box; pass `0` to opt out. PUT returns `OUT_OF_MEMORY` when exhausted — explicit backpressure instead of a silent OOM kill. Workers can always reserve, release, bury, kick, and delete; state transitions never fail due to the budget. The cap also applies at startup, so tuber aborts with a diagnostic instead of OOMing mid-replay.
+- **Memory budget** — `--max-jobs-size` caps in-memory job footprint (metadata + idempotency tombstones with persistence on; full job bytes without). Defaults to 1 GiB, so backpressure is on out of the box; pass `0` to opt out. PUT returns `OUT_OF_MEMORY` when exhausted — explicit backpressure instead of a silent OOM kill. Workers can always reserve, release, bury, kick, and delete; state transitions never fail due to the budget. A start that finds more than the cap on disk serves it, and refuses puts until there's room.
 - **Storage budget** — `--max-storage-bytes` (mandatory with `-b`) caps WAL + body-store disk usage. PUT returns `OUT_OF_STORAGE` once exceeded; state changes always succeed because tuber reserves one WAL segment's headroom for delete/release/bury/kick records. No silent disk-fill outages.
 - **Per-tube statistics** — histograms and percentiles of waits, run times and put-to-done times, bury rate. See [Statistics](#statistics) below.
 - **Prometheus metrics** — `/metrics` endpoint with gauges for queue depth, memory/storage budgets, and per-tube counters.
@@ -721,7 +721,7 @@ tuber server [OPTIONS]
 | `--wal-skip-corrupt` | `TUBER_WAL_SKIP_CORRUPT` | off | Start even when an older WAL or TOAST segment is damaged or a WAL segment can't be read, using what remains and keeping the segment as `<segment>.corrupt`, and the TOAST bodies of the jobs past the damage as `<segment>.corrupt.bodies`. Once those are written the damage is cut away, so a later start doesn't need this again; if they can't be written (a full disk, say), the server still refuses, leaving the segment whole. Without this the server refuses to start, since replaying past a lost delete brings its job back. See [WAL format: corruption handling](docs/wal-format.md#corruption-handling). |
 | `--migrate-wal` | `TUBER_MIGRATE_WAL` | off | Opt in to upgrading a WAL written by an older tuber on startup. Without it the server refuses to start on one, since older versions can't read the files this one writes. Needed once: later starts find a current segment and don't ask again. |
 | `-z`, `--max-job-size` | `TUBER_MAX_JOB_SIZE` | `1m` | Max size of a single job body. **Bodies pass through RAM in full on both `put` and `reserve`** — see [Sizing `--max-job-size`](#sizing---max-job-size) before raising it. Accepts suffixes: `k`, `m`, `g`, `t` (e.g. `64k`). |
-| `--max-jobs-size` | `TUBER_MAX_JOBS_SIZE` | `1g` | Max total in-memory footprint of jobs. With persistence enabled, bodies live on disk and don't count — this caps job *metadata* (~512 B/job) plus `idp:` cooldown tombstones (256 B plus the key), so 1 GiB is roughly 2M resident jobs. Without persistence, bodies are in RAM and counted. PUT returns `OUT_OF_MEMORY` when exceeded; reserve/release/bury/kick/delete always succeed. Pass `0` for unlimited. Accepts suffixes: `k`, `m`, `g`, `t` (e.g. `2g`, `500M`). |
+| `--max-jobs-size` | `TUBER_MAX_JOBS_SIZE` | `1g` | Max total in-memory footprint of jobs. With persistence enabled, bodies over 256 bytes live on disk and don't count — this caps smaller bodies, job *metadata* (~400 bytes a job, [more with tags](#sizing---max-jobs-size)) and `idp:` cooldowns, so 1 GiB is 0.8 to 2.7 million jobs. Without persistence, all bodies are in RAM and counted. PUT returns `OUT_OF_MEMORY` when exceeded; reserve/release/bury/kick/delete always succeed. A start that finds more than this on disk serves it, and refuses puts until there's room. Pass `0` for unlimited. Accepts suffixes: `k`, `m`, `g`, `t` (e.g. `2g`, `500M`). |
 | `--threads` | `TUBER_THREADS` | `1` | Threads that serve connections and run the queue. One costs the least CPU a job; more let a busy server use more cores. [When to add one](docs/statistics.md#threads) |
 | `-V` | `TUBER_VERBOSE` | warn | Verbosity (`-V` info, `-VV` debug) |
 | `--max-connections` | `TUBER_MAX_CONNECTIONS` | derived | Max concurrent client connections. Defaults to the fd soft limit (`ulimit -n`) minus the descriptors TOAST and the WAL currently hold, minus slack — so storage always keeps the descriptors it needs and the ceiling shrinks as the body store grows. Pass `0` for unlimited. See [Connection & file-descriptor lifecycle](docs/connection-lifecycle.md). |
@@ -871,10 +871,34 @@ curl http://queue.example.com/client1/status
   port's. A request has 10 seconds to arrive, in lines of up to 8 KiB and at
   most 100 headers.
 
+#### Sizing `--max-jobs-size`
+
+A job is charged for what it takes in memory, its tags included. With keys of
+about 13 characters, and before its body:
+
+| Job | Charged |
+|---|---|
+| No tags | 400 bytes |
+| `idp:` | 650 bytes |
+| `idp:`, and a `con:` and a `rate:` key that many jobs share | 860 bytes |
+| `idp:`, and a `con:` key of its own | 1,390 bytes |
+| An `idp:` cooldown, once its job is deleted | 340 bytes |
+
+A body is charged as itself if it's kept in memory (nothing up to 23 bytes, and
+rounded up past that), and as about 90 bytes if it's on disk. `current-jobs-size`
+in `stats` has the total, and `mem-allocated-bytes` what tuber's whole process
+has allocated.
+
+The charge is what a job takes at worst, so tuber's jobs take no more than the
+limit, and up to a quarter less. It doesn't cover connections, the replies
+being written to them, or tubes (about 2.6 KB each). So in a container, set the
+limit to no more than about 80% of the container's memory, and less if workers
+reserve large bodies in batches.
+
 #### Sizing `--max-job-size`
 
 With persistence on, a stored body costs almost nothing in RAM: anything over
-256 bytes goes to the body store, and the resident job shrinks to ~512 B of
+256 bytes goes to the body store, and the resident job shrinks to ~500 B of
 metadata. That's what makes a 1 MiB default reasonable where beanstalkd's
 64 KiB once was.
 
@@ -1118,7 +1142,7 @@ tuber check -b <dir> --scratch <dir> [OPTIONS]
 | `-z`, `--max-job-size`, `--max-jobs-size`, `--migrate-wal`, `--wal-skip-corrupt` | as for `tuber server`, env vars included | The server's settings that change what a start does, so a check run with the server's environment checks the start it would make |
 | `--compare` | — | A running server's address, whose `stats` counts go beside the report's |
 
-It exits 0 if the start opens cleanly, 1 if it refuses and nothing is lost (a newer tuber's directory, one that needs `--migrate-wal`, or a job set past `--max-jobs-size`), 2 if it would lose data (damage that stops it, or that `--wal-skip-corrupt` would drop, or jobs whose bodies are gone), and 3 if the check couldn't run: a usage error (clap's usual 2 would read as lost data), or a start on the copy that failed for any other reason, a full scratch filesystem say. A refusal for `--migrate-wal` still migrates the copy, so the counts show the result.
+It exits 0 if the start opens cleanly, 1 if it refuses and nothing is lost (a newer tuber's directory, or one that needs `--migrate-wal`), 2 if it would lose data (damage that stops it, or that `--wal-skip-corrupt` would drop, or jobs whose bodies are gone), and 3 if the check couldn't run: a usage error (clap's usual 2 would read as lost data), or a start on the copy that failed for any other reason, a full scratch filesystem say. A refusal for `--migrate-wal` still migrates the copy, so the counts show the result.
 
 ```bash
 $ docker run --rm -v tuber-data:/data:ro -v /scratch:/scratch \
@@ -1137,6 +1161,8 @@ Bodies     0 missing (their jobs dropped), 0 of deleted jobs and 0 of no job rec
 ```
 
 `Changes` lists each segment the start cuts, sets aside or removes, and marks what a crash leaves (a torn tail, an empty newest segment) as such. For a WAL segment cut at damage it says how many bytes went, not how many jobs: those records can't be read. [WAL dump](#wal-dump) reads them from the copy the start keeps.
+
+`Memory` is what the jobs, cooldowns and schedules are charged against `--max-jobs-size`. A start over it still opens, and `Startup` says that it refuses puts until there's room.
 
 ### WAL dump
 

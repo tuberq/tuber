@@ -89,7 +89,7 @@ in is never refused, so a plain retry is safe.
   that group waits on the new one (or is the new one), so neither could ever
   complete.
 - `OUT_OF_MEMORY` if the job is in 1,000 groups, or the memory budget is full.
-  The names count towards `--max-jobs-size`.
+  Each group counts towards `--max-jobs-size`.
 - `OUT_OF_STORAGE` if the disk budget is full.
 - `JOB_TOO_BIG` if the job's record, with all its groups' names, would no
   longer fit in a WAL segment. That takes segments far smaller than the
@@ -381,6 +381,10 @@ Response: `CANCELLED\r\n`, `NOT_FOUND\r\n`, or `BAD_FORMAT\r\n`
 Release a reserved job back to ready (or delayed).
 
 Response: `RELEASED\r\n`, `BURIED\r\n`, or `NOT_FOUND\r\n`
+
+`BURIED` is beanstalkd's, and tuber never sends it: the server couldn't queue the
+job, for want of memory above all, and buried it instead. It runs again only once
+it's kicked, so a client should report it as a failure to release the job.
 
 ### bury \<id\> \<pri\> [reason=\<name\>]\r\n
 

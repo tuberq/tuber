@@ -26,7 +26,7 @@ pub(crate) use tests::serialize_record;
 
 // --- Constants ---
 
-const WAL_MAGIC: &[u8; 4] = b"TWAL";
+pub const WAL_MAGIC: &[u8; 4] = b"TWAL";
 /// Current WAL format version.
 ///
 /// - v3: original format.
@@ -678,307 +678,6 @@ pub enum WalRecord {
     },
     /// A `con:` key's limit, a `rate:` key's interval or a tube's pause (v10+).
     Setting(StoredSetting),
-}
-
-impl WalRecord {
-    /// Borrow this record as the [`WalEvent`] the live tee would have
-    /// reported for it. Lets a consumer that both scans history with a
-    /// [`WalReader`] and follows the tee run *one* match over both, which
-    /// is what makes "one record shape" (see [`WalEvent`]) true in practice
-    /// rather than only on paper.
-    pub fn as_event(&self) -> WalEvent<'_> {
-        match self {
-            WalRecord::FullJob(job) => WalEvent::Put { job },
-            WalRecord::StateChange(change) => WalEvent::StateChange(change.clone()),
-            WalRecord::Tombstone {
-                job_id,
-                tube,
-                key,
-                expires_epoch_secs,
-            } => WalEvent::Tombstone {
-                job_id: *job_id,
-                tube,
-                key,
-                expires_epoch_secs: *expires_epoch_secs,
-            },
-            WalRecord::IdMark { high_water } => WalEvent::IdMark {
-                high_water: *high_water,
-            },
-            WalRecord::ToastMark(point) => WalEvent::ToastMark(*point),
-            WalRecord::ScheduleSet { owner, entries } => WalEvent::ScheduleSet {
-                owner,
-                entries: ScheduleEntries(entries),
-            },
-            WalRecord::ScheduleFired {
-                owner,
-                name,
-                last_fire,
-            } => WalEvent::ScheduleFired {
-                owner,
-                name,
-                last_fire: *last_fire,
-            },
-            WalRecord::Setting(setting) => WalEvent::Setting(setting),
-        }
-    }
-}
-
-// --- Observation ---
-
-/// Byte-exact location of a record in the WAL: the segment's sequence
-/// number and the offset of the record's first byte within that segment
-/// (header included, so the first record of a segment sits at
-/// `HEADER_SIZE`). Lexicographic order is log order: `a < b` means `a` was
-/// appended before `b`. Positions are stable across restarts — they name
-/// bytes in files, not anything in memory — which makes them usable as a
-/// resume cursor by external readers (backups, replication, audit tails).
-///
-/// The fields are private on purpose. A position is log *identity*, and
-/// identity grows a generation number the moment failover exists: after a
-/// promotion, two divergent logs both have a `seg 7, offset 4096` and only
-/// a generation tells them apart. So external code never assembles one
-/// from parts — it takes positions from this module and persists them via
-/// [`Display`](std::fmt::Display)/[`FromStr`](std::str::FromStr), the one
-/// encoding that can gain a component without invalidating cursors already
-/// written to disk. Ordering derives from field order, so a generation
-/// added as the *first* field keeps `a < b` meaning "earlier in the log".
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Position {
-    seg: u64,
-    offset: u64,
-}
-
-impl Position {
-    /// Sorts below every real position (segments start at 1, records at
-    /// `HEADER_SIZE`), so a reader opened here yields the whole log. This
-    /// is the bootstrap cursor: the WAL is its own base backup.
-    pub const ZERO: Position = Position { seg: 0, offset: 0 };
-
-    /// Which segment this position names, for diagnostics and
-    /// segment-level bookkeeping (retention, pinning a segment against
-    /// deletion while it is scanned). Resuming a read takes the whole
-    /// `Position`, never this on its own.
-    pub fn seg(&self) -> u64 {
-        self.seg
-    }
-
-    /// Byte offset of the record within its segment, for diagnostics.
-    pub fn offset(&self) -> u64 {
-        self.offset
-    }
-}
-
-/// `"<seg>:<offset>"` — the durable form of a cursor, round-tripping
-/// through [`FromStr`](std::str::FromStr). A generation would extend this
-/// to `"<gen>:<seg>:<offset>"`, with the two-field form parsed as
-/// generation 0, so cursors persisted by today's consumers keep working.
-impl std::fmt::Display for Position {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}:{}", self.seg, self.offset)
-    }
-}
-
-impl std::str::FromStr for Position {
-    type Err = ParsePositionError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let (seg, offset) = s.split_once(':').ok_or(ParsePositionError)?;
-        Ok(Position {
-            seg: seg.parse().map_err(|_| ParsePositionError)?,
-            offset: offset.parse().map_err(|_| ParsePositionError)?,
-        })
-    }
-}
-
-/// The string handed to `Position::from_str` was not a cursor this module
-/// emitted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ParsePositionError;
-
-impl std::fmt::Display for ParsePositionError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "invalid WAL position (expected \"<seg>:<offset>\")")
-    }
-}
-
-impl std::error::Error for ParsePositionError {}
-
-/// A WAL record at the moment of its append, in logical (pre-serialization)
-/// form. Field-for-field identical to what `deserialize_record` yields for
-/// the same bytes, so a consumer sees one record shape whether it taps the
-/// live write path or scans segment files.
-#[derive(Debug)]
-pub enum WalEvent<'a> {
-    /// A FullJob record was appended. Covers both client puts and
-    /// compaction migrations (a migration is a rewrite of a live job into
-    /// the tail; replay semantics treat it as a replacement, and observers
-    /// must too). For `BodyRef::External` bodies only the reference is in
-    /// the job — the bytes live in the body store.
-    Put { job: &'a Job },
-    /// A StateChange record was appended.
-    StateChange(StateChange),
-    /// A Tombstone record was appended: an `idp:` cooldown set, or cleared
-    /// when `expires_epoch_secs == 0`.
-    Tombstone {
-        job_id: u64,
-        tube: &'a str,
-        key: &'a str,
-        expires_epoch_secs: u64,
-    },
-    /// An IdMark record was appended — the first record of every segment.
-    IdMark { high_water: u64 },
-    /// A ToastMark record was appended: how far this server's body store
-    /// was durable. Names local TOAST bytes, so it means nothing to a peer;
-    /// reported because it occupies a position like any other record.
-    ToastMark(DurablePoint),
-    /// A ScheduleSet record was appended: `owner`'s recurring schedules,
-    /// replacing its earlier set and every last fire written since. No
-    /// entries once the owner has none.
-    ScheduleSet {
-        owner: &'a str,
-        entries: ScheduleEntries<'a>,
-    },
-    /// A ScheduleFired record was appended: the last fire of `owner`'s
-    /// entry `name`, superseding the one in its set and any earlier record.
-    ScheduleFired {
-        owner: &'a str,
-        name: &'a str,
-        last_fire: Option<Timestamp>,
-    },
-    /// A Setting record was appended: a `con:` key's limit, a `rate:` key's
-    /// interval or a tube's pause, set or cleared.
-    Setting(&'a StoredSetting),
-}
-
-/// The entries of a [`WalEvent::ScheduleSet`], in record order. Borrowed
-/// either way: from the set being written, whose bodies are borrowed from
-/// the server's entries, or from a [`WalRecord::ScheduleSet`] read back,
-/// which owns them. The two hold their bodies differently, hence the view.
-#[derive(Clone, Copy)]
-pub struct ScheduleEntries<'a>(&'a dyn ScheduleEntryList);
-
-impl<'a> ScheduleEntries<'a> {
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.len() == 0
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = ScheduleEntry<'a>> + 'a {
-        let list = self.0;
-        (0..list.len()).map(move |i| list.entry(i))
-    }
-}
-
-impl std::fmt::Debug for ScheduleEntries<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_list().entries(self.iter()).finish()
-    }
-}
-
-/// One entry of a [`WalEvent::ScheduleSet`]: a [`ScheduleRecord`],
-/// borrowed.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ScheduleEntry<'a> {
-    pub line: &'a str,
-    pub body: &'a [u8],
-    pub synced_at: Timestamp,
-    pub last_fire: Option<Timestamp>,
-}
-
-impl<'a, B: AsRef<[u8]>> From<&'a ScheduleRecord<B>> for ScheduleEntry<'a> {
-    fn from(r: &'a ScheduleRecord<B>) -> Self {
-        ScheduleEntry {
-            line: &r.line,
-            body: r.body.as_ref(),
-            synced_at: r.synced_at,
-            last_fire: r.last_fire,
-        }
-    }
-}
-
-/// What [`ScheduleEntries`] reads through: a list of schedule records,
-/// whatever holds their bodies. On the sized holders, since a slice can't
-/// be made a trait object itself.
-trait ScheduleEntryList {
-    fn len(&self) -> usize;
-    fn entry(&self, i: usize) -> ScheduleEntry<'_>;
-}
-
-impl<B: AsRef<[u8]>> ScheduleEntryList for &[ScheduleRecord<B>] {
-    fn len(&self) -> usize {
-        <[_]>::len(self)
-    }
-
-    fn entry(&self, i: usize) -> ScheduleEntry<'_> {
-        (&self[i]).into()
-    }
-}
-
-impl<B: AsRef<[u8]>> ScheduleEntryList for Vec<ScheduleRecord<B>> {
-    fn len(&self) -> usize {
-        Vec::len(self)
-    }
-
-    fn entry(&self, i: usize) -> ScheduleEntry<'_> {
-        (&self[i]).into()
-    }
-}
-
-/// Handles an observer needs beyond the record stream itself, delivered
-/// once by [`Wal::set_observer`]. Everything here is a capability the tee
-/// alone can't provide: resolving external body references, scanning the
-/// history that predates the attach, and knowing where that history ends.
-pub struct ObserverContext {
-    /// Lineage of the log being observed; see [`Wal::promote`]. An
-    /// observer that ships records to a peer needs this to answer "are we
-    /// even talking about the same log" — segment numbers repeat across a
-    /// promotion, so a position alone cannot.
-    pub generation: u32,
-    /// The live body store, if one is attached (the server always attaches
-    /// one before the observer; a bare `Wal` may not). Resolving a
-    /// `BodyRef::External` reference goes through this — reads follow the
-    /// live index, so a body relocated by TOAST compaction still resolves.
-    pub body_store: Option<Arc<BodyStore>>,
-    /// The WAL directory, for opening [`WalReader`]s over history.
-    pub dir: PathBuf,
-    /// Where the tee begins: every record at a position strictly below
-    /// this is history (reachable only via [`WalReader`]); every position
-    /// `on_record` will ever report is at or above it.
-    pub attach_position: Position,
-}
-
-/// Tap into the WAL write path. `on_record` fires synchronously for every
-/// record appended — puts, state changes, tombstones, schedule records,
-/// and the marks a segment opens with or a sync appends — after the
-/// record's bytes have been appended to the segment buffer and its
-/// position assigned — but before any fsync, so an observed record is *not
-/// yet durable*. A consumer that must not run ahead of durability should
-/// buffer until `on_sync` reports a covering position.
-///
-/// Implementations must be fast and infallible: this runs on the engine's
-/// hot path, and there is no way to fail the write from here. Anything
-/// slow (IO, network) belongs behind a channel — and if that channel is
-/// bounded, the observer must drop or disconnect its consumer rather than
-/// block.
-pub trait WalObserver: Send {
-    /// Called once, synchronously, from [`Wal::set_observer`] — before any
-    /// `on_record`. Default: ignore.
-    fn on_attach(&mut self, ctx: ObserverContext) {
-        let _ = ctx;
-    }
-
-    fn on_record(&mut self, pos: Position, event: WalEvent<'_>);
-
-    /// Every record at a position strictly below `end` is durable on disk.
-    /// `end` is the position one-past the last synced byte (i.e. where the
-    /// *next* record will land), not the position of a record. Default:
-    /// ignore.
-    fn on_sync(&mut self, end: Position) {
-        let _ = end;
-    }
 }
 
 // --- Serialization ---
@@ -2342,6 +2041,24 @@ pub(crate) fn list_seqs(dir: &Path, prefix: &str) -> io::Result<Vec<u64>> {
     Ok(seqs)
 }
 
+/// The generation of the WAL in `dir`, the highest in its segments' headers
+/// ([`Wal::generation`]), for a standby, which doesn't open its copy.
+pub fn generation_in(dir: &Path) -> io::Result<u32> {
+    use std::io::Read;
+    let mut generation = 0;
+    for seq in list_segment_seqs(dir)? {
+        let mut head = Vec::new();
+        let file = File::open(segment_path(dir, seq))?;
+        file.take(HEADER_SIZE as u64).read_to_end(&mut head)?;
+        // One a newer tuber wrote has it in the same place.
+        if head.len() == HEADER_SIZE && head.starts_with(WAL_MAGIC) {
+            let word = head[8..12].try_into().expect("4 bytes");
+            generation = generation.max(u32::from_le_bytes(word));
+        }
+    }
+    Ok(generation)
+}
+
 /// A WAL directory, held by this process until it's dropped: a server's, or
 /// a standby's receiver's. `tuber check` holds one shared.
 pub struct DirLock(#[allow(dead_code)] File); // held for flock's side effect
@@ -2390,19 +2107,6 @@ struct WalFile {
     /// records that superseded this file's contents (migration FullJobs,
     /// delete StateChanges) must be durable before the old copy goes away.
     zero_refs_at_op: u64,
-}
-
-impl WalFile {
-    /// Where this file's next record will land — the single definition of
-    /// "a position is a segment's seq plus its written length". Both write
-    /// paths take a record's position from here before appending, and
-    /// [`Wal::end_position`] reads it off the tail file.
-    fn position(&self) -> Position {
-        Position {
-            seg: self.seq,
-            offset: self.bytes_written as u64,
-        }
-    }
 }
 
 /// Configuration for [`Wal::open`].
@@ -2496,12 +2200,6 @@ pub struct Wal {
     startup_changes: Vec<StartupChange>,
     /// Where replay says how far it has got; see [`Wal::set_progress`].
     progress: Progress,
-    /// Optional tap on the write path; see [`WalObserver`]. Absent in
-    /// normal operation — a `None` check is the whole hot-path cost.
-    observer: Option<Box<dyn WalObserver>>,
-    /// Where a standby's sender gets each segment GC removes
-    /// ([`crate::mirror`]). `None` without one.
-    mirror: Option<Arc<crate::mirror::Hub>>,
     /// Lineage this process writes; stamped into the header of every
     /// segment it creates. See [`Wal::promote`].
     generation: u32,
@@ -2655,8 +2353,6 @@ impl Wal {
             settings: HashMap::new(),
             startup_changes: Vec::new(),
             progress: Progress::default(),
-            observer: None,
-            mirror: None,
             generation: 0,
             _lock: lock,
             #[cfg(test)]
@@ -2708,20 +2404,12 @@ impl Wal {
             if let Some(p) = point
                 && (point != self.toast_mark || self.body_refs_since_mark)
             {
-                // Not `f.position()`: `fd` holds `f` mutably here.
-                let pos = Position {
-                    seg: f.seq,
-                    offset: f.bytes_written as u64,
-                };
                 let mark = serialize_toast_mark(p, self.format);
                 fd.write_all(&mark)?;
                 f.bytes_written += mark.len();
                 self.total_disk_bytes += mark.len() as u64;
                 self.toast_mark = point;
                 self.body_refs_since_mark = false;
-                if let Some(obs) = self.observer.as_mut() {
-                    obs.on_record(pos, WalEvent::ToastMark(p));
-                }
             }
             Self::flush_and_fsync(fd, &f.path)?;
             f.durable = f.bytes_written as u64;
@@ -2764,31 +2452,6 @@ impl Wal {
     /// Say how far [`Wal::replay`] has got in `progress`.
     pub fn set_progress(&mut self, progress: Progress) {
         self.progress = progress;
-    }
-
-    /// Attach an observer to the write path; see [`WalObserver`]. Called
-    /// once at startup, before any writes — records appended while no
-    /// observer is attached are only reachable through a file scan. Attach
-    /// the body store first: the [`ObserverContext`] captures whatever is
-    /// set at this moment.
-    pub fn set_observer(&mut self, mut obs: Box<dyn WalObserver>) {
-        obs.on_attach(ObserverContext {
-            generation: self.generation,
-            body_store: self.body_store.clone(),
-            dir: self.dir.clone(),
-            attach_position: self.end_position(),
-        });
-        self.observer = Some(obs);
-    }
-
-    /// Position one-past the end of the log: where the next record will be
-    /// appended. Every existing record sits at a position strictly below
-    /// this. An empty WAL reports the start of the first future segment.
-    pub fn end_position(&self) -> Position {
-        self.files.back().map(WalFile::position).unwrap_or(Position {
-            seg: self.next_seq,
-            offset: HEADER_SIZE as u64,
-        })
     }
 
     /// fsync the body store (if attached) so referenced bodies are durable
@@ -2964,20 +2627,6 @@ impl Wal {
         });
         self.total_disk_bytes += opening_bytes as u64;
 
-        if let Some(obs) = self.observer.as_mut() {
-            let mut offset = HEADER_SIZE as u64;
-            obs.on_record(
-                Position { seg: seq, offset },
-                WalEvent::IdMark {
-                    high_water: self.max_job_id,
-                },
-            );
-            offset += id_mark.len() as u64;
-            if let Some(point) = self.toast_mark {
-                obs.on_record(Position { seg: seq, offset }, WalEvent::ToastMark(point));
-            }
-        }
-
         Ok(())
     }
 
@@ -3006,11 +2655,6 @@ impl Wal {
     /// after everything buffered so far is durable (`sync()` fsyncs the
     /// current file; rotation fsyncs the outgoing file, and all older
     /// files were fsynced at their own rotation).
-    ///
-    /// Being the one place that fact is known is also why the observer's
-    /// durable-frontier callback fires from here rather than from `sync()`:
-    /// rotation's fsync advances the frontier too, and any future fsync
-    /// site inherits the notification instead of silently skipping it.
     fn record_sync(&mut self) {
         #[cfg(test)]
         {
@@ -3018,14 +2662,6 @@ impl Wal {
         }
         self.last_sync_at = Instant::now();
         self.synced_ops = self.ops_written;
-        if self.observer.is_some() {
-            // `end_position` needs `&self`, so it can't run while the
-            // observer is mutably borrowed — hence the two-step lookup.
-            let end = self.end_position();
-            if let Some(obs) = self.observer.as_mut() {
-                obs.on_sync(end);
-            }
-        }
     }
 
     fn rotate_if_needed(&mut self) -> io::Result<()> {
@@ -3066,11 +2702,6 @@ impl Wal {
                 len: f.durable,
             })
             .collect()
-    }
-
-    /// Hand each segment GC removes to `hub` first, for a standby's sender.
-    pub fn set_mirror(&mut self, hub: Arc<crate::mirror::Hub>) {
-        self.mirror = Some(hub);
     }
 
     /// The lineage this WAL writes. Segments stamped with a lower value
@@ -3116,10 +2747,7 @@ impl Wal {
 
     pub fn write_put(&mut self, job: &mut Job) -> io::Result<()> {
         self.max_job_id = self.max_job_id.max(job.id);
-        let record = self.append(
-            &serialize_full_job(job, self.format),
-            WalEvent::Put { job: &*job },
-        )?;
+        let record = self.append(&serialize_full_job(job, self.format))?;
         if matches!(job.body, BodyRef::External(..)) {
             self.body_refs_since_mark = true;
         }
@@ -3189,10 +2817,7 @@ impl Wal {
             Some(JobState::Reserved) => job.session.as_deref().copied(),
             _ => None,
         };
-        self.append(
-            &serialize_state_change(&change, self.format),
-            WalEvent::StateChange(change),
-        )?;
+        self.append(&serialize_state_change(&change, self.format))?;
 
         // Release reservation
         self.reserved_bytes = self
@@ -3230,15 +2855,8 @@ impl Wal {
         expires_epoch_secs: u64,
     ) -> io::Result<Option<RecordRef>> {
         self.max_job_id = self.max_job_id.max(job_id);
-        let record = self.append(
-            &serialize_tombstone(job_id, tube, key, expires_epoch_secs, self.format),
-            WalEvent::Tombstone {
-                job_id,
-                tube,
-                key,
-                expires_epoch_secs,
-            },
-        )?;
+        let record = serialize_tombstone(job_id, tube, key, expires_epoch_secs, self.format);
+        let record = self.append(&record)?;
         Ok((expires_epoch_secs != 0).then(|| self.hold(record)))
     }
 
@@ -3261,13 +2879,7 @@ impl Wal {
                 format!("schedules: {owner}'s set is too large for a WAL record"),
             ));
         }
-        let record = self.append(
-            &serialize_schedule_set(owner, entries, self.format),
-            WalEvent::ScheduleSet {
-                owner,
-                entries: ScheduleEntries(&entries),
-            },
-        )?;
+        let record = self.append(&serialize_schedule_set(owner, entries, self.format))?;
         Ok((!entries.is_empty()).then(|| self.hold(record)))
     }
 
@@ -3280,14 +2892,7 @@ impl Wal {
         name: &str,
         last_fire: Option<Timestamp>,
     ) -> io::Result<RecordRef> {
-        let record = self.append(
-            &serialize_schedule_fired(owner, name, last_fire, self.format),
-            WalEvent::ScheduleFired {
-                owner,
-                name,
-                last_fire,
-            },
-        )?;
+        let record = self.append(&serialize_schedule_fired(owner, name, last_fire, self.format))?;
         Ok(self.hold(record))
     }
 
@@ -3308,10 +2913,7 @@ impl Wal {
     }
 
     fn append_setting(&mut self, setting: StoredSetting, now: Timestamp) -> io::Result<()> {
-        let record = self.append(
-            &serialize_setting(&setting, self.format),
-            WalEvent::Setting(&setting),
-        )?;
+        let record = self.append(&serialize_setting(&setting, self.format))?;
         self.keep_setting(setting, record, now);
         Ok(())
     }
@@ -3356,24 +2958,18 @@ impl Wal {
         Ok(())
     }
 
-    /// Append `record` to the current segment, taking no reference, and tee
-    /// it to the observer as `event`. Every record goes through here, so a
-    /// new kind can't miss the tee; only the marks a segment opens with and
-    /// the one a sync appends are written, and teed, where they're made.
+    /// Append `record` to the current segment, taking no reference.
     /// Group commit: the bytes go into the BufWriter and `dirty` is set,
     /// but nothing is fsynced until the engine drains its channel and calls
     /// [`Wal::sync`]. The op is counted before a caller decrefs what the
     /// record supersedes: that segment's zero-refs stamp must include this
     /// record.
-    fn append(&mut self, record: &[u8], event: WalEvent<'_>) -> io::Result<RecordRef> {
+    fn append(&mut self, record: &[u8]) -> io::Result<RecordRef> {
         #[cfg(test)]
         self.injected_failure()?;
         self.rotate_if_needed()?;
 
         let file = self.current_file_mut()?;
-        // The record's position: assigned here, at layout time, so the
-        // observer tee and any later file scan name this record identically.
-        let pos = file.position();
         let fd = file
             .fd
             .as_mut()
@@ -3384,9 +2980,6 @@ impl Wal {
         self.total_disk_bytes += record.len() as u64;
         self.ops_written += 1;
         self.dirty = true;
-        if let Some(obs) = self.observer.as_mut() {
-            obs.on_record(pos, event);
-        }
         Ok(RecordRef {
             seq,
             len: record.len() as u32,
@@ -4272,15 +3865,7 @@ impl Wal {
             if !unlinkable {
                 break;
             }
-            let (path, seq, durable) = {
-                let f = self.files.front().unwrap();
-                (f.path.clone(), f.seq, f.durable)
-            };
-            // A standby's sender may not have sent it all yet.
-            if let Some(hub) = &self.mirror {
-                let open = || File::open(&path).map(Arc::new);
-                hub.removing(crate::mirror::Store::Wal, seq, durable, open);
-            }
+            let path = self.files.front().unwrap().path.clone();
             #[cfg(test)]
             crate::crash_sim::before("remove", &path);
             if let Err(e) = fs::remove_file(&path) {
@@ -4370,145 +3955,6 @@ impl Wal {
             Some(n) => {
                 self.fail_io_after = Some(n - 1);
                 Ok(())
-            }
-        }
-    }
-}
-
-// --- Positioned reading ---
-
-/// Read-only iterator over WAL records from a starting [`Position`].
-///
-/// A `WalReader` opens segment files independently of any live [`Wal`] —
-/// it takes no locks and shares no state with the writer, so it can run
-/// against a directory the engine is actively appending to. It exists for
-/// consumers that need history before they can follow the live
-/// [`WalObserver`] tee: catch-up scans, backups, audit tails.
-///
-/// The segment list is snapshotted at [`open`](WalReader::open); segments
-/// created afterwards are not visible. To follow a growing log, drain the
-/// reader, then re-open from [`position`](WalReader::position) — re-opening
-/// at a boundary the reader reported is exact (no overlap, no gap), and a
-/// consumer that also interleaves a live tee dedupes by comparing each
-/// teed record's position against its cursor.
-///
-/// Two ends are distinguished deliberately:
-/// - **The durable frontier.** The writer buffers up to `BUF_CAPACITY`
-///   bytes in userland, so the newest segment's tail may be absent or
-///   half-present in the file. A truncated parse *there* is not
-///   corruption — the reader reports "no more records" and its position
-///   stays put, ready to resume once the writer flushes.
-/// - **Real corruption.** A truncated or bad record in any *sealed*
-///   segment (one a newer segment follows) is an error. Unlike
-///   [`Wal::replay`], the reader never quarantines or mutates files —
-///   diagnosis belongs to the owning process, not an external scanner.
-pub struct WalReader {
-    dir: PathBuf,
-    /// Segments still to visit, ascending. The last entry is the snapshot's
-    /// newest — the only one where a truncated tail is benign.
-    seqs: VecDeque<u64>,
-    current: Option<SegmentCursor>,
-    /// Where the next record will be read from; see [`position`](Self::position).
-    pos: Position,
-}
-
-/// One loaded segment mid-iteration. Where we *are* in it is `WalReader::pos`
-/// — the public resume cursor — so there is only ever one cursor to advance.
-struct SegmentCursor {
-    version: u32,
-    data: Vec<u8>,
-}
-
-impl WalReader {
-    /// Open a reader over `dir`, positioned at `from`. Records at
-    /// positions `>= from` will be yielded; use [`Position::ZERO`] to read
-    /// everything. `from` must be a record boundary previously reported by
-    /// this module (an observer tee, a reader, or `ZERO`) — an arbitrary
-    /// offset lands mid-record and reads garbage.
-    pub fn open(dir: impl Into<PathBuf>, from: Position) -> io::Result<WalReader> {
-        let dir = dir.into();
-        let seqs: VecDeque<u64> = list_segment_seqs(&dir)?
-            .into_iter()
-            .filter(|&s| s >= from.seg)
-            .collect();
-        Ok(WalReader {
-            dir,
-            seqs,
-            current: None,
-            pos: from,
-        })
-    }
-
-    /// The resume cursor: the position of the next record this reader
-    /// would yield. After `next_record` returns `Ok(None)` this is where a
-    /// later reader should [`open`](Self::open) from — it only ever moves
-    /// forward, and it never points into the middle of a record.
-    pub fn position(&self) -> Position {
-        self.pos
-    }
-
-    /// Is the segment being read the newest in the snapshot? Only there is
-    /// a truncated tail benign (the writer's buffer, not corruption) —
-    /// `seqs` holds only the segments still *unvisited*, so an empty one
-    /// means nothing follows what we're on.
-    fn is_on_newest(&self) -> bool {
-        self.seqs.is_empty()
-    }
-
-    /// Yield the next record and the position it was read from, or
-    /// `Ok(None)` when the snapshot is exhausted (including a buffered
-    /// tail not yet flushed by the writer — see the type docs).
-    pub fn next_record(&mut self) -> Result<Option<(Position, WalRecord)>, WalError> {
-        loop {
-            let Some(cur) = self.current.as_mut() else {
-                let Some(seq) = self.seqs.pop_front() else {
-                    return Ok(None);
-                };
-                let data = match fs::read(segment_path(&self.dir, seq)) {
-                    Ok(d) => d,
-                    // Compacted away between listing and read: its live
-                    // records were migrated to newer segments we'll visit.
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                    Err(e) => return Err(WalError::Io(e)),
-                };
-                let version = match read_header(&data) {
-                    Ok((v, _generation)) => v,
-                    // A sub-header newest segment is the benign artifact of
-                    // a crash between creation and the header fsync (replay
-                    // removes it quietly for the same reason).
-                    Err(WalError::Truncated) if self.is_on_newest() => return Ok(None),
-                    Err(e) => return Err(e),
-                };
-                // First segment resumes at the cursor; later ones start at
-                // the top. ZERO's offset clamps up to the header.
-                let start = if seq == self.pos.seg {
-                    self.pos.offset.max(HEADER_SIZE as u64)
-                } else {
-                    HEADER_SIZE as u64
-                };
-                self.pos = Position { seg: seq, offset: start };
-                self.current = Some(SegmentCursor { version, data });
-                continue;
-            };
-
-            // `offset > len` happens when resuming at a boundary the writer
-            // has not flushed yet — same answer as an exact-end segment:
-            // nothing more to read here. Dropping the cursor and looping
-            // re-enters the load branch, which returns `Ok(None)` once
-            // `seqs` is empty; no separate last-segment check needed.
-            if self.pos.offset as usize >= cur.data.len() {
-                self.current = None;
-                continue;
-            }
-
-            match deserialize_record(&cur.data[self.pos.offset as usize..], cur.version) {
-                Ok((record, consumed)) => {
-                    let pos = self.pos;
-                    self.pos.offset += consumed as u64;
-                    return Ok(Some((pos, record)));
-                }
-                Err(WalError::Truncated) if self.is_on_newest() => return Ok(None),
-                Err(e) => return Err(e),
             }
         }
     }
@@ -5172,13 +4618,6 @@ mod tests {
             );
         }
 
-        let dir = tempfile::tempdir().unwrap();
-        let mut segment = Vec::new();
-        write_header(&mut segment, WAL_VERSION, 0).unwrap();
-        segment.extend_from_slice(&cut(payload.len() - 1));
-        fs::write(segment_path(dir.path(), 1), segment).unwrap();
-        let mut reader = WalReader::open(dir.path(), Position::ZERO).unwrap();
-        assert!(matches!(reader.next_record(), Err(WalError::InvalidData)));
     }
 
     /// A FullJob as v3 to v5 wrote it, built by hand: the fixed fields, then
@@ -6029,7 +5468,7 @@ mod tests {
             let mut p = Payload::with_capacity(WAL_VERSION, 0);
             p.0.extend_from_slice(&[200, 1, 2, 3]);
             let record = p.frame(RECORD_TYPE_SETTING, 0);
-            wal.append(&record, WalEvent::Setting(&StoredSetting::Unknown))
+            wal.append(&record)
                 .unwrap();
             wal.write_put(&mut make_test_job(1, b"x")).unwrap();
             wal.sync().unwrap();
@@ -7393,37 +6832,6 @@ mod tests {
         assert_eq!(wal.durable_segments()[2].len, on_disk(newest.seq));
     }
 
-    /// GC gives a standby's sender each segment before removing it, so one
-    /// whose standby doesn't have it whole can still send it.
-    #[test]
-    fn test_gc_hands_each_segment_it_removes_to_a_standby() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut wal = Wal::open(dir.path(), WalConfig::with_max_file_size(64)).unwrap();
-        let hub = crate::mirror::Hub::new();
-        let tap = hub.tap();
-        wal.set_mirror(Arc::clone(&hub));
-        for id in 1..=3 {
-            deleted_job(&mut wal, id);
-        }
-        wal.sync().unwrap();
-        let read = |seq| fs::read(segment_path(dir.path(), seq)).unwrap();
-        let before: HashMap<u64, (u64, Vec<u8>)> = (wal.durable_segments().iter())
-            .map(|d| (d.seq, (d.len, read(d.seq))))
-            .collect();
-        wal.gc();
-        let removed = tap.take_removed();
-        assert!(!removed.is_empty());
-        for r in removed {
-            assert_eq!(r.store, crate::mirror::Store::Wal);
-            assert!(!segment_path(dir.path(), r.seq).exists());
-            let (len, bytes) = &before[&r.seq];
-            assert_eq!(r.len, *len);
-            let mut read = vec![0; r.len as usize];
-            std::os::unix::fs::FileExt::read_exact_at(&*r.file, &mut read, 0).unwrap();
-            assert_eq!(&read, bytes);
-        }
-    }
-
     /// GC must not unlink a file whose superseding records (compaction
     /// migrations, deletes) are still buffered. Regression test: gc() ran
     /// at tick start, before the tick's migration writes were fsynced —
@@ -8288,533 +7696,6 @@ mod tests {
             segment_generation(dir.path(), wal.current_seq()),
             2,
             "segments minted after the anomaly must carry the real lineage"
-        );
-    }
-
-    // --- WalObserver seam ---
-
-    #[test]
-    fn test_position_round_trips_through_string() {
-        // The only way an external consumer may persist a cursor, so it has
-        // to survive the trip exactly — an off-by-one here silently reships
-        // or skips a record after a restart.
-        for pos in [
-            Position::ZERO,
-            Position {
-                seg: 1,
-                offset: HEADER_SIZE as u64,
-            },
-            Position {
-                seg: u64::MAX,
-                offset: u64::MAX,
-            },
-        ] {
-            let text = pos.to_string();
-            assert_eq!(text.parse::<Position>().unwrap(), pos, "{text}");
-        }
-    }
-
-    #[test]
-    fn test_position_rejects_junk() {
-        for s in ["", "1", "1:", ":2", "1:2:3", "a:2", "1:-2", "1 : 2"] {
-            assert!(s.parse::<Position>().is_err(), "{s:?} parsed");
-        }
-    }
-
-    /// What a [`RecordingObserver`] keeps per event: enough to identify the
-    /// record without borrowing from the WAL.
-    #[derive(Debug, Clone, PartialEq)]
-    enum SeenRecord {
-        Put {
-            job_id: u64,
-        },
-        StateChange {
-            job_id: u64,
-            new_state: Option<JobState>,
-            reason: StateChangeReason,
-        },
-        Tombstone {
-            job_id: u64,
-            tube: String,
-            key: String,
-            expires_epoch_secs: u64,
-        },
-        IdMark {
-            high_water: u64,
-        },
-        ToastMark(DurablePoint),
-        ScheduleSet {
-            owner: String,
-            entries: Vec<ScheduleRecord>,
-        },
-        ScheduleFired {
-            owner: String,
-            name: String,
-            last_fire: Option<jiff::Timestamp>,
-        },
-        Setting(StoredSetting),
-    }
-
-    /// Observer that records everything it sees behind shared handles the
-    /// test keeps, since the Box itself is owned by the Wal.
-    struct RecordingObserver {
-        events: std::sync::Arc<std::sync::Mutex<Vec<(Position, SeenRecord)>>>,
-        syncs: std::sync::Arc<std::sync::Mutex<Vec<Position>>>,
-    }
-
-    impl SeenRecord {
-        /// The one adapter both the tee and the reader go through — the
-        /// reader reaches it via [`WalRecord::as_event`], which is the point
-        /// of that method.
-        fn of(event: WalEvent<'_>) -> SeenRecord {
-            match event {
-                WalEvent::Put { job } => SeenRecord::Put { job_id: job.id },
-                WalEvent::StateChange(StateChange {
-                    job_id,
-                    new_state,
-                    reason,
-                    ..
-                }) => SeenRecord::StateChange {
-                    job_id,
-                    new_state,
-                    reason,
-                },
-                WalEvent::Tombstone {
-                    job_id,
-                    tube,
-                    key,
-                    expires_epoch_secs,
-                } => SeenRecord::Tombstone {
-                    job_id,
-                    tube: tube.to_string(),
-                    key: key.to_string(),
-                    expires_epoch_secs,
-                },
-                WalEvent::IdMark { high_water } => SeenRecord::IdMark { high_water },
-                WalEvent::ToastMark(point) => SeenRecord::ToastMark(point),
-                WalEvent::ScheduleSet { owner, entries } => SeenRecord::ScheduleSet {
-                    owner: owner.to_string(),
-                    entries: entries
-                        .iter()
-                        .map(|e| ScheduleRecord {
-                            line: e.line.to_string(),
-                            body: e.body.to_vec(),
-                            synced_at: e.synced_at,
-                            last_fire: e.last_fire,
-                        })
-                        .collect(),
-                },
-                WalEvent::ScheduleFired {
-                    owner,
-                    name,
-                    last_fire,
-                } => SeenRecord::ScheduleFired {
-                    owner: owner.to_string(),
-                    name: name.to_string(),
-                    last_fire,
-                },
-                WalEvent::Setting(setting) => SeenRecord::Setting(setting.clone()),
-            }
-        }
-    }
-
-    impl WalObserver for RecordingObserver {
-        fn on_record(&mut self, pos: Position, event: WalEvent<'_>) {
-            let seen = SeenRecord::of(event);
-            self.events.lock().unwrap().push((pos, seen));
-        }
-
-        fn on_sync(&mut self, end: Position) {
-            self.syncs.lock().unwrap().push(end);
-        }
-    }
-
-    type SharedEvents = std::sync::Arc<std::sync::Mutex<Vec<(Position, SeenRecord)>>>;
-    type SharedSyncs = std::sync::Arc<std::sync::Mutex<Vec<Position>>>;
-
-    fn attach_recording_observer(wal: &mut Wal) -> (SharedEvents, SharedSyncs) {
-        let events: SharedEvents = Default::default();
-        let syncs: SharedSyncs = Default::default();
-        wal.set_observer(Box::new(RecordingObserver {
-            events: events.clone(),
-            syncs: syncs.clone(),
-        }));
-        (events, syncs)
-    }
-
-    #[test]
-    fn test_observer_positions_are_record_boundaries() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut wal = Wal::open(dir.path(), WalConfig::with_max_file_size(1024 * 1024)).unwrap();
-        let (events, _syncs) = attach_recording_observer(&mut wal);
-
-        let mut job1 = make_test_job(1, b"one");
-        let mut job2 = make_test_job(2, b"two");
-        wal.write_put(&mut job1).unwrap();
-        wal.write_put(&mut job2).unwrap();
-        wal.write_state_change(
-            &mut job1,
-            Some(JobState::Buried),
-            5,
-            Duration::ZERO,
-            0,
-            StateChangeReason::Bury,
-        )
-        .unwrap();
-        wal.write_state_change(&mut job2, None, 0, Duration::ZERO, 0, StateChangeReason::None)
-            .unwrap();
-        wal.sync().unwrap(); // flush the BufWriter so the file scan below sees every byte
-
-        let events = events.lock().unwrap();
-        assert_eq!(
-            events
-                .iter()
-                .map(|(_, e)| e.clone())
-                .collect::<Vec<_>>(),
-            vec![
-                // The put that opens the segment counts in its mark.
-                SeenRecord::IdMark { high_water: 1 },
-                SeenRecord::Put { job_id: 1 },
-                SeenRecord::Put { job_id: 2 },
-                SeenRecord::StateChange {
-                    job_id: 1,
-                    new_state: Some(JobState::Buried),
-                    reason: StateChangeReason::Bury,
-                },
-                SeenRecord::StateChange {
-                    job_id: 2,
-                    new_state: None,
-                    reason: StateChangeReason::None,
-                },
-            ],
-        );
-
-        // Positions: the segment's id mark starts right after the header,
-        // the first put right after that, strictly increasing thereafter.
-        assert_eq!(events[0].0, Position { seg: 1, offset: HEADER_SIZE as u64 });
-        assert_eq!(
-            events[1].0,
-            Position { seg: 1, offset: (HEADER_SIZE + ID_MARK_RECORD_SIZE) as u64 }
-        );
-        for w in events.windows(2) {
-            assert!(w[0].0 < w[1].0, "positions must increase: {:?}", *events);
-        }
-
-        // Every observed position must be a parseable record boundary in
-        // the segment file, and parse to the same record the tee reported.
-        let seg_path = wal.file_path(1);
-        let data = fs::read(&seg_path).unwrap();
-        let (version, _) = read_header(&data).unwrap();
-        for (pos, seen) in events.iter() {
-            let (rec, _consumed) =
-                deserialize_record(&data[pos.offset as usize..], version).unwrap_or_else(|e| {
-                    panic!("offset {} is not a record boundary: {:?}", pos.offset, e)
-                });
-            assert_eq!(&SeenRecord::of(rec.as_event()), seen, "tee/file record mismatch at {pos:?}");
-        }
-    }
-
-    #[test]
-    fn test_observer_position_tracks_rotation() {
-        let dir = tempfile::tempdir().unwrap();
-        // Force rotation after every record: any bytes_written past the
-        // header exceeds this max on the next write's rotate check.
-        let mut wal =
-            Wal::open(dir.path(), WalConfig::with_max_file_size(HEADER_SIZE + 1)).unwrap();
-        let (events, syncs) = attach_recording_observer(&mut wal);
-
-        let mut job1 = make_test_job(1, b"one");
-        let mut job2 = make_test_job(2, b"two");
-        wal.write_put(&mut job1).unwrap();
-        wal.write_put(&mut job2).unwrap();
-
-        // Each segment opens with its id mark; the put follows it.
-        let first_record = (HEADER_SIZE + ID_MARK_RECORD_SIZE) as u64;
-        let puts: Vec<Position> = events
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(_, e)| matches!(e, SeenRecord::Put { .. }))
-            .map(|(pos, _)| *pos)
-            .collect();
-        assert_eq!(puts[0], Position { seg: 1, offset: first_record });
-        assert_eq!(
-            puts[1],
-            Position { seg: 2, offset: first_record },
-            "second put must land at the top of the rotated segment"
-        );
-
-        // Rotation fsyncs the outgoing segment, so the durable frontier
-        // advances past the first record without any sync() call — the
-        // reason on_sync hangs off record_sync rather than off sync().
-        let syncs = syncs.lock().unwrap();
-        assert!(
-            syncs.iter().any(|end| *end > puts[0]),
-            "rotation's fsync must report a frontier covering seg 1: {syncs:?}"
-        );
-    }
-
-    #[test]
-    fn test_observer_sync_covers_all_records() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut wal = Wal::open(dir.path(), WalConfig::with_max_file_size(1024 * 1024)).unwrap();
-        let (events, syncs) = attach_recording_observer(&mut wal);
-
-        let mut job = make_test_job(9, b"nine");
-        wal.write_put(&mut job).unwrap();
-        wal.sync().unwrap();
-
-        {
-            let events = events.lock().unwrap();
-            let syncs = syncs.lock().unwrap();
-            assert_eq!(syncs.len(), 1, "one fsync, one on_sync");
-            let end = syncs[0];
-            assert!(
-                events.iter().all(|(pos, _)| *pos < end),
-                "every record must sit strictly below the synced end: {:?} !< {:?}",
-                events,
-                end
-            );
-            assert_eq!(end, wal.end_position());
-        }
-
-        // A clean sync (nothing dirty) must not report again.
-        wal.sync().unwrap();
-        assert_eq!(syncs.lock().unwrap().len(), 1);
-    }
-
-    /// The tee reports every record the segment files hold, at the position
-    /// it holds it — not just puts and state changes, but tombstones,
-    /// schedule records, and the marks a segment opens with or a sync
-    /// appends. A record the tee missed would be invisible to a consumer
-    /// that follows it past the attach.
-    #[test]
-    fn test_observer_tees_every_record_in_the_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let bs = Arc::new(BodyStore::open(&dir.path().join("toast"), 4096).unwrap());
-        let mut wal = Wal::open(dir.path(), WalConfig::with_max_file_size(512)).unwrap();
-        wal.set_body_store(Arc::clone(&bs));
-        let (events, _syncs) = attach_recording_observer(&mut wal);
-
-        for id in 1..=6 {
-            let mut job = put_with_toast_body(&mut wal, &bs, id);
-            wal.write_tombstone("test-tube", &format!("k{id}"), id, 1_900_000_000)
-                .unwrap();
-            wal.write_state_change(&mut job, None, 0, Duration::ZERO, 0, StateChangeReason::None)
-                .unwrap();
-            wal.write_tombstone("test-tube", &format!("k{id}"), id, 0).unwrap();
-            // A set as the server writes one, its bodies borrowed.
-            let body = format!("{{\"n\":{id}}}");
-            let set = [ScheduleRecord {
-                line: format!("s{id} jobs 0 0 60 {} @hourly", body.len()),
-                body: body.as_bytes(),
-                synced_at: ts("2026-10-11T03:00:30Z"),
-                last_fire: None,
-            }];
-            wal.write_schedule_set("app", &set).unwrap();
-            wal.write_schedule_fired("app", &format!("s{id}"), Some(ts("2026-10-11T04:00:00Z")))
-                .unwrap();
-            wal.write_setting(&con_limit("shopify", Some(id as u32)))
-                .unwrap();
-            wal.sync().unwrap();
-        }
-        // The owner's removal: a set with no entries.
-        wal.write_schedule_set::<&[u8]>("app", &[]).unwrap();
-        wal.sync().unwrap();
-        assert!(wal.file_count() > 1, "the test needs a rotation");
-
-        let mut in_files = Vec::new();
-        for seq in wal.oldest_seq()..=wal.current_seq() {
-            let data = fs::read(wal.file_path(seq)).unwrap();
-            let (version, _) = read_header(&data).unwrap();
-            let mut offset = HEADER_SIZE;
-            while offset < data.len() {
-                let (rec, consumed) = deserialize_record(&data[offset..], version).unwrap();
-                let pos = Position { seg: seq, offset: offset as u64 };
-                in_files.push((pos, SeenRecord::of(rec.as_event())));
-                offset += consumed;
-            }
-        }
-        let teed = events.lock().unwrap().clone();
-        for kind in [
-            "Tombstone",
-            "IdMark",
-            "ToastMark",
-            "ScheduleSet",
-            "ScheduleFired",
-            "Setting",
-        ] {
-            assert!(
-                in_files
-                    .iter()
-                    .any(|(_, r)| format!("{r:?}").starts_with(kind)),
-                "the test should write a {kind}"
-            );
-        }
-        let removal = SeenRecord::ScheduleSet {
-            owner: "app".into(),
-            entries: vec![],
-        };
-        assert!(
-            in_files.iter().any(|(_, r)| *r == removal),
-            "the test should write an empty set"
-        );
-        assert_eq!(teed, in_files);
-    }
-
-    #[test]
-    fn test_observer_attach_context() {
-        struct CtxObserver {
-            got: std::sync::Arc<std::sync::Mutex<Option<(bool, PathBuf, Position)>>>,
-        }
-        impl WalObserver for CtxObserver {
-            fn on_attach(&mut self, ctx: ObserverContext) {
-                *self.got.lock().unwrap() =
-                    Some((ctx.body_store.is_some(), ctx.dir, ctx.attach_position));
-            }
-            fn on_record(&mut self, _pos: Position, _event: WalEvent<'_>) {}
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let mut wal = Wal::open(dir.path(), WalConfig::with_max_file_size(1024 * 1024)).unwrap();
-        // Pre-attach history: the context must point one past it.
-        let mut job = make_test_job(1, b"history");
-        wal.write_put(&mut job).unwrap();
-        let expected = wal.end_position();
-
-        let got = std::sync::Arc::new(std::sync::Mutex::new(None));
-        wal.set_observer(Box::new(CtxObserver {
-            got: std::sync::Arc::clone(&got),
-        }));
-
-        let (has_body_store, ctx_dir, attach_pos) =
-            got.lock().unwrap().take().expect("on_attach must fire");
-        assert!(!has_body_store, "no body store was attached to this Wal");
-        assert_eq!(ctx_dir, dir.path());
-        assert_eq!(
-            attach_pos, expected,
-            "attach position must be one past existing history"
-        );
-    }
-
-    // --- WalReader ---
-
-    /// Drain a reader into `(Position, SeenRecord)` pairs — the same shape
-    /// the observer tee records, so tests can compare the two directly.
-    fn drain_reader(reader: &mut WalReader) -> Vec<(Position, SeenRecord)> {
-        let mut out = Vec::new();
-        while let Some((pos, record)) = reader.next_record().unwrap() {
-            out.push((pos, SeenRecord::of(record.as_event())));
-        }
-        out
-    }
-
-    #[test]
-    fn test_reader_yields_what_the_tee_saw() {
-        let dir = tempfile::tempdir().unwrap();
-        // Tiny max segment size so the log spans several segments — the
-        // reader must walk rotations exactly as the tee positioned them.
-        let mut wal =
-            Wal::open(dir.path(), WalConfig::with_max_file_size(HEADER_SIZE + 1)).unwrap();
-        let (events, _syncs) = attach_recording_observer(&mut wal);
-
-        let mut job1 = make_test_job(1, b"one");
-        let mut job2 = make_test_job(2, b"two");
-        let mut job3 = make_test_job(3, b"three");
-        wal.write_put(&mut job1).unwrap();
-        wal.write_put(&mut job2).unwrap();
-        wal.write_state_change(
-            &mut job1,
-            Some(JobState::Buried),
-            5,
-            Duration::ZERO,
-            0,
-            StateChangeReason::Bury,
-        )
-        .unwrap();
-        wal.write_put(&mut job3).unwrap();
-        wal.write_state_change(&mut job2, None, 0, Duration::ZERO, 0, StateChangeReason::None)
-            .unwrap();
-        wal.sync().unwrap(); // flush so the reader can see every byte
-
-        let mut reader = WalReader::open(dir.path(), Position::ZERO).unwrap();
-        let read = drain_reader(&mut reader);
-        assert_eq!(read, *events.lock().unwrap());
-        assert_eq!(
-            reader.position(),
-            wal.end_position(),
-            "a drained reader's cursor is the log's end"
-        );
-    }
-
-    #[test]
-    fn test_reader_resumes_from_mid_log_position() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut wal =
-            Wal::open(dir.path(), WalConfig::with_max_file_size(HEADER_SIZE + 1)).unwrap();
-        let (events, _syncs) = attach_recording_observer(&mut wal);
-
-        for id in 1..=5 {
-            let mut job = make_test_job(id, b"x");
-            wal.write_put(&mut job).unwrap();
-        }
-        wal.sync().unwrap();
-        let events = events.lock().unwrap();
-
-        // Read two records, capture the cursor, then resume with a fresh
-        // reader — exactly the drain/re-open loop a follower runs.
-        let mut first = WalReader::open(dir.path(), Position::ZERO).unwrap();
-        first.next_record().unwrap().unwrap();
-        first.next_record().unwrap().unwrap();
-        let cursor = first.position();
-        drop(first);
-
-        let mut resumed = WalReader::open(dir.path(), cursor).unwrap();
-        let rest = drain_reader(&mut resumed);
-        assert_eq!(
-            rest, events[2..],
-            "resume must yield exactly the records after the cursor"
-        );
-
-        // Resuming from the tee's own positions works identically: open at
-        // the 4th record's teed position, get it and everything after.
-        let mut from_tee = WalReader::open(dir.path(), events[3].0).unwrap();
-        assert_eq!(drain_reader(&mut from_tee), events[3..]);
-    }
-
-    #[test]
-    fn test_reader_stops_at_buffered_tail_then_sees_it_after_flush() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut wal = Wal::open(dir.path(), WalConfig::with_max_file_size(1024 * 1024)).unwrap();
-
-        // Unsynced: the record sits in the BufWriter, invisible to a file
-        // read — only the id mark the segment opened with is on disk. The
-        // reader must report a clean end after it, not an error, and hold
-        // its cursor at the unflushed boundary.
-        let mut job = make_test_job(1, b"buffered");
-        wal.write_put(&mut job).unwrap();
-
-        let mut reader = WalReader::open(dir.path(), Position::ZERO).unwrap();
-        assert_eq!(
-            drain_reader(&mut reader),
-            vec![(
-                Position { seg: 1, offset: HEADER_SIZE as u64 },
-                // The put that opens the segment counts in its mark.
-                SeenRecord::IdMark { high_water: 1 }
-            )]
-        );
-        let cursor = reader.position();
-        assert_eq!(
-            cursor,
-            Position { seg: 1, offset: (HEADER_SIZE + ID_MARK_RECORD_SIZE) as u64 }
-        );
-
-        // After the flush, resuming from that cursor yields the record.
-        wal.sync().unwrap();
-        let mut resumed = WalReader::open(dir.path(), cursor).unwrap();
-        assert_eq!(
-            drain_reader(&mut resumed),
-            vec![(cursor, SeenRecord::Put { job_id: 1 })]
         );
     }
 

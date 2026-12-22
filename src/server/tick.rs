@@ -25,24 +25,10 @@ impl ServerState {
                     .and_then(|t| t.delay.pop().map(|(_, id)| id));
 
                 if let Some(job_id) = job_id {
-                    let hold_for_group = self
-                        .jobs
-                        .get(&job_id)
-                        .is_some_and(|j| self.held_by_group(j));
-
-                    if hold_for_group {
-                        // Keep as delayed with no deadline; add to group waiting list
-                        if let Some(job) = self.jobs.get_mut(&job_id) {
-                            job.deadline_at = None;
-                        }
-                        if let Some(ag) = self
-                            .jobs
-                            .get(&job_id)
-                            .and_then(|j| j.after_group().map(str::to_owned))
-                        {
-                            self.hold_for_group(&ag, job_id, tube_name);
-                        }
-                    } else if let Some(job) = self.jobs.get_mut(&job_id) {
+                    if self.hold_due_job(job_id, tube_name) {
+                        continue;
+                    }
+                    if let Some(job) = self.jobs.get_mut(&job_id) {
                         let released_by_group = job.after_group().is_some() && job.never_ready();
                         Self::set_job_state(&mut self.cons, &mut self.rates, &mut self.state_times, job, JobState::Ready);
                         job.deadline_at = None;
@@ -341,6 +327,26 @@ impl ServerState {
         }
     }
 
+    /// Hold delayed job `id`, which is due and in no delay queue, if its
+    /// group isn't complete: whether it was held. It stays delayed, with no
+    /// deadline.
+    fn hold_due_job(&mut self, id: u64, tube_name: &str) -> bool {
+        let Some(job) = self.jobs.get(&id) else {
+            return false;
+        };
+        if !self.held_by_group(job) {
+            return false;
+        }
+        let Some(group) = job.after_group().map(str::to_owned) else {
+            return false;
+        };
+        if let Some(job) = self.jobs.get_mut(&id) {
+            job.deadline_at = None;
+        }
+        self.hold_for_group(&group, id, tube_name);
+        true
+    }
+
     /// Whether `tube` has a job that only lacks a worker: one that's ready,
     /// and that no pause or `con:` or `rate:` key is holding back. A worker
     /// waiting for a job would have been given it.
@@ -410,6 +416,11 @@ impl ServerState {
         // afterwards in that order.
         let mut buried_pending: Vec<(u64, u64, std::sync::Arc<str>)> = Vec::new();
 
+        // Due jobs their groups may still hold, which can be told only once
+        // every group's jobs are counted.
+        let mut due_waits: Vec<(Instant, u64, std::sync::Arc<str>)> = Vec::new();
+        let now = Instant::now();
+
         for id in ids {
             let Some(job) = self.jobs.get(&id) else {
                 continue;
@@ -444,11 +455,15 @@ impl ServerState {
                     }
                 }
                 JobState::Delayed => {
-                    // An after-job its group still holds replays as delayed,
-                    // and the tick holds it again when it comes due. One its
-                    // group released stays released (`held_by_group`).
-                    let deadline = deadline_at.unwrap_or_else(|| Instant::now() + delay);
-                    if let Some(tube) = self.tubes.get_mut(&*tube_name) {
+                    // An after-job its group still holds replays as delayed
+                    // and due. One its group released stays released
+                    // (`held_by_group`).
+                    let deadline = deadline_at.unwrap_or(now + delay);
+                    if deadline <= now
+                        && self.jobs.get(&id).is_some_and(|j| j.after_group().is_some())
+                    {
+                        due_waits.push((deadline, id, tube_name.clone()));
+                    } else if let Some(tube) = self.tubes.get_mut(&*tube_name) {
                         tube.delay.insert((deadline, id), id);
                     }
                     self.stats.total_jobs_ct += 1;
@@ -508,6 +523,18 @@ impl ServerState {
                 for group in &groups {
                     self.add_group_wait(group, &after, id);
                 }
+            }
+        }
+
+        // Hold those jobs again now rather than at the first tick, which can
+        // come after a client's first command: its stats would miss them. The
+        // rest are left to the tick, as it writes each one's release to the
+        // WAL, and there's none attached yet.
+        for (deadline, id, tube_name) in due_waits {
+            if !self.hold_due_job(id, &tube_name)
+                && let Some(tube) = self.tubes.get_mut(&*tube_name)
+            {
+                tube.delay.insert((deadline, id), id);
             }
         }
 

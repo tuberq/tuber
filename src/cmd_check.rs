@@ -70,7 +70,7 @@ pub struct CheckArgs {
     )]
     pub max_job_size: u32,
 
-    /// As for `tuber server`: a start refuses a job set larger in memory.
+    /// As for `tuber server`: a start over it serves, but refuses puts.
     /// 0 for unlimited.
     #[arg(
         long,
@@ -277,11 +277,12 @@ fn check(args: &CheckArgs, report: &mut Report) -> Result<i32, String> {
     };
     let needs_migrate = versions.filter(|v| v.newest < wal_format).map(|v| v.min);
 
+    let max_job_bytes = (args.max_jobs_size != 0).then_some(args.max_jobs_size);
     let started = Instant::now();
     let outcome = crate::server::check_startup(CheckConfig {
         dir: &copy.0,
         max_job_size: args.max_job_size,
-        max_job_bytes: (args.max_jobs_size != 0).then_some(args.max_jobs_size),
+        max_job_bytes,
         migrate_wal: args.migrate_wal || needs_migrate.is_some(),
         wal_skip_corrupt: args.wal_skip_corrupt,
         promote: args.promote || is_standbys,
@@ -335,11 +336,25 @@ fn check(args: &CheckArgs, report: &mut Report) -> Result<i32, String> {
         for (flag, _, does, _) in &takes {
             opens.push_str(&format!(", {does} ({flag})"));
         }
+        if max_job_bytes.is_some_and(|max| check.memory > max) {
+            opens.push_str(", but refuses puts until it's under --max-jobs-size (see Memory)");
+        }
         (opens, OPENS)
     };
     report.line("Startup", startup);
     report.line("Took", format!("{took:.1} s to start"));
     write_counts(report, &check, &in_source);
+    report.line(
+        "Memory",
+        match max_job_bytes {
+            Some(max) => format!(
+                "{} of {} (--max-jobs-size)",
+                format_bytes(check.memory),
+                format_bytes(max)
+            ),
+            None => format!("{} (no --max-jobs-size)", format_bytes(check.memory)),
+        },
+    );
     Ok(status)
 }
 
@@ -354,13 +369,10 @@ fn stopped(
     let inner = err.get_ref();
     let (verdict, status) = if inner.is_some_and(|e| e.is::<Damaged>()) {
         ("would lose data", LOSES_DATA)
-    } else if inner.is_some_and(|e| e.is::<NewerFormat>() || e.is::<standby::Refused>())
-        || err.kind() == io::ErrorKind::OutOfMemory
-    {
-        // A newer tuber's segment, a standby's copy that can't be promoted,
-        // or a job set past --max-jobs-size. The --migrate-wal gate is the
-        // other refusal, which a start on the copy never reaches: `check`
-        // migrates it.
+    } else if inner.is_some_and(|e| e.is::<NewerFormat>() || e.is::<standby::Refused>()) {
+        // A newer tuber's segment, or a standby's copy that can't be
+        // promoted. The --migrate-wal gate is the other refusal, which a
+        // start on the copy never reaches: `check` migrates it.
         ("refuses", REFUSES)
     } else {
         // Not something a start refuses on a directory: it failed on the

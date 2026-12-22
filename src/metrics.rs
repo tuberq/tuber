@@ -132,7 +132,11 @@ where
         writer.write_all(reply.as_bytes()).await?;
     } else if request_line.starts_with("GET /metrics") {
         let gathered = match status.queue_addr() {
-            Some(addr) => gather_metrics(addr).await,
+            Some(addr) => gather_metrics(addr)
+                .await
+                .map(|m| m + &status.mirror_metrics()),
+            // It has no queue to ask, only its end of the link.
+            None if status.is_standby() => Ok(status.mirror_metrics()),
             // Not just for a better message: until the queue's port is ours,
             // another server may have it, and these would be its metrics.
             None => Err(io::Error::other("the server is starting")),
@@ -471,7 +475,7 @@ async fn gather_metrics(beanstalk_addr: &str) -> io::Result<String> {
     prom_gauge(
         &mut out,
         "tuber_jobs_size_bytes",
-        "Current in-memory size of all jobs (bodies + per-job overhead + tombstones)",
+        "Memory charged for jobs, their keys and groups, and idp: cooldowns",
         &stats,
         "current-jobs-size",
     );

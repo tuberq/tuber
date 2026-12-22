@@ -647,6 +647,11 @@ impl Job {
         self.ext.get_or_insert_with(Default::default)
     }
 
+    /// The job's tags, if it has any.
+    pub fn ext(&self) -> Option<&JobExt> {
+        self.ext.as_deref()
+    }
+
     /// Store `ext` unless it is empty (all keys `None`).
     pub fn set_ext(&mut self, ext: JobExt) {
         self.ext = if ext.is_empty() {

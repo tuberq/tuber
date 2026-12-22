@@ -5,6 +5,7 @@
 //! `src/main.rs` is the one place the two meet. The `#[global_allocator]`
 //! stays in `main`.
 
+use std::pin::Pin;
 use std::time::Duration;
 
 use clap::parser::ValueSource;
@@ -157,9 +158,9 @@ pub struct ServerArgs {
     /// + idempotency tombstones).
     ///
     /// PUT returns OUT_OF_MEMORY once exceeded;
-    /// reserve/release/bury/kick/delete always succeed. Also enforced at
-    /// startup: replay aborts if the binlog would exceed the budget in
-    /// memory. Accepts suffixes: k, m, g, t (e.g. 2g, 500M, 100k).
+    /// reserve/release/bury/kick/delete always succeed. A start whose
+    /// binlog holds more than this serves it, and refuses PUTs until
+    /// there's room. Accepts suffixes: k, m, g, t (e.g. 2g, 500M, 100k).
     /// Pass 0 for unlimited.
     #[arg(
         long,
@@ -462,6 +463,15 @@ enum Commands {
 /// logged, and the process exits 1, as for any other startup failure.
 pub type HookError = Box<dyn std::error::Error + Send + Sync>;
 
+/// What `server` runs, as [`run`]'s hook has it.
+pub enum Start {
+    /// The server, with the config as the hook left it.
+    Server,
+    /// This in its place: `ee/`'s receiver, given `--follow`. An error from it
+    /// is one from the server.
+    Instead(Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>>),
+}
+
 /// tuber's command line, before `customize` changes it. Only [`run`]
 /// builds it, after the env alias: clap reads an arg's env var when the arg
 /// is built, so a command built before the alias never sees it.
@@ -475,8 +485,9 @@ fn command() -> Command {
 ///
 /// For `server`, `configure` gets the subcommand's matches, which hold the
 /// flags `ee/` added, and the [`ServerConfig`] tuber's own flags
-/// describe, and can change it before the server starts. It runs inside the
-/// tokio runtime, so it can spawn tasks. An error from it stops startup.
+/// describe, and can change it before the server starts, or have something
+/// else run instead ([`Start`]). It runs inside the tokio runtime, so it can
+/// spawn tasks. An error from it stops startup.
 ///
 /// Exits the process on a usage error (2) or a failure (1), as `tuber` does.
 /// It creates the tokio runtime itself, after applying the deprecated
@@ -485,7 +496,7 @@ fn command() -> Command {
 pub fn run<C, F>(customize: C, configure: F)
 where
     C: FnOnce(Command) -> Command,
-    F: FnOnce(&ArgMatches, &mut ServerConfig) -> Result<(), HookError>,
+    F: FnOnce(&ArgMatches, &mut ServerConfig) -> Result<Start, HookError>,
 {
     alias_deprecated_env();
     let matches = customize(command()).try_get_matches().unwrap_or_else(|e| {
@@ -533,13 +544,13 @@ fn start_config<F>(
     args: ServerArgs,
     server: &ArgMatches,
     configure: F,
-) -> Result<ServerConfig, HookError>
+) -> Result<(ServerConfig, Start), HookError>
 where
-    F: FnOnce(&ArgMatches, &mut ServerConfig) -> Result<(), HookError>,
+    F: FnOnce(&ArgMatches, &mut ServerConfig) -> Result<Start, HookError>,
 {
     let mut config = server_config(args, server);
-    configure(server, &mut config)?;
-    Ok(config)
+    let start = configure(server, &mut config)?;
+    Ok((config, start))
 }
 
 /// The config `server`'s flags describe, warning about any persistence flag
@@ -658,14 +669,13 @@ fn server_config(args: ServerArgs, server: &ArgMatches) -> ServerConfig {
         // 0 means disabled, matching the other 0-is-no-limit knobs.
         conn_idle_timeout: (conn_idle_timeout != 0).then(|| Duration::from_secs(conn_idle_timeout)),
         tcp_keepalive: (tcp_keepalive != 0).then(|| Duration::from_secs(tcp_keepalive)),
-        wal_observer: None,
         mirror: None,
     }
 }
 
 async fn dispatch<F>(cli: Cli, matches: &ArgMatches, configure: F)
 where
-    F: FnOnce(&ArgMatches, &mut ServerConfig) -> Result<(), HookError>,
+    F: FnOnce(&ArgMatches, &mut ServerConfig) -> Result<Start, HookError>,
 {
     match cli.command {
         Commands::Server(args) => {
@@ -678,14 +688,18 @@ where
                 _ => tracing::Level::DEBUG,
             };
             crate::telemetry::init(level);
-            let config = match start_config(args, server, configure) {
-                Ok(config) => config,
+            let (config, start) = match start_config(args, server, configure) {
+                Ok(started) => started,
                 Err(e) => {
                     tracing::error!("server error: {e}");
                     std::process::exit(1);
                 }
             };
-            if let Err(e) = crate::server::run(config).await {
+            let ran = match start {
+                Start::Server => crate::server::run(config).await,
+                Start::Instead(other) => other.await,
+            };
+            if let Err(e) = ran {
                 tracing::error!("server error: {e}");
                 std::process::exit(1);
             }
@@ -811,12 +825,13 @@ mod tests {
             "0.0.0.0:11400",
         ]);
         let mut seen = None;
-        let config = start_config(args, &server, |m, config| {
+        let (config, start) = start_config(args, &server, |m, config| {
             seen = m.get_one::<String>("replication_listen").cloned();
             config.name = Some("replica".into());
-            Ok(())
+            Ok(Start::Server)
         })
         .unwrap();
+        assert!(matches!(start, Start::Server));
         assert_eq!(seen.as_deref(), Some("0.0.0.0:11400"));
         assert_eq!(config.port, 11301);
         assert_eq!(config.wal_dir.as_deref(), Some(Path::new("/var/lib/tuber")));

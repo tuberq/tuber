@@ -611,27 +611,30 @@ async fn schedules_count_toward_the_memory_budget_at_startup() {
     drop(c);
     srv.kill().await;
 
-    // 20 KB of schedules don't fit a 10 KB budget: refuse to start, as
-    // replayed jobs that don't fit do.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let started = tokio::time::timeout(
-        Duration::from_secs(2),
+    // 20 KB of schedules don't fit a 10 KB budget. The start serves them, as
+    // it does jobs that don't fit, and refuses puts.
+    let wal = dir.path().to_path_buf();
+    let srv = TestServer::spawn(move |listener| async move {
         tuber::server::run_with_listener_limited(
             listener,
             65535,
             Some(10_000),
             Some(1024 * 1024 * 1024),
-            Some(dir.path()),
+            Some(&wal),
             true,
             None,
-        ),
-    )
+        )
+        .await
+        .ok();
+    })
     .await;
-    match started {
-        Ok(Err(e)) => assert_eq!(e.kind(), std::io::ErrorKind::OutOfMemory, "{e}"),
-        Ok(Ok(())) => panic!("server exited cleanly"),
-        Err(_) => panic!("server started over its memory budget"),
-    }
+    let mut c = srv.connect().await;
+    c.ck("put 0 0 10 1\r\nx", "OUT_OF_MEMORY").await;
+
+    // Workers can't empty a schedule, so removing it has to work.
+    c.ck("schedule-begin app", "SYNCING app").await;
+    c.ck("schedule-commit", "SYNCED 0 0 1 0").await;
+    c.ck("put 0 0 10 1\r\nx", "INSERTED 1").await;
 }
 
 // ---------------------------------------------------------------------------

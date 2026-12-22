@@ -12,10 +12,12 @@
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
+use std::mem::size_of;
 use std::time::{Duration, Instant};
 
 use crate::con::{Expect, MAX_SETTINGS};
 use crate::job::Job;
+use crate::memory;
 
 /// A parsed `rate-set`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,10 +68,23 @@ impl RateKey {
     }
 }
 
+/// What a key's entry takes, less its names: its place in the table, and
+/// its heads in a tube's queue.
+const ENTRY: u64 = memory::in_table(size_of::<(String, RateKey)>()) + crate::tube::RATE_HEADS;
+
+/// What a key and its entry take in memory. The name is in the table, and
+/// shared by the entries of its jobs in a tube's queue; a job's own copy is
+/// charged to the job.
+pub(crate) fn key_memory(key: &str) -> u64 {
+    ENTRY + memory::alloc(key.len()) + memory::shared_str(key.len())
+}
+
 /// Every `rate:` key with a ready job or an interval, by key.
 #[derive(Debug, Default)]
 pub struct RateKeys {
     keys: HashMap<String, RateKey>,
+    /// What the keys take in memory: [`key_memory`] of each.
+    memory: u64,
     /// Keys with an interval, held to `MAX_SETTINGS`.
     with_interval: usize,
     /// When keys' intervals end, soonest first, for the engine's timer
@@ -93,6 +108,11 @@ impl RateKeys {
     /// Every entry, in no particular order.
     pub fn iter(&self) -> impl Iterator<Item = (&String, &RateKey)> {
         self.keys.iter()
+    }
+
+    /// What the keys take in memory.
+    pub fn memory(&self) -> u64 {
+        self.memory
     }
 
     /// Entries in the table, and how many it has room for.
@@ -126,15 +146,7 @@ impl RateKeys {
                 k.ready = k.ready.saturating_sub(1);
                 self.remove_if_idle(key);
             }
-            None if add => {
-                self.keys.insert(
-                    key.to_owned(),
-                    RateKey {
-                        ready: 1,
-                        ..RateKey::default()
-                    },
-                );
-            }
+            None if add => self.entry(key).ready = 1,
             None => {}
         }
     }
@@ -171,18 +183,20 @@ impl RateKeys {
     }
 
     fn set_interval(&mut self, key: String, interval: Option<Duration>) {
-        let k = self.keys.entry(key.clone()).or_default();
-        match (k.interval.is_some(), interval.is_some()) {
-            (false, true) => self.with_interval += 1,
-            (true, false) => self.with_interval -= 1,
-            _ => {}
-        }
+        let k = self.entry(&key);
+        let had_interval = k.interval.is_some();
         k.interval = interval;
         if interval.is_none() {
             k.last_start = None;
         }
+        let next_start = k.next_start();
+        match (had_interval, interval.is_some()) {
+            (false, true) => self.with_interval += 1,
+            (true, false) => self.with_interval -= 1,
+            _ => {}
+        }
         // A changed interval moves the key's next start, earlier or later.
-        if let Some(at) = k.next_start() {
+        if let Some(at) = next_start {
             self.push_wake(at);
         }
         self.remove_if_idle(&key);
@@ -220,6 +234,15 @@ impl RateKeys {
         }
     }
 
+    /// `key`'s entry, a new one if it has none. The only place that adds one.
+    fn entry(&mut self, key: &str) -> &mut RateKey {
+        self.keys.entry(key.to_owned()).or_insert_with(|| {
+            self.memory += key_memory(key);
+            RateKey::default()
+        })
+    }
+
+    /// Drop `key`'s entry if it holds nothing. The only place that drops one.
     fn remove_if_idle(&mut self, key: &str) {
         if self
             .keys
@@ -227,6 +250,7 @@ impl RateKeys {
             .is_some_and(|k| k.ready == 0 && k.interval.is_none())
         {
             self.keys.remove(key);
+            self.memory -= key_memory(key);
         }
     }
 }

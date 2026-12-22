@@ -1,21 +1,18 @@
 //! What a standby needs from a server to mirror its files (design:
-//! `ee/docs/replication.md`). Two things:
+//! `ee/docs/replication.md`): a [`Manifest`] after each WAL sync, naming
+//! every WAL and TOAST segment and how far it's durable. A directory holding
+//! each segment to there is one a crash could have left, so a standby holding
+//! it can start.
 //!
-//! - **A [`Manifest`]** after each WAL sync: every WAL and TOAST segment, and
-//!   how far it's durable. A directory holding each segment to there is one
-//!   a crash could have left, so a standby holding it can start.
-//! - **A segment's file, just before it's removed**, handed to each [`Tap`],
-//!   so a sender can still send one its standby doesn't have whole. On Unix
-//!   an unlinked file stays readable through a handle opened before.
-//!
-//! Nothing here sends anything: `ee/`'s sender reads the files. A server
-//! without a standby has no [`Hub`], and pays nothing.
+//! Nothing here sends anything: `ee/`'s sender reads the files. A segment a
+//! manifest names can be gone by the time the sender opens it, compacted or
+//! collected. The next manifest then leaves it out, so the sender goes on with
+//! that one. A server without a standby has no [`Hub`], and pays nothing.
 
-use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use tokio::sync::watch;
 
@@ -55,6 +52,25 @@ impl Store {
             seqs => seqs,
         }
     }
+
+    /// The newest format version of its segments this tuber reads.
+    pub fn newest_version(self) -> u32 {
+        match self {
+            Store::Wal => crate::wal::WAL_VERSION_MAX,
+            Store::Toast => crate::body_store::TOAST_VERSION,
+        }
+    }
+
+    /// The format version in a segment's header, which `head` starts with.
+    /// `None` if it's too short, or not a segment of this store's.
+    pub fn version_in(self, head: &[u8]) -> Option<u32> {
+        let magic = match self {
+            Store::Wal => crate::wal::WAL_MAGIC,
+            Store::Toast => crate::body_store::TOAST_MAGIC,
+        };
+        let version = head.strip_prefix(magic)?.first_chunk::<4>()?;
+        Some(u32::from_le_bytes(*version))
+    }
 }
 
 /// A segment, and how many of its bytes are durable.
@@ -92,34 +108,35 @@ impl Manifest {
     }
 }
 
-/// A segment about to be removed, readable through `file` after the unlink.
-pub struct Removed {
-    pub store: Store,
-    pub seq: u64,
-    /// Its length, all of it durable: only sealed segments are removed.
-    pub len: u64,
-    pub file: Arc<File>,
+/// What an end of the mirror's link says of itself, on the server's HTTP
+/// ports: a primary's sender, or a standby's receiver.
+pub trait Reports: Send + Sync {
+    /// A JSON object, for the `mirror` key of `/status`.
+    fn status(&self) -> String;
+    /// Metrics in Prometheus's text format, for `/metrics`.
+    fn metrics(&self) -> String;
+    /// The generation of the copy a standby holds, once it has one. A
+    /// primary's `/status` has its WAL's.
+    fn generation(&self) -> Option<u32> {
+        None
+    }
 }
 
-/// Where a server publishes its manifests and hands over the segments it
-/// removes. One per server, shared with its stores and with `ee/`'s sender.
+/// Where a server publishes its manifests, for `ee/`'s sender, and hears how
+/// that's going. One per server.
 pub struct Hub {
     manifests: watch::Sender<Arc<Manifest>>,
-    taps: Mutex<Vec<Weak<Tap>>>,
-}
-
-/// One sender's share of the segments removed while it's attached.
-#[derive(Default)]
-pub struct Tap {
-    removed: Mutex<Vec<Removed>>,
-    lost: AtomicBool,
+    /// The last manifest the connected standby has; `None` without one.
+    held: watch::Sender<Option<u64>>,
+    reports: OnceLock<Arc<dyn Reports>>,
 }
 
 impl Hub {
     pub fn new() -> Arc<Hub> {
         Arc::new(Hub {
             manifests: watch::Sender::new(Arc::default()),
-            taps: Mutex::new(Vec::new()),
+            held: watch::Sender::new(None),
+            reports: OnceLock::new(),
         })
     }
 
@@ -131,17 +148,6 @@ impl Hub {
 
     pub fn latest(&self) -> Arc<Manifest> {
         Arc::clone(&self.manifests.borrow())
-    }
-
-    /// A share of every segment removed from now on, until it's dropped.
-    /// Take one before reading the first manifest, so no segment can be
-    /// removed between the two unseen.
-    pub fn tap(&self) -> Arc<Tap> {
-        let tap = Arc::new(Tap::default());
-        let mut taps = self.taps.lock().unwrap();
-        taps.retain(|t| t.strong_count() > 0);
-        taps.push(Arc::downgrade(&tap));
-        tap
     }
 
     /// Publish what's durable now, unless it's what the last manifest said.
@@ -160,64 +166,37 @@ impl Hub {
         });
     }
 
-    /// Hand the segment about to be removed to every tap, before the
-    /// unlink. `open` gives its file, and is called only if a tap wants it.
-    /// If it fails, each tap is told it lost one ([`Tap::lost`]).
-    pub fn removing(
-        &self,
-        store: Store,
-        seq: u64,
-        len: u64,
-        open: impl FnOnce() -> io::Result<Arc<File>>,
-    ) {
-        let mut taps = self.taps.lock().unwrap();
-        taps.retain(|t| t.strong_count() > 0);
-        if taps.is_empty() {
-            return;
-        }
-        let taps: Vec<Arc<Tap>> = taps.iter().filter_map(Weak::upgrade).collect();
-        match open() {
-            Ok(file) => {
-                for tap in taps {
-                    tap.removed.lock().unwrap().push(Removed {
-                        store,
-                        seq,
-                        len,
-                        file: Arc::clone(&file),
-                    });
-                }
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "mirror: couldn't keep {store:?} segment {seq} for the standby before \
-                     removing it: {e}"
-                );
-                for tap in taps {
-                    tap.lost.store(true, Ordering::Relaxed);
-                }
-            }
-        }
-    }
-}
-
-impl Tap {
-    /// The segments removed since the last call, oldest removal first.
-    pub fn take_removed(&self) -> Vec<Removed> {
-        std::mem::take(&mut self.removed.lock().unwrap())
+    /// The connected standby has everything manifest `held` names, or, for
+    /// `None`, there's no standby connected any more.
+    pub fn standby_holds(&self, held: Option<u64>) {
+        self.held.send_replace(held);
     }
 
-    /// Whether a segment was removed that couldn't be handed over. The
-    /// sender can't then give its standby every segment, and must drop it,
-    /// to come back as after an outage.
-    pub fn lost(&self) -> bool {
-        self.lost.load(Ordering::Relaxed)
+    /// Wait until the standby has the last manifest, if one is connected, but
+    /// no longer than `patience`. A server that has stopped does, so that
+    /// promoting the standby then loses nothing. Whether there's none still
+    /// waiting for it.
+    pub async fn sent_all(&self, patience: Duration) -> bool {
+        let last = self.latest().number;
+        let mut held = self.held.subscribe();
+        let sent = held.wait_for(|held| held.is_none_or(|n| n >= last));
+        tokio::time::timeout(patience, sent).await.is_ok()
+    }
+
+    /// Say where `/status` and `/metrics` get the sender's part. Set once,
+    /// before the server starts; later calls do nothing.
+    pub fn report_with(&self, reports: Arc<dyn Reports>) {
+        let _ = self.reports.set(reports);
+    }
+
+    pub fn reports(&self) -> Option<Arc<dyn Reports>> {
+        self.reports.get().cloned()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
 
     fn durable(seq: u64, len: u64) -> Durable {
         Durable { seq, len }
@@ -241,42 +220,31 @@ mod tests {
         assert_eq!(m.segments(Store::Toast), [durable(1, 16)]);
     }
 
-    #[test]
-    fn a_removed_segment_goes_to_every_tap_and_stays_readable() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("seg");
-        File::create(&path).unwrap().write_all(b"bytes").unwrap();
+    #[tokio::test]
+    async fn a_stopped_server_waits_only_for_a_standby_that_is_behind() {
         let hub = Hub::new();
-        let (a, b) = (hub.tap(), hub.tap());
-        hub.removing(Store::Wal, 7, 5, || File::open(&path).map(Arc::new));
-        std::fs::remove_file(&path).unwrap();
-        for tap in [&a, &b] {
-            let removed = tap.take_removed();
-            assert_eq!(removed.len(), 1);
-            let r = &removed[0];
-            assert_eq!((r.store, r.seq, r.len), (Store::Wal, 7, 5));
-            let mut buf = [0u8; 5];
-            std::os::unix::fs::FileExt::read_exact_at(&*r.file, &mut buf, 0).unwrap();
-            assert_eq!(&buf, b"bytes");
-            assert!(tap.take_removed().is_empty());
-        }
+        hub.publish(0, vec![durable(1, 100)], vec![]);
+        let patience = Duration::from_secs(10);
+        assert!(hub.sent_all(patience).await, "no standby");
+        hub.standby_holds(Some(0));
+        let short = Duration::from_millis(20);
+        assert!(!hub.sent_all(short).await, "one that never gets it");
+        let (sent, ()) = tokio::join!(hub.sent_all(patience), async {
+            tokio::time::sleep(short).await;
+            hub.standby_holds(Some(1));
+        });
+        assert!(sent, "one that does");
+        hub.standby_holds(None);
+        assert!(hub.sent_all(patience).await, "one that left");
     }
 
     #[test]
-    fn nothing_is_opened_without_a_tap() {
-        let hub = Hub::new();
-        let tap = hub.tap();
-        drop(tap);
-        hub.removing(Store::Toast, 1, 16, || panic!("opened for no tap"));
-    }
-
-    #[test]
-    fn a_segment_that_cannot_be_kept_is_lost_to_every_tap() {
-        let hub = Hub::new();
-        let tap = hub.tap();
-        assert!(!tap.lost());
-        hub.removing(Store::Toast, 1, 16, || Err(io::ErrorKind::NotFound.into()));
-        assert!(tap.lost());
-        assert!(tap.take_removed().is_empty());
+    fn a_segments_version_is_read_from_its_own_stores_header() {
+        let wal = b"TWAL\x0b\0\0\0\0\0\0\0";
+        let toast = b"TBOD\x02\0\0\0\0\0\0\0\0\0\0\0";
+        assert_eq!(Store::Wal.version_in(wal), Some(11));
+        assert_eq!(Store::Toast.version_in(toast), Some(2));
+        assert_eq!(Store::Toast.version_in(wal), None);
+        assert_eq!(Store::Wal.version_in(&wal[..7]), None);
     }
 }

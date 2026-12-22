@@ -48,6 +48,8 @@ Returns server-wide statistics in YAML format.
 | `current-groups-stuck` | Groups with a buried job and `aft:` jobs waiting on them. Those jobs wait until the buried job is kicked or deleted, by someone or by a put of its `idp:` key, which kicks it. Alert on this above 0. `list-groups` lists the groups, and each one's `buried-jobs` in `stats-group` names the jobs. After 0.34.0 |
 | `current-jobs-buried` | Buried jobs |
 | `current-jobs-detached` | Reserved jobs held for a [session](protocol.md#session-idrn) with no connection, until its worker is back or their TTR runs out. Also in `current-jobs-reserved`. It jumps when a proxy or tuber restarts and falls as workers reconnect; jobs that stay in it are those of workers that died |
+| `current-jobs-size` | Memory that jobs, their keys and groups, and `idp:` cooldowns are charged against `--max-jobs-size`: [what each costs](../README.md#sizing---max-jobs-size) |
+| `max-jobs-size` | `--max-jobs-size`, or 0 for no limit |
 | `total-jobs` | Jobs put since the server started, and the jobs it replayed from the WAL at the start |
 | `total-jobs-created` | Jobs ever created: the newest job's id, as ids go up by one and aren't reused. With `-b` the WAL keeps it, so a restart doesn't reset it, and a crash that loses the last puts forgets them too; without `-b` it counts from the start. A duplicate `idp:` put, and a put refused before its job got an id (`DRAINING`, `OUT_OF_MEMORY`, `OUT_OF_STORAGE`, `BAD_FORMAT CYCLE`), adds none. A put whose body couldn't be stored, answered `INTERNAL_ERROR`, still uses one up. After 0.34.0 |
 

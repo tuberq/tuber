@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::io::{self, IoSlice};
+use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -19,6 +20,7 @@ use crate::con::ConKeys;
 use crate::id_hash::IdMap;
 use crate::conn::{ConnState, ReserveMode, WatchedTube};
 use crate::job::{BodyId, BodyRef, Bury, HeldUntil, Job, JobExt, JobState, URGENT_THRESHOLD};
+use crate::memory;
 use crate::net::{self, Conn, Listener};
 use crate::protocol::{
     self, BatchJob, Command, MAX_DELETE_BATCH, MAX_LIST_JOBS, ReservedJob, Response,
@@ -28,7 +30,6 @@ use crate::state_times::StateTimes;
 use crate::tube::{Cooldown, EWMA_ALPHA, Tube, TubeStats};
 use crate::wal::{
     IdpTombstone, RecordRef, StateChange, StateChangeReason, StoredPause, StoredSetting, Wal,
-    WalObserver,
 };
 
 /// Threshold separating "fast" from "slow" jobs for dual EWMA tracking (seconds).
@@ -37,14 +38,6 @@ const FAST_THRESHOLD: f64 = 0.1;
 /// Minimum mean time (seconds) used in weighted-fair mode to prevent tubes with
 /// very fast jobs from dominating selection.
 const FAIR_TIME_FLOOR: f64 = 0.01;
-
-/// Fixed memory overhead per live job, covering the Job struct baseline
-/// (~250 bytes of fields), HashMap bucket overhead (~48 bytes), the ready/delay
-/// heap entry (~16 bytes), plus a safety margin. Users budget
-/// `body_len + JOB_OVERHEAD_BYTES` per job against `--max-jobs-size`.
-///
-/// If `struct Job` in src/job.rs grows significantly, revisit this constant.
-const JOB_OVERHEAD_BYTES: u64 = 512;
 
 /// The most groups a job can be in. Each duplicate put can add one
 /// (`ServerState::join_group`), and a job that never finishes never leaves
@@ -55,16 +48,6 @@ const MAX_JOB_GROUPS: usize = 1000;
 /// with more has a bigger problem than finding them, and `buried` counts
 /// them all.
 const MAX_GROUP_BURIED_IDS: usize = 50;
-
-/// What each group a job joins costs in memory beyond its name: the pointer
-/// and length, and the allocator's rounding up.
-const JOINED_GROUP_OVERHEAD_BYTES: u64 = 32;
-
-/// Fixed memory overhead per idempotency-cooldown tombstone, beyond its key:
-/// its entry in the tube's cooldown map and in `cooldown_expiry`, and the
-/// key's shared allocation. Measured at ~265 B each with a million 7-byte
-/// keys, about 105 of it the expiry index.
-const TOMBSTONE_OVERHEAD_BYTES: u64 = 256;
 
 /// The state a put's reply gives a job it found buried by its `idp:` key, and
 /// kicked (`ServerState::retry_buried`).
@@ -555,6 +538,10 @@ struct GroupState {
 }
 
 impl GroupState {
+    /// What a group takes in memory, less its name and what its jobs are
+    /// charged ([`memory::job_cost`]).
+    const MEMORY: u64 = memory::in_table(size_of::<(String, GroupState)>());
+
     fn new() -> Self {
         GroupState {
             pending: 0,
@@ -603,6 +590,9 @@ struct GroupWaits {
 }
 
 impl GroupWaits {
+    /// What one group's wait on another takes, less their names.
+    const MEMORY: u64 = memory::group_wait(size_of::<GroupWaits>());
+
     fn push(&mut self, id: u64, jobs: &IdMap<u64, Box<Job>>) {
         if self.ids.len() >= self.prune_at {
             self.ids.retain(|&id| still_waits(jobs, id));
@@ -679,7 +669,7 @@ struct ServerState {
     /// (delete, release, bury, kick, touch) bypass this cap so an operator
     /// can always drain a wedged queue. `None` disables the check.
     max_storage_bytes: Option<u64>,
-    /// Running sum of `job_memory_cost` for all jobs plus `tombstone_memory_cost`
+    /// Running sum of `job_memory_cost` for all jobs plus `memory::cooldown`
     /// for every live idempotency-cooldown entry. Maintained via the
     /// `insert_job` / `take_job` / `delete_job` / `insert_tombstone` / `remove_tombstone`
     /// helpers — the raw HashMap must not be mutated directly.
@@ -715,8 +705,8 @@ struct ServerState {
     /// here when persistence is enabled, addressed by `BodyId` in the WAL's
     /// `FullJob` records (v5+).
     body_store: Option<Arc<BodyStore>>,
-    /// Where a standby's sender gets the manifests, and the segments the
-    /// stores remove ([`crate::mirror`]). `None` without one.
+    /// Where a standby's sender gets the manifests ([`crate::mirror`]).
+    /// `None` without one.
     mirror: Option<Arc<crate::mirror::Hub>>,
     /// Bodies of jobs deleted since the last WAL sync, kept in TOAST until
     /// the sync makes their deletes durable ([`ServerState::free_body`]).
@@ -739,6 +729,9 @@ struct ServerState {
     /// by that group: the other direction, for the cycle check. Kept in step
     /// by `add_group_wait`, `unlink_group_wait` and `check_group_completion`.
     group_waiters: HashMap<String, HashSet<String>>,
+    /// How many waits of one group on another `group_waiters` holds, for what
+    /// they take in memory.
+    group_links: usize,
     /// Each `con:` key's reservations and the limits its ready and reserved
     /// jobs declare. The limits are kept by `insert_job`/`take_job` and
     /// `set_job_state`, the reservations by `do_reserve_inner` and
@@ -893,6 +886,7 @@ impl ServerState {
             cooldown_expiry: BTreeSet::new(),
             groups: HashMap::new(),
             group_waiters: HashMap::new(),
+            group_links: 0,
             cons: ConKeys::default(),
             rates: RateKeys::default(),
             state_times: StateTimes::default(),
@@ -953,6 +947,8 @@ impl ServerState {
 
     // --- Memory accounting ---
     //
+    // What each thing costs is in `crate::memory`.
+    //
     // All mutations of `self.jobs` and `tube.idempotency_cooldowns` MUST go
     // through these helpers. A missed call site here causes slow drift of
     // `total_job_bytes` away from reality, which manifests as `OUT_OF_MEMORY`
@@ -960,19 +956,36 @@ impl ServerState {
     // `self.jobs.remove`, and `idempotency_cooldowns` to audit.
 
     fn job_memory_cost(job: &Job) -> u64 {
-        let joined: u64 = job
-            .joined_groups()
-            .map(Self::joined_group_memory_cost)
-            .sum();
-        job.body_size() as u64 + JOB_OVERHEAD_BYTES + joined
+        memory::job_cost(memory::body(&job.body), job.ext())
     }
 
-    fn joined_group_memory_cost(group: &str) -> u64 {
-        group.len() as u64 + JOINED_GROUP_OVERHEAD_BYTES
+    /// What the `con:` and `rate:` keys and the groups take in memory, beside
+    /// their jobs. Counted once however many jobs share one, so not in
+    /// `job_memory_cost`.
+    fn keys_memory(&self) -> u64 {
+        self.cons.memory()
+            + self.rates.memory()
+            + self.groups.len() as u64 * GroupState::MEMORY
+            + self.group_links as u64 * GroupWaits::MEMORY
     }
 
-    fn tombstone_memory_cost(key: &str) -> u64 {
-        key.len() as u64 + TOMBSTONE_OVERHEAD_BYTES
+    /// The most that the keys and groups of a job put with `ext` can add to
+    /// [`ServerState::keys_memory`], none of them being there yet. Whether
+    /// they are isn't looked up: it would cost each put more than it's worth,
+    /// to fit one more job in at the limit.
+    fn new_keys_memory(ext: &JobExt) -> u64 {
+        let con = ext.concurrency_key.as_ref();
+        let groups = ext.group.iter().count() + ext.after_group.iter().count();
+        con.map_or(0, |(key, _)| crate::con::key_memory(key))
+            + (ext.rate_key.as_deref()).map_or(0, crate::rate::key_memory)
+            + groups as u64 * GroupState::MEMORY
+            + if groups == 2 { GroupWaits::MEMORY } else { 0 }
+    }
+
+    /// What `stats` gives as `current-jobs-size`: jobs, cooldowns, and the
+    /// keys and groups they share.
+    fn jobs_memory(&self) -> u64 {
+        self.total_job_bytes.saturating_add(self.keys_memory())
     }
 
     /// Give back the room a burst left in the collections that grow with
@@ -999,11 +1012,12 @@ impl ServerState {
         }
     }
 
-    /// Everything counted against `--max-jobs-size`: jobs, and schedule
-    /// entries committed and staged. Schedule bytes are kept apart from
-    /// `total_job_bytes` so its drift detector stays about jobs alone.
+    /// Everything counted against `--max-jobs-size`: jobs with their keys and
+    /// groups, and schedule entries committed and staged. Schedule bytes are
+    /// kept apart from `total_job_bytes` so its drift detector stays about jobs
+    /// alone.
     fn memory_in_use(&self) -> u64 {
-        self.total_job_bytes
+        self.jobs_memory()
             .saturating_add(self.schedules.bytes())
             .saturating_add(self.staged_schedule_bytes)
     }
@@ -1208,7 +1222,7 @@ impl ServerState {
         let Some(tube) = self.tubes.get_mut(tube_name) else {
             return;
         };
-        let cost = Self::tombstone_memory_cost(&key);
+        let cost = memory::cooldown(&key);
         self.total_job_bytes = self.total_job_bytes.saturating_add(cost);
         let replaced = tube.idempotency_cooldowns.insert(key.clone(), cooldown);
         let tube_name = tube.name.clone();
@@ -1283,7 +1297,7 @@ impl ServerState {
             return;
         };
         if let Some((key, cooldown)) = tube.idempotency_cooldowns.remove_entry(key) {
-            let cost = Self::tombstone_memory_cost(&key);
+            let cost = memory::cooldown(&key);
             self.total_job_bytes = self.total_job_bytes.saturating_sub(cost);
             self.cooldown_expiry
                 .remove(&(cooldown.expires_at, tube.name.clone(), key));
@@ -1301,7 +1315,7 @@ impl ServerState {
         let tube_arc = tube.name.clone();
         let drained: Vec<(Arc<str>, Cooldown)> = tube.idempotency_cooldowns.drain().collect();
         for (key, cooldown) in drained {
-            let cost = Self::tombstone_memory_cost(&key);
+            let cost = memory::cooldown(&key);
             self.total_job_bytes = self.total_job_bytes.saturating_sub(cost);
             self.cooldown_expiry
                 .remove(&(cooldown.expires_at, tube_arc.clone(), key.clone()));
@@ -1502,10 +1516,12 @@ impl ServerState {
         let mut waits = GroupWaits::default();
         waits.push(id, &self.jobs);
         gs.waits_on.insert(after.to_owned(), waits);
-        self.group_waiters
+        let new = self
+            .group_waiters
             .entry(after.to_owned())
             .or_default()
             .insert(group.to_owned());
+        self.group_links += new as usize;
     }
 
     /// Forget that `group` waits on `after`, both ways.
@@ -1514,7 +1530,7 @@ impl ServerState {
             gs.waits_on.remove(after);
         }
         if let Some(waiters) = self.group_waiters.get_mut(after) {
-            waiters.remove(group);
+            self.group_links -= waiters.remove(group) as usize;
             if waiters.is_empty() {
                 self.group_waiters.remove(after);
             } else {
@@ -2095,16 +2111,13 @@ impl ServerState {
         }
 
         let job = self.jobs.get(&id)?;
-        // The job's first group is part of its fixed cost, as a put's is.
-        if job.group().is_some() {
-            if job.groups().count() >= MAX_JOB_GROUPS {
-                return Some(Response::OutOfMemory);
-            }
-            if self.memory_limit_exceeded(Self::joined_group_memory_cost(group)) {
-                self.stats.refused_memory_ct += 1;
-                self.recent_refusals.add(self.uptime_minutes());
-                return Some(Response::OutOfMemory);
-            }
+        if job.groups().count() >= MAX_JOB_GROUPS {
+            return Some(Response::OutOfMemory);
+        }
+        if self.memory_limit_exceeded(memory::joining(group) + GroupState::MEMORY) {
+            self.stats.refused_memory_ct += 1;
+            self.recent_refusals.add(self.uptime_minutes());
+            return Some(Response::OutOfMemory);
         }
         if self.storage_limit_exceeded(0) {
             self.stats.refused_storage_ct += 1;
@@ -2444,21 +2457,20 @@ impl ServerState {
         // put we can't later cooldown would be dishonest. Release/bury/kick
         // never pass through this check because they don't add bytes.
         //
-        // When persistence is on, body bytes leave RAM and live in the
-        // external body store, so they don't count toward the in-memory
-        // budget. The disk side is enforced separately just below.
+        // A body `store_body` will put in TOAST leaves RAM, so it doesn't
+        // count toward the in-memory budget but for its place in the index.
+        // A smaller one stays with the job, `-b` or not, and does. The disk
+        // side is enforced separately just below.
         let tombstone_cost = ext
             .idempotency_key
             .as_ref()
             .filter(|(_, until)| until.cooldown() > 0)
-            .map(|(k, _)| k.len() as u64 + TOMBSTONE_OVERHEAD_BYTES)
+            .map(|(k, _)| memory::cooldown(k))
             .unwrap_or(0);
-        let body_in_ram = if self.body_store.is_some() {
-            0
-        } else {
-            body.len() as u64
-        };
-        let job_cost = body_in_ram + JOB_OVERHEAD_BYTES;
+        let body_cost = memory::body_to_store(body.len(), self.body_store.is_some());
+        let job_cost =
+            memory::job_cost(body_cost, Some(&ext).filter(|ext| !ext.is_empty()))
+                + Self::new_keys_memory(&ext);
         if self.memory_limit_exceeded(job_cost + tombstone_cost) {
             self.stats.refused_memory_ct += 1;
             self.recent_refusals.add(self.uptime_minutes());
@@ -4463,7 +4475,7 @@ impl ServerState {
             // WAL keeps the high-water mark, so this outlasts a restart.
             self.next_job_id - 1,
             self.max_job_size,
-            self.total_job_bytes,
+            self.jobs_memory(),
             self.max_job_bytes.unwrap_or(0),
             // The batch limits, so a client can size its batches, and tell
             // a tuber with put-batch from one without (or from beanstalkd).
@@ -5165,16 +5177,9 @@ impl ServerState {
         !self.wal_failed
     }
 
-    /// Have the stores hand each segment they remove to `hub`, and publish
-    /// to it what's durable now and after every sync, for a standby's
-    /// sender.
+    /// Publish to `hub` what's durable now and after every sync, for a
+    /// standby's sender.
     fn attach_mirror(&mut self, hub: Arc<crate::mirror::Hub>) {
-        if let Some(wal) = self.wal.as_mut() {
-            wal.set_mirror(Arc::clone(&hub));
-        }
-        if let Some(bs) = &self.body_store {
-            bs.set_mirror(Arc::clone(&hub));
-        }
         self.mirror = Some(hub);
         self.publish_manifest();
     }
@@ -5429,7 +5434,6 @@ struct StateConfig<'a> {
     name: Option<String>,
     fd_budget: Arc<FdBudget>,
     status: Arc<Status>,
-    wal_observer: Option<Box<dyn WalObserver>>,
     mirror: Option<Arc<crate::mirror::Hub>>,
     segment_sizes: SegmentSizes,
 }
@@ -5452,7 +5456,7 @@ impl Default for SegmentSizes {
 }
 
 impl Default for StateConfig<'_> {
-    /// In-memory, unbudgeted, no observer — what the `run_with_listener*`
+    /// In-memory and unbudgeted — what the `run_with_listener*`
     /// variants all start from, so each one spells out only the knob it
     /// exists to exercise and a new field costs one edit here instead of
     /// one per call site.
@@ -5473,7 +5477,6 @@ impl Default for StateConfig<'_> {
             // the host's `ulimit -n` as a connection ceiling.
             fd_budget: Arc::new(FdBudget::new(Some(0))),
             status: Arc::default(),
-            wal_observer: None,
             mirror: None,
             segment_sizes: SegmentSizes::default(),
         }
@@ -5485,7 +5488,7 @@ impl Default for StateConfig<'_> {
 pub struct CheckConfig<'a> {
     pub dir: &'a Path,
     pub max_job_size: u32,
-    /// `--max-jobs-size`: replay refuses a job set larger in memory.
+    /// `--max-jobs-size`: over it, a start serves but refuses puts.
     pub max_job_bytes: Option<u64>,
     pub migrate_wal: bool,
     pub wal_skip_corrupt: bool,
@@ -5509,6 +5512,8 @@ pub struct StartupCheck {
     pub tubes: usize,
     pub schedule_owners: usize,
     pub schedule_entries: usize,
+    /// What all of these are charged against `--max-jobs-size`.
+    pub memory: u64,
     /// Jobs dropped because TOAST lacks their bodies, or holds others.
     pub missing_bodies: u64,
     /// TOAST bodies dropped: of jobs the WAL saw deleted, then of no job.
@@ -5552,6 +5557,7 @@ pub fn check_startup(cfg: CheckConfig<'_>) -> io::Result<StartupCheck> {
         tubes: state.tubes.len(),
         schedule_owners: state.schedules.owners().count(),
         schedule_entries: state.schedules.len(),
+        memory: state.memory_in_use(),
         missing_bodies: state.stats.recovered_missing_bodies,
         orphan_bodies: state.stats.reclaimed_orphan_bodies,
         stranded_bodies: state.stats.reclaimed_stranded_bodies,
@@ -5565,9 +5571,6 @@ pub fn check_startup(cfg: CheckConfig<'_>) -> io::Result<StartupCheck> {
 /// must complete this step *before* binding the listener, so the accept
 /// port only becomes reachable once the server is genuinely able to serve
 /// commands.
-///
-/// May return `io::ErrorKind::OutOfMemory` if, after replaying the WAL,
-/// the actual in-memory job set exceeds `max_job_bytes`.
 fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
     let StateConfig {
         max_job_size,
@@ -5583,7 +5586,6 @@ fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
         name,
         fd_budget,
         status,
-        wal_observer,
         mirror,
         segment_sizes,
     } = cfg;
@@ -5874,13 +5876,6 @@ fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
             promotion.raise(&mut wal)?;
         }
 
-        // Attach the observer only now, after replay and the reap pass
-        // above, so the tee begins at a well-defined point: everything
-        // below `wal.end_position()` is history (reachable by `WalReader`
-        // scan), everything teed is new.
-        if let Some(obs) = wal_observer {
-            wal.set_observer(obs);
-        }
         state.wal = Some(wal);
         state.body_store = Some(body_store);
         state.persist_legacy_cooldowns();
@@ -5890,24 +5885,20 @@ fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
             state.attach_mirror(hub);
         }
 
-        // Enforce the in-memory budget after replay. The WAL on-disk size
-        // is not a reliable proxy (tombstones, superseded records, and format
-        // overhead can make it 1.4x+ larger than the live set), so we measure
-        // the actual in-memory cost.
-        // Restored schedule entries share the budget.
+        // Over the memory budget, start anyway: puts are refused until
+        // there's room, as on a server that fills up while it runs. Only
+        // workers can empty the queue, and they need a server. Refusing
+        // would save no memory either: the jobs are in it by now.
         if let Some(max) = max_job_bytes
             && state.memory_in_use() > max
         {
-            let jobs = state.total_job_bytes;
-            let schedules = state.schedules.bytes();
-            return Err(io::Error::new(
-                io::ErrorKind::OutOfMemory,
-                format!(
-                    "WAL replay produced {jobs} in-memory bytes of jobs and {schedules} of \
-                     schedules, exceeding --max-jobs-size ({max} bytes). Raise \
-                     --max-jobs-size or move the binlog aside and restart."
-                ),
-            ));
+            tracing::warn!(
+                "over --max-jobs-size: {} bytes of jobs and {} of schedules, of {max}. Puts are \
+                 refused with OUT_OF_MEMORY until there's room. Work through or delete jobs, or \
+                 raise the limit",
+                state.jobs_memory(),
+                state.schedules.bytes(),
+            );
         }
 
         // Only a start that can serve is one that promoted the standby. If
@@ -5924,13 +5915,9 @@ fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
             tombstone_count,
             dir
         );
-    } else if wal_observer.is_some() || mirror.is_some() {
-        // Same reflex as the other knobs that can't take effect (see the
-        // --max-storage-bytes check above and `cli::server_config`'s
-        // warnings): a hook that wires a replication observer without a WAL
-        // directory gets a quietly non-replicating server otherwise. `ee/`'s
-        // own hook refuses that before it gets here.
-        tracing::warn!("wal_observer and mirror ignored: no WAL directory configured");
+    } else if mirror.is_some() {
+        // `ee/`'s own hook refuses that before it gets here.
+        tracing::warn!("mirror ignored: no WAL directory configured");
     }
 
     Ok(state)
@@ -5949,9 +5936,8 @@ pub const DEFAULT_PORT: u16 = 11300;
 /// hook `cli::run` takes does, or build one with [`Default::default`] and
 /// hand it to [`run`].
 ///
-/// The fields with no flag, `wal_observer` and `mirror`, are hooks, not
-/// knobs. Only code can build one (`ee/`'s replication does), so a command
-/// line has nothing to say.
+/// `mirror` has no flag, being a hook and not a knob. Only code can build one
+/// (`ee/`'s replication does), so a command line has nothing to say.
 pub struct ServerConfig {
     /// Listen address, or `unix:<path>` for a Unix socket; see
     /// [`DEFAULT_LISTEN_ADDR`].
@@ -6002,10 +5988,6 @@ pub struct ServerConfig {
     /// TCP keepalive idle time on accepted sockets; `None` = off, as it
     /// always is on a Unix socket.
     pub tcp_keepalive: Option<Duration>,
-    /// Tap on the WAL write path, attached after replay and before the
-    /// first serving write; see [`WalObserver`]. Ignored (dropped) when
-    /// `wal_dir` is `None` — with no WAL there are no records to observe.
-    pub wal_observer: Option<Box<dyn WalObserver>>,
     /// Where a standby's sender gets what it sends ([`crate::mirror`]).
     /// Ignored when `wal_dir` is `None`.
     pub mirror: Option<Arc<crate::mirror::Hub>>,
@@ -6034,11 +6016,50 @@ impl Default for ServerConfig {
             max_connections: None,
             conn_idle_timeout: None,
             tcp_keepalive: Some(Duration::from_secs(DEFAULT_TCP_KEEPALIVE_SECS)),
-            wal_observer: None,
             mirror: None,
         }
     }
 }
+
+/// The status a server exits with when its WAL fails: `EX_IOERR`, from
+/// sysexits.h.
+pub const EXIT_WAL_FAILED: i32 = 74;
+
+/// End a server whose WAL failed ([`ServerState::fail_wal`]). A supervisor
+/// restarts it, and the start recovers from what's on disk.
+fn exit_after_wal_failure() -> ! {
+    std::process::exit(EXIT_WAL_FAILED)
+}
+
+/// Open `--metrics-port`, if `config` has one, for `status` to answer on, and
+/// return where. It listens where the queue does, or on loopback for want of
+/// an address, unless `--metrics-listen` says. One that can't be opened is an
+/// error in the log, and doesn't stop the start.
+pub async fn open_metrics(
+    config: &ServerConfig,
+    status: &Arc<Status>,
+) -> Option<std::net::SocketAddr> {
+    let port = config.metrics_port?;
+    let listen = match &config.metrics_listen {
+        Some(listen) => listen,
+        None if net::unix_path(&config.addr).is_some() => "127.0.0.1",
+        None => &config.addr,
+    };
+    let listener = match crate::metrics::bind(listen, port).await {
+        Ok(listener) => listener,
+        Err(e) => {
+            tracing::error!("metrics server can't listen on {listen}:{port}: {e}");
+            return None;
+        }
+    };
+    let addr = listener.local_addr().ok();
+    tokio::spawn(crate::metrics::serve(listener, Arc::clone(status)));
+    addr
+}
+
+/// How long a stopped server waits for its standby to have the last of what
+/// it wrote. Well under the 10 seconds Docker gives a container to stop in.
+const LAST_SEND: Duration = Duration::from_secs(5);
 
 /// Start the beanstalkd server.
 ///
@@ -6051,17 +6072,12 @@ impl Default for ServerConfig {
 /// The HTTP port, for `/metrics` and `/status`, is bound before the replay,
 /// so `/status` can say that's what it's doing. The replay holds this thread,
 /// so that takes a runtime with others.
-/// The status a server exits with when its WAL fails: `EX_IOERR`, from
-/// sysexits.h.
-pub const EXIT_WAL_FAILED: i32 = 74;
-
-/// End a server whose WAL failed ([`ServerState::fail_wal`]). A supervisor
-/// restarts it, and the start recovers from what's on disk.
-fn exit_after_wal_failure() -> ! {
-    std::process::exit(EXIT_WAL_FAILED)
-}
-
 pub async fn run(config: ServerConfig) -> io::Result<()> {
+    let status = Arc::new(Status::default());
+    if let Some(reports) = config.mirror.as_ref().and_then(|hub| hub.reports()) {
+        status.report_mirror(reports);
+    }
+    let metrics_addr = open_metrics(&config, &status).await;
     let ServerConfig {
         addr,
         port,
@@ -6075,15 +6091,14 @@ pub async fn run(config: ServerConfig) -> io::Result<()> {
         promote,
         wal_format,
         loss_policy,
-        metrics_port,
-        metrics_listen,
+        metrics_port: _,
+        metrics_listen: _,
         http_port,
         http_listen,
         name,
         max_connections,
         conn_idle_timeout,
         tcp_keepalive,
-        wal_observer,
         mirror,
     } = config;
     let on_unix_socket = net::unix_path(&addr).is_some();
@@ -6098,23 +6113,6 @@ pub async fn run(config: ServerConfig) -> io::Result<()> {
             .with_idle_timeout(conn_idle_timeout)
             .with_tcp_keepalive(tcp_keepalive.filter(|_| takes_tcp)),
     );
-    let status = Arc::new(Status::default());
-    let mut metrics_addr = None;
-    if let Some(mp) = metrics_port {
-        // Where the queue listens, or loopback for want of an address.
-        let listen = metrics_listen.as_deref().unwrap_or(match on_unix_socket {
-            true => "127.0.0.1",
-            false => &addr,
-        });
-        let status = Arc::clone(&status);
-        match crate::metrics::bind(listen, mp).await {
-            Ok(listener) => {
-                metrics_addr = Some(listener.local_addr()?);
-                tokio::spawn(crate::metrics::serve(listener, status));
-            }
-            Err(e) => tracing::error!("metrics server can't listen on {listen}:{mp}: {e}"),
-        }
-    }
     // Before the WAL is read too, so its `/status` can say that's what's
     // happening; `/tuber` is refused until the server serves. Unlike the
     // metrics port, one that can't listen stops the start: clients connect
@@ -6149,8 +6147,7 @@ pub async fn run(config: ServerConfig) -> io::Result<()> {
         name: name.clone(),
         fd_budget: Arc::clone(&fd_budget),
         status: Arc::clone(&status),
-        wal_observer,
-        mirror,
+        mirror: mirror.clone(),
         segment_sizes: SegmentSizes::default(),
     })?;
     // A write the start made failed (a schedule moved in, a cooldown
@@ -6231,6 +6228,15 @@ pub async fn run(config: ServerConfig) -> io::Result<()> {
     }
 
     let served = serve(listener, state, max_job_size).await;
+    // So promoting the standby after a clean stop loses nothing.
+    if let Some(hub) = mirror
+        && !hub.sent_all(LAST_SEND).await
+    {
+        tracing::warn!(
+            "stopping before the standby had everything: promoted, it would lack the last \
+             of what this server answered"
+        );
+    }
     // Answering `stopping` until here. Closed and awaited, so a Unix socket's
     // file is removed before the process exits.
     if let Some(task) = http_front_task {
@@ -6337,7 +6343,10 @@ where
                 let _ = writer.write_all(refused.as_bytes()).await;
                 return;
             };
-            if crate::http::switch(&mut writer).await.is_ok() {
+            if crate::http::switch(&mut writer, crate::http::TUBER_PROTOCOL)
+                .await
+                .is_ok()
+            {
                 let idle_timeout = front.fd_budget.idle_timeout();
                 handle_connection(reader, writer, engine_tx, front.max_job_size, idle_timeout)
                     .await;
@@ -6924,6 +6933,9 @@ async fn serve(
                             if let Some(wal) = &mut state.wal {
                                 wal.flush_and_sync();
                             }
+                            // The last, for a standby to have everything
+                            // (`run` waits for it).
+                            state.publish_manifest();
                         })
                         .await;
                         break;
@@ -7861,6 +7873,6 @@ mod tick;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-mod crash_tests;
+pub(crate) mod crash_tests;
 #[cfg(test)]
-mod promote_tests;
+pub(crate) mod promote_tests;

@@ -296,11 +296,18 @@ async fn worker_loop(
                     JobOutcome::Interrupted => {
                         // Shutdown while the job was running: hand it back for
                         // another worker rather than burying it.
-                        let resp = client.release(id, 0, 0).await?;
-                        crate::errln!(
-                            "worker {worker_id}: shutdown — released job {id} ({})",
-                            resp.trim()
-                        );
+                        match client.release(id, 0, 0).await?.as_str() {
+                            "RELEASED" => {
+                                crate::errln!("worker {worker_id}: shutdown — released job {id}");
+                            }
+                            "BURIED" => crate::errln!(
+                                "worker {worker_id}: shutdown — job {id} couldn't be released, and \
+                                 the server buried it: it won't run again until it's kicked"
+                            ),
+                            refused => crate::errln!(
+                                "worker {worker_id}: shutdown — releasing job {id} was answered {refused}"
+                            ),
+                        }
                         break;
                     }
                 }
