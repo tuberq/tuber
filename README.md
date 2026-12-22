@@ -1160,6 +1160,8 @@ Tubes      3
 Bodies     0 missing (their jobs dropped), 0 of deleted jobs and 0 of no job reclaimed
 ```
 
+`WAL` gives the format version of the segments, or how many are in each when they differ, as `v10 (33), v11 (2)`. A tuber that can't read one of those versions refuses the directory.
+
 `Changes` lists each segment the start cuts, sets aside or removes, and marks what a crash leaves (a torn tail, an empty newest segment) as such. For a WAL segment cut at damage it says how many bytes went, not how many jobs: those records can't be read. [WAL dump](#wal-dump) reads them from the copy the start keeps.
 
 `Memory` is what the jobs, cooldowns and schedules are charged against `--max-jobs-size`. A start over it still opens, and `Startup` says that it refuses puts until there's room.

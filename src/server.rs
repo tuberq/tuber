@@ -5650,7 +5650,7 @@ fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
         let legacy_version = wal
             .format_versions()?
             .filter(|vs| vs.newest < wal.format())
-            .map(|vs| vs.min);
+            .map(|vs| vs.min());
         if let Some(min_version) = legacy_version {
             if !migrate_wal {
                 let what = if min_version < 5 {

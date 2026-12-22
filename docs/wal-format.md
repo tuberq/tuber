@@ -573,7 +573,9 @@ the flag after that, the server writes v10 again after the v11 segments and
 keeps everything, so turning it off is a rollback that loses nothing; turning
 it on again then needs `--migrate-wal` again, as the newest segment is v10.
 `tuber check` takes the flag too, to say whether a start with it would need
-`--migrate-wal`. Replication sends v10 records whichever version the WAL
+`--migrate-wal`. The v11 segments stay, between v10 ones, until compaction or
+GC empties them, and 0.35.0 refuses the directory while one is left. `tuber
+check` counts them: `v10 (33), v11 (2)` on its `WAL` line. Replication sends v10 records whichever version the WAL
 holds.
 
 ## Replay Semantics

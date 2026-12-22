@@ -27,8 +27,8 @@ use crate::outln;
 use crate::server::{CheckConfig, StartupCheck};
 use crate::standby;
 use crate::wal::{
-    Damaged, NewerFormat, WAL_VERSION, WAL_VERSION_MAX, WAL_VERSION_MIN, Wal, WalConfig,
-    format_bytes,
+    Damaged, FormatVersions, NewerFormat, WAL_VERSION, WAL_VERSION_MAX, WAL_VERSION_MIN, Wal,
+    WalConfig, format_bytes,
 };
 
 /// Exit status: it opens cleanly.
@@ -255,19 +255,14 @@ fn check(args: &CheckArgs, report: &mut Report) -> Result<i32, String> {
             let versions = wal.format_versions().map_err(|e| e.to_string())?;
             report.line(
                 "WAL",
-                match versions {
+                match &versions {
                     None => "no segments yet".to_string(),
                     Some(v) => format!(
-                        "{} segment{}, {}, v{}{}",
+                        "{} segment{}, {}, {}",
                         wal.file_count(),
                         if wal.file_count() == 1 { "" } else { "s" },
                         format_bytes(wal.total_disk_bytes()),
-                        v.newest,
-                        if v.min < v.newest {
-                            format!(" (oldest v{})", v.min)
-                        } else {
-                            String::new()
-                        }
+                        segment_versions(v),
                     ),
                 },
             );
@@ -275,7 +270,7 @@ fn check(args: &CheckArgs, report: &mut Report) -> Result<i32, String> {
         }
         Err(e) => return stopped(report, &e, &in_source),
     };
-    let needs_migrate = versions.filter(|v| v.newest < wal_format).map(|v| v.min);
+    let needs_migrate = versions.filter(|v| v.newest < wal_format).map(|v| v.min());
 
     let max_job_bytes = (args.max_jobs_size != 0).then_some(args.max_jobs_size);
     let started = Instant::now();
@@ -356,6 +351,19 @@ fn check(args: &CheckArgs, report: &mut Report) -> Result<i32, String> {
         },
     );
     Ok(status)
+}
+
+/// The versions a WAL's segments are in, `v10`, or with how many are in each
+/// if they differ, `v10 (33), v11 (2)`. A tuber that can't read one of them
+/// refuses the directory, wherever that segment is.
+fn segment_versions(versions: &FormatVersions) -> String {
+    if versions.segments.len() == 1 {
+        return format!("v{}", versions.newest);
+    }
+    let counts: Vec<String> = (versions.segments.iter())
+        .map(|(version, segments)| format!("v{version} ({segments})"))
+        .collect();
+    counts.join(", ")
 }
 
 /// Report a start that stopped with `err`, and return its exit status;
