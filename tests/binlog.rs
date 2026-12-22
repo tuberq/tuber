@@ -82,8 +82,7 @@ impl TestServer {
         }
     }
 
-    /// Start with an explicit `max_jobs_size` budget. Used to exercise the
-    /// replay pre-check in src/server.rs:build_state.
+    /// Start with an explicit `max_jobs_size` budget.
     async fn try_start_with_wal_and_max_jobs_size(
         dir: &Path,
         max_jobs_size: u64,
@@ -1039,14 +1038,13 @@ async fn test_wal_replay_concurrency_limit() {
     let _ = c2.readline().await;
 }
 
-/// Replay aborts with a diagnostic error if the on-disk binlog is larger than
-/// --max-jobs-size. This is the operator-facing safety net for the migration
-/// case (upgrading from an unlimited previous run to a newly-bounded one).
+/// A start whose jobs come to more than --max-jobs-size serves them, and
+/// refuses puts until they fit, as a server that fills up while it runs does.
+/// It used to refuse to start, which left no way to drain the queue.
 #[tokio::test]
-async fn test_binlog_replay_aborts_when_over_budget() {
+async fn test_binlog_starts_over_the_memory_budget_and_drains() {
     let dir = tempfile::tempdir().unwrap();
 
-    // First run: no limit, put several jobs so the binlog is non-trivial.
     let srv = TestServer::start_with_wal(dir.path()).await;
     let mut c = srv.connect().await;
     for i in 0..5 {
@@ -1058,85 +1056,74 @@ async fn test_binlog_replay_aborts_when_over_budget() {
     let wal_dir = srv.shutdown();
     tokio::time::sleep(Duration::from_millis(200)).await;
 
-    // Second run: tight --max-jobs-size (100 bytes) must fail replay loudly.
-    let result = TestServer::try_start_with_wal_and_max_jobs_size(&wal_dir, 100).await;
-    let err = result
-        .err()
-        .expect("expected replay to abort with an error");
-    assert_eq!(err.kind(), std::io::ErrorKind::OutOfMemory);
-    let msg = err.to_string();
-    assert!(
-        msg.contains("--max-jobs-size"),
-        "error message should mention --max-jobs-size: {msg}"
-    );
-    assert!(
-        msg.contains("in-memory"),
-        "error message should mention in-memory size: {msg}"
-    );
-
-    // Third run: generous budget — all five jobs replay successfully.
-    let srv3 = TestServer::try_start_with_wal_and_max_jobs_size(&wal_dir, 10 * 1024 * 1024)
+    // Five jobs are charged 612 bytes each: two fit.
+    let srv = TestServer::try_start_with_wal_and_max_jobs_size(&wal_dir, 1300)
         .await
-        .expect("generous budget should allow replay");
-    let mut c3 = srv3.connect().await;
-    c3.mustsend("stats\r\n").await;
-    let body = c3.read_ok_body().await;
-    assert!(
-        body.contains("current-jobs-ready: 5"),
-        "expected 5 ready jobs after replay: {body}"
-    );
+        .expect("a start over budget should serve");
+    let mut c = srv.connect().await;
+    let body = {
+        c.mustsend("stats\r\n").await;
+        c.read_ok_body().await
+    };
+    assert!(body.contains("current-jobs-ready: 5"), "{body}");
+    assert!(body.contains("current-jobs-size: 3060"), "{body}");
+
+    // Over budget, a put is refused and everything else works.
+    for id in 1..=4 {
+        c.mustsend("put 0 0 60 1\r\nx\r\n").await;
+        c.ckresp("OUT_OF_MEMORY\r\n").await;
+        c.mustsend("reserve\r\n").await;
+        c.ckresp(&format!("RESERVED {id} 100\r\n")).await;
+        c.ckresp(&format!("{}\r\n", "x".repeat(100))).await;
+        c.mustsend(&format!("delete {id}\r\n")).await;
+        c.ckresp("DELETED\r\n").await;
+    }
+
+    // One job left: there's room again.
+    c.mustsend("put 0 0 60 1\r\nx\r\n").await;
+    c.ckresp("INSERTED 6\r\n").await;
 }
 
-/// Replay aborts when a small-body workload blows the in-memory budget.
-/// The WAL on-disk size can be 3–5× under the actual in-memory cost when
-/// bodies are tiny, because per-job overhead (HashMap bucket, String headers,
-/// allocator slack) is not represented on disk.
+/// A server filled to --max-jobs-size stays within it, whatever the limit
+/// leaves over. With `-b`, bodies of up to 256 bytes stay in memory and are
+/// charged for, but the put check left them out, so the last put could go over.
 #[tokio::test]
-async fn test_binlog_replay_aborts_when_in_memory_exceeds_budget() {
-    let dir = tempfile::tempdir().unwrap();
-
-    // First run: no limit. Many tiny jobs — the regime where on-disk size
-    // (~105 B/job) drastically understates RAM cost (~522 B/job for a 10-byte
-    // body in the "default" tube).
-    let srv = TestServer::start_with_wal(dir.path()).await;
-    let mut c = srv.connect().await;
-    for i in 0..50 {
-        c.mustsend("put 0 0 60 10\r\n").await;
-        c.mustsend(&format!("{}\r\n", "x".repeat(10))).await;
-        c.ckresp(&format!("INSERTED {}\r\n", i + 1)).await;
+async fn test_binlog_puts_stay_within_the_memory_budget() {
+    // Each of these jobs is charged 612 bytes, so the limits leave room for
+    // none, part or nearly all of another.
+    for limit in [6120, 6120 + 511, 6120 + 512, 6120 + 611] {
+        let dir = tempfile::tempdir().unwrap();
+        let srv = TestServer::try_start_with_wal_and_max_jobs_size(dir.path(), limit)
+            .await
+            .unwrap();
+        let mut c = srv.connect().await;
+        for id in 1..=10 {
+            c.mustsend(&format!("put 0 0 60 100\r\n{}\r\n", "x".repeat(100)))
+                .await;
+            c.ckresp(&format!("INSERTED {id}\r\n")).await;
+        }
+        c.mustsend(&format!("put 0 0 60 100\r\n{}\r\n", "x".repeat(100)))
+            .await;
+        c.ckresp("OUT_OF_MEMORY\r\n").await;
+        c.mustsend("stats\r\n").await;
+        let body = c.read_ok_body().await;
+        assert!(body.contains("current-jobs-size: 6120"), "{limit}: {body}");
     }
-    drop(c);
-    let wal_dir = srv.shutdown();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+}
 
-    // Second run: budget chosen between disk size (~5.3 KB) and in-memory
-    // size (~26 KB). Pre-flight passes; post-replay check must fire.
-    let result = TestServer::try_start_with_wal_and_max_jobs_size(&wal_dir, 10_000).await;
-    let err = result
-        .err()
-        .expect("expected post-replay check to abort with an error");
-    assert_eq!(err.kind(), std::io::ErrorKind::OutOfMemory);
-    let msg = err.to_string();
-    assert!(
-        msg.contains("--max-jobs-size"),
-        "error message should mention --max-jobs-size: {msg}"
-    );
-    assert!(
-        msg.contains("in-memory"),
-        "error message should mention in-memory size: {msg}"
-    );
-
-    // Third run: generous budget — all 50 jobs replay successfully.
-    let srv3 = TestServer::try_start_with_wal_and_max_jobs_size(&wal_dir, 1024 * 1024)
+/// With `-b`, a body over 256 bytes is in TOAST, so it isn't charged for.
+#[tokio::test]
+async fn test_binlog_a_body_in_toast_takes_none_of_the_memory_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = TestServer::try_start_with_wal_and_max_jobs_size(dir.path(), 512)
         .await
-        .expect("generous budget should allow replay");
-    let mut c3 = srv3.connect().await;
-    c3.mustsend("stats\r\n").await;
-    let body = c3.read_ok_body().await;
-    assert!(
-        body.contains("current-jobs-ready: 50"),
-        "expected 50 ready jobs after replay: {body}"
-    );
+        .unwrap();
+    let mut c = srv.connect().await;
+    c.mustsend(&format!("put 0 0 60 257\r\n{}\r\n", "x".repeat(257)))
+        .await;
+    c.ckresp("INSERTED 1\r\n").await;
+    c.mustsend("put 0 0 60 1\r\nx\r\n").await;
+    c.ckresp("OUT_OF_MEMORY\r\n").await;
 }
 
 /// Test: Kicked job preserves its priority through WAL replay.
@@ -3363,6 +3350,34 @@ fn stat(stats: &str, key: &str) -> u64 {
         .unwrap_or_else(|| panic!("no {key} in:\n{stats}"))
         .parse()
         .unwrap()
+}
+
+/// A start over --max-jobs-size serves, so the check says it opens, and that
+/// it refuses puts.
+#[tokio::test]
+async fn test_check_reports_a_start_over_the_memory_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = TestServer::start_with_wal(dir.path()).await;
+    let mut c = srv.connect().await;
+    for id in 1..=5 {
+        c.mustsend("put 0 0 60 1\r\nx\r\n").await;
+        c.ckresp(&format!("INSERTED {id}\r\n")).await;
+    }
+    drop(c);
+    let wal_dir = srv.shutdown();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // Five jobs of 513 bytes.
+    let (code, report) = run_check(&wal_dir, &["--max-jobs-size", "2564"]).await;
+    assert_eq!(code, 0, "{report}");
+    assert!(
+        report_line(&report, "Startup").contains("refuses puts until it's under --max-jobs-size"),
+        "{report}"
+    );
+
+    let (code, report) = run_check(&wal_dir, &["--max-jobs-size", "2565"]).await;
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report_line(&report, "Startup"), "opens cleanly", "{report}");
 }
 
 /// Make everything under `dir` read-only, or writable again, as a
