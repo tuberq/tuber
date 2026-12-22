@@ -79,14 +79,21 @@ macro_rules! cap {
 impl Server {
     /// The reply's status code and body.
     fn http(&self, request: &str) -> (u16, String) {
-        let mut s = TcpStream::connect(("127.0.0.1", self.http_port)).unwrap();
-        s.set_read_timeout(Some(PATIENCE)).unwrap();
-        write!(s, "{request} HTTP/1.1\r\nHost: t\r\n\r\n").unwrap();
+        self.try_http(request).unwrap()
+    }
+
+    /// [`Self::http`], of a server that may exit before it answers.
+    fn try_http(&self, request: &str) -> std::io::Result<(u16, String)> {
+        let mut s = TcpStream::connect(("127.0.0.1", self.http_port))?;
+        s.set_read_timeout(Some(PATIENCE))?;
+        write!(s, "{request} HTTP/1.1\r\nHost: t\r\n\r\n")?;
         let mut reply = String::new();
-        s.read_to_string(&mut reply).unwrap();
-        let (head, body) = reply.split_once("\r\n\r\n").unwrap();
+        s.read_to_string(&mut reply)?;
+        let Some((head, body)) = reply.split_once("\r\n\r\n") else {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        };
         let code = head.split(' ').nth(1).unwrap().parse().unwrap();
-        (code, body.to_string())
+        Ok((code, body.to_string()))
     }
 
     /// `/status`'s code, and the `state` in its body.
@@ -401,10 +408,69 @@ fn status_survives_running_out_of_file_descriptors() {
 /// for nothing. Refused, it can try another.
 #[test]
 fn a_stopping_server_has_closed_its_queue() {
+    // It says so only while its last sync runs, which can be over between two
+    // requests. One that never says so fails every time.
+    if !(0..10).any(|_| times_it_said_stopping() > 0) {
+        panic!("it stopped ten times without ever saying so");
+    }
+}
+
+/// The last sync takes as long as the disk does, and a monitor that got no
+/// answer during it would take a clean stop for a crash. This server has one
+/// thread. If the sync held it, there'd be time for a reply or two at most.
+#[test]
+fn a_server_answers_all_through_its_last_sync() {
+    let mut times = Vec::new();
+    while times.last().is_none_or(|n| *n < 10) {
+        assert!(times.len() < 10, "it said so this often: {times:?}");
+        times.push(times_it_said_stopping());
+    }
+}
+
+/// The last sync has a thread of its own, but does without if the system
+/// won't start one: a server that waited for it would never stop, and what it
+/// hadn't synced would be lost when it was killed. Root has no such limit, so
+/// as root this is only a restart.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_server_that_cant_start_a_thread_still_syncs_and_stops() {
     let dir = tempfile::tempdir().unwrap();
     let wal = dir.path().join("wal");
-    // Nothing is synced until it stops, which then takes long enough to see.
     let args = ["-b", wal.to_str().unwrap(), "-s", "1g", "-i", "1h"];
+    let mut server = start(dir.path(), command(dir.path(), &args));
+    server.wait_until_primary();
+    let put = "put 0 0 60 5\r\nhello\r\n";
+    assert_eq!(server.connect().send(put), "INSERTED 1");
+
+    let none = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let pid = server.child.id() as i32;
+    let capped = unsafe { libc::prlimit(pid, libc::RLIMIT_NPROC, &none, std::ptr::null_mut()) };
+    assert_eq!(capped, 0, "{}", std::io::Error::last_os_error());
+    server.signal(libc::SIGTERM);
+    let deadline = Instant::now() + PATIENCE;
+    while server.child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "it never stopped");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let server = start(dir.path(), command(dir.path(), &args));
+    server.wait_until_primary();
+    assert_eq!(server.connect().send("peek 1\r\n"), "FOUND 1 5");
+}
+
+/// Stop a server with a lot to sync, and return how many times it answered
+/// `stopping` before it exited. Once it has, its queue must be closed.
+fn times_it_said_stopping() -> usize {
+    let dir = tempfile::tempdir().unwrap();
+    // Not in `dir`: where `/tmp` is in memory, a sync takes no time.
+    let disk = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let wal = disk.path().join("wal");
+    // Nothing is synced until it stops, which then takes long enough to see.
+    let mut args = vec!["-b", wal.to_str().unwrap(), "-s", "1g", "-i", "1h"];
+    args.extend(["--threads", "1"]);
     let server = start(dir.path(), command(dir.path(), &args));
     server.wait_until_primary();
     let mut client = server.connect();
@@ -414,11 +480,12 @@ fn a_stopping_server_has_closed_its_queue() {
     }
 
     server.signal(libc::SIGTERM);
-    while TcpStream::connect(("127.0.0.1", server.http_port)).is_ok() {
-        if server.status().1 == "stopping" {
+    let mut times = 0;
+    while let Ok((_, body)) = server.try_http("GET /status") {
+        if field(&body, "state") == Some("stopping") {
             assert!(UnixStream::connect(&server.socket).is_err());
-            return;
+            times += 1;
         }
     }
-    panic!("it stopped without ever saying so");
+    times
 }

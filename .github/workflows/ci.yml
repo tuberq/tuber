@@ -1,0 +1,53 @@
+name: CI
+
+# Every pull request, and every push to main. The tests that only compile on
+# Linux (tests/page_cache.rs, and a few in tests/integration.rs, tests/cli.rs
+# and src/body_store.rs) don't run on a Mac at all, so this is where they do.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A newer push to a pull request makes the older run's answer irrelevant. Each
+# push to main keeps its own run, so a failure there names the merge it came
+# with.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: cargo test --locked --no-fail-fast
+
+      # tests/conformance.rs passes without its suite, which is in a private
+      # repository, so say so where the run's result is read.
+      - name: Say that the conformance suite didn't run
+        run: echo "::notice title=Conformance suite not run::tests/conformance.rs passed without running a case, as tuber-client-conformance isn't available here. Run it from a checkout that has it."
+
+  clippy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      # `cargo fmt` isn't checked: main isn't rustfmt-clean, and reformatting
+      # it is a change of its own.
+      - run: cargo clippy --locked --all-targets -- -D warnings

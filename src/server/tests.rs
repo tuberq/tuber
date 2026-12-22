@@ -9224,6 +9224,27 @@ async fn the_http_front_refuses_the_protocol_until_the_server_serves() {
     assert!(refused.starts_with("HTTP/1.1 503 "), "{refused}");
 }
 
+/// The runtime here has one thread, so this would time out if the work held it.
+#[tokio::test]
+async fn work_on_its_own_thread_leaves_the_runtime_running() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (done, finished) = oneshot::channel();
+    tokio::spawn(async move { tx.send(()).unwrap() });
+    on_its_own_thread(move || {
+        let _ = done.send(rx.recv_timeout(Duration::from_secs(10)));
+    })
+    .await;
+    assert_eq!(finished.await, Ok(Ok(())));
+}
+
+/// A panic ends the wait, as it would end the engine's task.
+#[tokio::test]
+async fn a_panic_on_its_own_thread_is_not_waited_for() {
+    let work = on_its_own_thread(|| panic!("expected, by a test"));
+    let waited = tokio::time::timeout(Duration::from_secs(10), work).await;
+    assert_eq!(waited, Ok(()));
+}
+
 // --- Sessions (#53) ---
 
 use super::sessions::assert_reservations_agree;

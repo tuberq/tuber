@@ -8,7 +8,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tuber::client::{ReserveResult, TuberClient};
 
 const UPGRADE: &str =
@@ -194,6 +194,45 @@ fn work_stops_at_once_on_a_401() {
         said.contains("answered 401 Unauthorized; not trying again"),
         "{said}"
     );
+}
+
+/// A web page can have a browser POST to any address it can reach, and used to
+/// have the body's lines run as commands on the queue's port: a `put` there was
+/// a job for `tuber work` to run. The connection closes before the body, at the
+/// request line, or for a method of the page's own making (which DNS rebinding
+/// lets it send) at the `Host:` every request has. One reply goes first, which
+/// is how a client given the wrong port knows it.
+#[tokio::test]
+async fn an_http_request_on_the_queue_port_runs_nothing() {
+    let (queue, _) = start().await;
+    let body = "x\r\nput 0 0 60 5\r\nhello\r\n";
+    let refused = "UNKNOWN_COMMAND\r\n";
+    for (line, replies) in [
+        ("POST / HTTP/1.1", refused.to_string()),
+        ("GET /tuber HTTP/1.1", refused.to_string()),
+        ("x / HTTP/1.1", refused.repeat(2)),
+        // A command in its own right, of the key `HTTP/1.1` in the tube `/`.
+        ("stats-idp / HTTP/1.1", format!("NOT_FOUND\r\n{refused}")),
+    ] {
+        let mut conn = tokio::net::TcpStream::connect(&queue).await.unwrap();
+        let request = format!(
+            "{line}\r\nHost: {queue}\r\nOrigin: https://example.com\r\n\
+             Content-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        conn.write_all(request.as_bytes()).await.unwrap();
+        let mut said = String::new();
+        // It ends, as the server closes the connection.
+        tokio::time::timeout(Duration::from_secs(5), conn.read_to_string(&mut said))
+            .await
+            .unwrap_or_else(|_| panic!("{line}: left open"))
+            .unwrap();
+        assert_eq!(said, replies, "{line}");
+    }
+
+    let mut plain = TuberClient::connect(&queue).await.unwrap();
+    let stats = plain.stats().await.unwrap();
+    assert!(stats.contains("\ntotal-jobs: 0\n"), "{stats}");
 }
 
 /// Each port given for the other can't work however often it's tried, so
