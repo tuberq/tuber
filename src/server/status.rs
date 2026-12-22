@@ -11,6 +11,7 @@ use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock};
 
 use super::*;
+use crate::mirror::Reports;
 use crate::progress::{Progress, Step};
 
 /// How long the engine has to answer before it's called stuck. A client's
@@ -25,6 +26,8 @@ pub struct Status {
     pub progress: Progress,
     phase: Mutex<Phase>,
     queue_addr: OnceLock<String>,
+    /// What the mirror's link says of itself, on either end of one.
+    mirror: OnceLock<Arc<dyn Reports>>,
 }
 
 #[derive(Default)]
@@ -36,6 +39,8 @@ enum Phase {
     /// engine, and the WAL's lock, for good.
     Serving(mpsc::WeakSender<EngineMsg>),
     Stopping,
+    /// A standby's receiver, which serves nothing.
+    Standby,
 }
 
 /// What the engine says of itself.
@@ -174,6 +179,26 @@ impl Status {
         let _ = self.queue_addr.set(addr);
     }
 
+    /// Have `/status` and `/metrics` say what `reports` does of the mirror's
+    /// link. Set once; later calls do nothing.
+    pub fn report_mirror(&self, reports: Arc<dyn Reports>) {
+        let _ = self.mirror.set(reports);
+    }
+
+    /// This is a standby's receiver, not a server.
+    pub fn following(&self) {
+        *self.phase.lock().unwrap() = Phase::Standby;
+    }
+
+    pub fn is_standby(&self) -> bool {
+        matches!(*self.phase.lock().unwrap(), Phase::Standby)
+    }
+
+    /// The link's part of `/metrics`: empty without one.
+    pub fn mirror_metrics(&self) -> String {
+        self.mirror.get().map(|m| m.metrics()).unwrap_or_default()
+    }
+
     pub(super) fn serving(&self, engine: &mpsc::Sender<EngineMsg>) {
         *self.phase.lock().unwrap() = Phase::Serving(engine.downgrade());
     }
@@ -187,15 +212,31 @@ impl Status {
     pub(super) fn engine(&self) -> Option<mpsc::Sender<EngineMsg>> {
         match &*self.phase.lock().unwrap() {
             Phase::Serving(engine) => engine.upgrade(),
-            Phase::Starting | Phase::Stopping => None,
+            Phase::Starting | Phase::Stopping | Phase::Standby => None,
         }
     }
 
     pub async fn report(&self) -> Report {
+        let mut report = self.state().await;
+        if let Some(mirror) = self.mirror.get() {
+            report.add("mirror", &mirror.status());
+        }
+        report
+    }
+
+    async fn state(&self) -> Report {
         let engine = match &*self.phase.lock().unwrap() {
             Phase::Starting => return Report::starting(self.progress.get()),
             Phase::Serving(engine) => engine.clone(),
             Phase::Stopping => return Report::new(NOT_SERVING, "stopping"),
+            Phase::Standby => {
+                let mut report = Report::new(NOT_SERVING, "standby");
+                // Where a primary has it, so a monitor can compare the two.
+                if let Some(generation) = self.mirror.get().and_then(|m| m.generation()) {
+                    report.add("generation", &generation.to_string());
+                }
+                return report;
+            }
         };
         match tokio::time::timeout(ENGINE_TIMEOUT, ask(&engine)).await {
             Ok(Some(health)) => Report::of(health),
@@ -321,6 +362,46 @@ mod tests {
         assert_eq!(
             Report::of(draining).json,
             r#"{"state":"draining","generation":2,"refused_15m":0}"#
+        );
+    }
+
+    struct Link;
+    impl Reports for Link {
+        fn status(&self) -> String {
+            r#"{"connected":true}"#.into()
+        }
+        fn metrics(&self) -> String {
+            "tuber_mirror_connected 1\n".into()
+        }
+        fn generation(&self) -> Option<u32> {
+            Some(3)
+        }
+    }
+
+    /// A standby is never one to send clients to, and says which generation
+    /// its copy is where a primary says its own.
+    #[tokio::test]
+    async fn a_standby_reports_its_link_and_its_copys_generation() {
+        let status = Status::default();
+        status.report_mirror(Arc::new(Link));
+        status.following();
+        let json = r#"{"state":"standby","generation":3,"mirror":{"connected":true}}"#;
+        let expected = Report {
+            code: 503,
+            json: json.into(),
+        };
+        assert_eq!(status.report().await, expected);
+        assert!(status.engine().is_none());
+    }
+
+    /// The link's state never changes the primary's own, or its code.
+    #[tokio::test]
+    async fn a_primary_adds_its_link_to_what_it_says() {
+        let status = Status::default();
+        status.report_mirror(Arc::new(Link));
+        assert_eq!(
+            status.report().await.json,
+            r#"{"state":"starting","mirror":{"connected":true}}"#
         );
     }
 

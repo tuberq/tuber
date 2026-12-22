@@ -2,8 +2,9 @@
 //! `--promote`. What a crash partway through leaves is the crash tests'
 //! business (`src/server/promote_tests.rs`).
 //!
-//! There's no standby yet, so a stopped server's directory stands in for one,
-//! with the `mirror` file its receiver would have written.
+//! A stopped server's directory stands in for a standby's here, with the
+//! `mirror` file its receiver would have written. The real one's tests are
+//! `ee/tests/binary_test.rs`.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
