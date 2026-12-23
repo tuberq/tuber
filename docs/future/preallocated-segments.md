@@ -26,9 +26,8 @@ On buildhost (4 vCPUs, ext4, Linux 6.1), the mean of a write and a sync:
 These use `fdatasync`. By itself that gains little: 710 µs, against 812 for
 `fsync`. Each column is noisy by 10 to 20%, and the order of them wasn't.
 
-One producer now gets about 1,000 puts a second. I'd expect a bit over 2,000,
-where beanstalkd gets 1,995. That's an estimate from the table, not a
-measurement of tuber.
+From that table I expected one producer to go from about 1,000 puts a second to
+a bit over 2,000. [It did](#what-it-gained).
 
 ## What changes
 
@@ -134,6 +133,36 @@ its bodies before sealing it, and the startup scan already cuts what's past the
 recovery point. Zeros there would be cut without today's WARN.
 
 I'd do it second, as its own PR, once the WAL's has been through a release.
+
+## What it gained
+
+tuber itself on buildhost, jobs a second with `--sync-interval 0`: 0.37.0, this
+on top of it, and beanstalkd 1.13 with `-f 0`. Medians of five rounds, every
+case shuffled in each, the server on two cores and the clients on the other two:
+
+| | 0.37.0 | With zeros | beanstalkd |
+|---|---|---|---|
+| `put`, 1 producer | 1,097 | 2,342 | 1,920 |
+| `put`, 2 producers | 1,227 | 2,714 | |
+| `put`, 8 producers | 6,122 | 12,608 | 2,432 |
+| `put`, 64 producers | 28,927 | 45,990 | |
+| `put`, 1 producer, 1,000-byte bodies (TOAST) | 593 | 762 | |
+| `put-batch` of 1,000, 1 producer | 338,111 | 484,502 | |
+| `reserve` and `delete`, 1 worker | 529 | 1,129 | |
+
+Bodies are 64 bytes where it doesn't say. In every row, the slowest round with
+zeros beat the fastest without.
+
+The fills don't show up as pauses. One producer's 40,000 puts of 250 bytes,
+through about a dozen fills and a rotation, once each:
+
+| | Half within | 99% | 99.9% | Slowest | Over 5 ms |
+|---|---|---|---|---|---|
+| 0.37.0 | 0.96 ms | 2.1 ms | 7.5 ms | 34 ms | 92 puts |
+| With zeros | 0.44 ms | 0.8 ms | 4.0 ms | 16 ms | 29 puts |
+
+The default 100 ms mode takes as many instructions a put as it did, to within
+0.2%.
 
 ## What I'd not do
 
