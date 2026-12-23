@@ -72,8 +72,10 @@ another thread doesn't help.
 
 ## Measuring
 
+`benches/compare/run.sh` measures what's in the README's tables, beside
+beanstalkd if you have one: [how to run it](../benches/compare/README.md).
 `./bench.sh` runs `benches/throughput.rs`, which puts the server and its
-clients in one process. To see the server on its own:
+clients in one process. To compare two versions of the server:
 
 - **Count the server's instructions**, with `perf stat -e
   instructions:u,instructions:k` around the server for its whole life, and

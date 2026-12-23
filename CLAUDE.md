@@ -19,7 +19,7 @@ cargo run -- -l 0.0.0.0 -p 11300  # Run server
 
 ## Benchmarking
 
-`./bench.sh` runs `benches/throughput.rs`. `docs/performance.md` has where a job's time goes, the numbers for `--threads`, and the same advice for users. Before believing a difference of a few percent:
+`./bench.sh` runs `benches/throughput.rs`. `benches/compare/run.sh` makes the README's Performance tables, with beanstalkd beside tuber ([how](benches/compare/README.md)); after a release that changes speed, run it on buildhost and update them. `docs/performance.md` has where a job's time goes, the numbers for `--threads`, and the same advice for users. Before believing a difference of a few percent:
 
 - **Run the old version against itself too**, shuffled in with the new one's runs: that difference is all noise. On a laptop in use it has reached 25%, so use an idle machine.
 - **Compare at the same `--threads`.** Below full load, two threads cost about 75% more CPU a job than one, which would swamp the change.
