@@ -456,7 +456,7 @@ impl BodyStore {
                     };
                     return Err(damaged_segment_error(&path, &damage.what, why));
                 }
-                let aside = crate::wal::corrupt_sidecar_path(&path);
+                let aside = crate::wal::free_sidecar_path(&path);
                 if damage.unusable {
                     drop(file);
                     #[cfg(test)]
@@ -492,7 +492,7 @@ impl BodyStore {
                 // past the damage are, and they may still be recoverable,
                 // so stop rather than cut it.
                 if let Err(e) = copy_durably(&path, &aside) {
-                    return Err(uncopied_segment_error(&path, &damage.what, &e));
+                    return Err(uncopied_segment_error(&path, &aside, &damage.what, &e));
                 }
                 tracing::error!(
                     "TOAST: segment {:?} {}; using the bodies before it, copy kept as {:?} \
@@ -1176,6 +1176,16 @@ impl BodyStore {
         if held.is_empty() {
             return Ok(kept);
         }
+        // A start that kept them and then failed to cut the segment has
+        // dropped them from TOAST since, so it may have some this one can't
+        // get.
+        if let Ok(before) = KeptFile::open(to)
+            && before.len() > held.len()
+        {
+            kept.bodies = before.len() as u64;
+            kept.gone = (ids.len() as u64).saturating_sub(kept.bodies);
+            return Ok(kept);
+        }
         write_durably(to, |tmp| {
             use std::io::Write;
             let mut out = io::BufWriter::new(File::create(tmp)?);
@@ -1774,14 +1784,19 @@ fn damaged_segment_error(path: &Path, damage: &str, why: &str) -> BodyStoreError
          with --wal-skip-corrupt (env TUBER_WAL_SKIP_CORRUPT) to start without them, \
          keeping the damaged segment as {}.",
         path.display(),
-        crate::wal::corrupt_sidecar_path(path).display(),
+        crate::wal::free_sidecar_path(path).display(),
     ))
 }
 
 /// The error that stops a `--wal-skip-corrupt` start at a damaged segment it
 /// can't keep a copy of. Cutting the segment without one would destroy the
 /// bodies past the damage, which may still be recoverable.
-fn uncopied_segment_error(path: &Path, damage: &str, err: &io::Error) -> BodyStoreError {
+fn uncopied_segment_error(
+    path: &Path,
+    aside: &Path,
+    damage: &str,
+    err: &io::Error,
+) -> BodyStoreError {
     BodyStoreError::Damaged(format!(
         "TOAST segment {} {damage}. --wal-skip-corrupt starts with the bodies before the \
          damage and cuts the segment there, but couldn't keep a copy of it as {} first \
@@ -1789,7 +1804,7 @@ fn uncopied_segment_error(path: &Path, damage: &str, err: &io::Error) -> BodySto
          Free some disk space, or fix whatever stopped the copy, and start again with \
          --wal-skip-corrupt, or restore the WAL directory from a backup.",
         path.display(),
-        crate::wal::corrupt_sidecar_path(path).display(),
+        aside.display(),
     ))
 }
 
@@ -2514,6 +2529,11 @@ mod tests {
         tmp_name.push(".tmp");
         assert!(!Path::new(&tmp_name).exists());
 
+        // A start that kept them and couldn't cut the segment drops them, and
+        // the next finds fewer.
+        bs.delete(b);
+        assert_eq!(bs.keep(&asked, &to).unwrap(), kept);
+
         let file = KeptFile::open(&to).unwrap();
         assert_eq!((file.len(), file.damaged_at()), (2, None));
         assert_eq!(file.read(a, Some(a_crc)).unwrap(), Some(vec![1; 300]));
@@ -2878,6 +2898,16 @@ mod tests {
             fs::read(crate::wal::corrupt_sidecar_path(&seg0)).unwrap() == damaged,
             "the copy is whole"
         );
+
+        // Damaged again, in what's left, it has a copy of its own.
+        let again = patch_segment(tmp.path(), 0, header_offset(0) + 8, &u32::MAX.to_le_bytes());
+        drop(BodyStore::open_with_skip_corrupt(tmp.path(), 200, true).unwrap());
+        assert!(
+            fs::read(crate::wal::corrupt_sidecar_path(&seg0)).unwrap() == damaged,
+            "the first copy is as it was"
+        );
+        let second = tmp.path().join("body.000000.corrupt.1");
+        assert!(fs::read(second).unwrap() == again);
     }
 
     #[test]

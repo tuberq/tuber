@@ -4445,7 +4445,7 @@ fn a_start_that_cuts_a_segment_keeps_the_toast_bodies_of_the_jobs_it_drops() {
     let kept = (s.wal.as_ref().unwrap().startup_changes().iter())
         .find_map(|c| c.kept.clone())
         .expect("bodies kept");
-    let path = crate::wal::kept_bodies_path(&seg);
+    let path = crate::wal::kept_bodies_path(&crate::wal::corrupt_sidecar_path(&seg));
     assert_eq!(
         kept,
         crate::wal::KeptBodies {
@@ -4476,7 +4476,7 @@ fn an_older_segment_is_cut_only_once_its_dropped_jobs_bodies_are_kept() {
     damage_record(&seg, 2);
     let damaged = std::fs::read(&seg).unwrap();
     // Where they'd go is taken.
-    let path = crate::wal::kept_bodies_path(&seg);
+    let path = crate::wal::kept_bodies_path(&crate::wal::corrupt_sidecar_path(&seg));
     std::fs::create_dir(&path).unwrap();
 
     let err = start_on(dir.path(), true).err().unwrap();
@@ -4490,6 +4490,15 @@ fn an_older_segment_is_cut_only_once_its_dropped_jobs_bodies_are_kept() {
         "{err}"
     );
     assert_eq!(std::fs::read(&seg).unwrap(), damaged, "left whole");
+    // A supervisor starts it over and over, and that doesn't fill the disk.
+    start_on(dir.path(), true).err().unwrap();
+    let copies = (std::fs::read_dir(dir.path()).unwrap())
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.is_file() && p.to_string_lossy().contains(".corrupt"));
+    assert_eq!(
+        copies.collect::<Vec<_>>(),
+        [crate::wal::corrupt_sidecar_path(&seg)]
+    );
 
     std::fs::remove_dir(&path).unwrap();
     let s = start_on(dir.path(), true).unwrap();
@@ -4504,7 +4513,7 @@ fn the_newest_segment_is_cut_even_if_its_dropped_jobs_bodies_cant_be_kept() {
     five_jobs_in_toast(dir.path());
     let seg = newest_segment(dir.path());
     damage_record(&seg, 2);
-    std::fs::create_dir(crate::wal::kept_bodies_path(&seg)).unwrap();
+    std::fs::create_dir(crate::wal::kept_bodies_path(&crate::wal::corrupt_sidecar_path(&seg))).unwrap();
 
     let s = reopen(dir.path());
     assert_eq!(s.jobs.keys().copied().collect::<Vec<_>>(), [1]);
@@ -4544,6 +4553,93 @@ fn a_segment_set_aside_for_a_bad_header_keeps_its_jobs_bodies() {
 }
 
 #[test]
+fn a_segment_set_aside_keeps_its_jobs_bodies_if_its_first_record_is_damaged_too() {
+    // As when a bad sector takes the start of the file.
+    let dir = tempfile::tempdir().unwrap();
+    let bodies = five_jobs_in_toast(dir.path());
+    let seg = newest_segment(dir.path());
+    let mut data = std::fs::read(&seg).unwrap();
+    data[..20].fill(0xEE);
+    std::fs::write(&seg, data).unwrap();
+
+    let mut s = reopen(dir.path());
+    let changes = s.wal.as_ref().unwrap().startup_changes();
+    let kept = changes.iter().find_map(|c| c.kept.clone()).unwrap();
+    assert_eq!((kept.bodies, kept.gone), (4, 0));
+    let file = crate::body_store::KeptFile::open(&kept.path).unwrap();
+    for (i, digit) in (b'1'..=b'4').enumerate() {
+        assert_eq!(file.read(bodies[i], None).unwrap(), Some(vec![digit; 300]));
+    }
+    // Nor are its ids given out again.
+    let c = register(&mut s);
+    let put = s.handle_command(c, put_cmd(0, 0, 60, 1), Some(vec![b'x']));
+    assert_eq!(put, Response::Inserted(6));
+}
+
+/// Job ids are what a client and `tuber wal dump` know jobs by, so one whose
+/// record a start cut isn't given to another (`cancel` would take that one).
+#[test]
+fn the_ids_of_jobs_a_start_cuts_are_not_given_out_again() {
+    // Where the damage is, and what the next put may be given.
+    for (damaged, next) in [(20, 101..=101), (100, 101..=110)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = reopen(dir.path());
+        let c = register(&mut s);
+        for _ in 1..=100 {
+            s.handle_command(c, put_cmd(0, 0, 60, 1), Some(vec![b'x']));
+        }
+        assert!(s.sync_wal());
+        drop(s);
+        damage_record(&newest_segment(dir.path()), damaged);
+
+        // Nor by the start after, when the damage is gone.
+        drop(reopen(dir.path()));
+        let mut s = reopen(dir.path());
+        assert_eq!(s.jobs.len() as u64, damaged - 1);
+        assert!(s.wal.as_ref().unwrap().startup_changes().is_empty());
+        let c = register(&mut s);
+        match s.handle_command(c, put_cmd(0, 0, 60, 1), Some(vec![b'x'])) {
+            Response::Inserted(id) => assert!(next.contains(&id), "{damaged}: {id}"),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_second_repair_of_a_segment_leaves_what_the_first_one_kept() {
+    // Job 4's record is damaged, and cut, and then job 2's, in what's left.
+    // The first copy is the only place job 4's delete, say, still is.
+    let dir = tempfile::tempdir().unwrap();
+    let bodies = five_jobs_in_toast(dir.path());
+    let seg = newest_segment(dir.path());
+    let kept_in = |copy: &std::path::Path| {
+        let file = crate::body_store::KeptFile::open(&crate::wal::kept_bodies_path(copy)).unwrap();
+        let has = |i: &usize| file.read(bodies[*i], None).unwrap().is_some();
+        (0..bodies.len()).filter(has).map(|i| i + 1).collect::<Vec<_>>()
+    };
+    damage_record(&seg, 3);
+    let first = std::fs::read(&seg).unwrap();
+    drop(reopen(dir.path()));
+    let copy = crate::wal::corrupt_sidecar_path(&seg);
+    assert!(std::fs::read(&copy).unwrap() == first);
+    assert_eq!(kept_in(&copy), [4]);
+
+    damage_record(&seg, 1);
+    let second = std::fs::read(&seg).unwrap();
+    let err = start_on(dir.path(), false).err().unwrap().to_string();
+    assert!(err.contains(".corrupt.1."), "says where it would go: {err}");
+    let s = start_on(dir.path(), true).unwrap();
+    assert!(s.jobs.is_empty());
+    assert!(std::fs::read(&copy).unwrap() == first, "overwritten");
+    assert_eq!(kept_in(&copy), [4]);
+    let mut again = copy.into_os_string();
+    again.push(".1");
+    let again = std::path::PathBuf::from(again);
+    assert!(std::fs::read(&again).unwrap() == second);
+    assert_eq!(kept_in(&again), [2]);
+}
+
+#[test]
 fn a_crash_while_a_start_cuts_a_segment_never_loses_the_bodies_it_keeps() {
     // They're kept before the cut, so a crash anywhere in the start leaves
     // the damage, for the next start to keep them from, or them kept.
@@ -4569,7 +4665,8 @@ fn a_crash_while_a_start_cuts_a_segment_never_loses_the_bodies_it_keeps() {
                 "{}",
                 point.what
             );
-            let path = crate::wal::kept_bodies_path(&again.path().join(seg.file_name().unwrap()));
+            let copy = crate::wal::corrupt_sidecar_path(&again.path().join(seg.file_name().unwrap()));
+            let path = crate::wal::kept_bodies_path(&copy);
             assert!(path.exists(), "after a crash at {}", point.what);
             assert_kept_three_and_four(&path, &bodies);
             tried += 1;

@@ -43,16 +43,51 @@ pub(crate) fn header(data: &[u8]) -> Header {
 }
 
 /// The version to read a segment with a bad header in: the newest that
-/// reads its first record, or `None` if none does. Up to v10 the framing is
-/// the same, so this picks v10 for a v6 to v9 segment, which v10 reads as
-/// they do. One older can be misread, as v5 and v6 each changed a job's
-/// body field: `--wal-version` says which to read it in.
+/// reads its first record, or the first that any reads if that one is
+/// damaged too, or `None` if there's no such record in the first
+/// [`GUESS_WITHIN`]. Up to v10 the framing is the same, so this picks v10 for
+/// a v6 to v9 segment, which v10 reads as they do. One older can be misread,
+/// as v5 and v6 each changed a job's body field: `--wal-version` says which to
+/// read it in.
 pub(crate) fn guess_version(data: &[u8]) -> Option<u32> {
-    let first = data.get(HEADER_SIZE..)?;
-    (WAL_VERSION_MIN..=WAL_VERSION_MAX)
-        .rev()
-        .find(|&version| read_record(first, version).is_ok())
+    (HEADER_SIZE..data.len().min(GUESS_WITHIN)).find_map(|at| {
+        (WAL_VERSION_MIN..=WAL_VERSION_MAX)
+            .rev()
+            .find(|&version| read_record(&data[at..], version).is_ok())
+    })
 }
+
+/// How far into a segment to look for a record. In a whole one of random
+/// bytes, many read in v11 as a record's type and a sane length, and summing
+/// each would hold a start up for long.
+const GUESS_WITHIN: usize = 1024 * 1024;
+
+/// The highest job id given out by the end of the segment `data`, as far as
+/// what's in it from `from` on can say, if `before` was the highest until
+/// there: what a cut at `from` mustn't have given out again. Damage may hide
+/// puts, so as many ids as it has room for count as given, unless a later
+/// record shows more were. A record the end cuts short doesn't count: its put
+/// was never on disk whole.
+pub(crate) fn highest_id(data: &[u8], from: usize, version: u32, before: u64) -> u64 {
+    Scan::starting_at(data, version, from).fold(before, |highest, found| match found {
+        Scanned::Record { record, .. } => highest.max(record.highest_id()),
+        Scanned::Damaged { at, len, .. } => {
+            // Zeros at the end are room a strict-mode server hadn't used.
+            let used = data[at..at + len].iter().rposition(|&b| b != 0);
+            highest + ids_in(used.map_or(0, |last| last + 1))
+        }
+        Scanned::Unfinished { .. } | Scanned::Unused { .. } => highest,
+    })
+}
+
+/// How many ids `bytes` of records that can't be read may have given out, at
+/// most.
+pub(crate) fn ids_in(bytes: usize) -> u64 {
+    (bytes / SMALLEST_PUT) as u64
+}
+
+/// No put's record is smaller, in any version.
+const SMALLEST_PUT: usize = 16;
 
 /// The TOAST bodies of the jobs whose records in the segment `data` start
 /// at `from` or later, past damage too: what a cut at `from` leaves no
@@ -452,15 +487,71 @@ mod tests {
     }
 
     #[test]
-    fn a_bad_header_is_read_in_the_version_its_first_record_reads_in() {
+    fn a_bad_header_is_read_in_the_version_its_first_readable_record_reads_in() {
         for version in [10, WAL_VERSION_MAX] {
             let mut data = segment(version, &[serialize_id_mark(5, version), put(6, version)]);
             data[..4].copy_from_slice(b"XXXX");
+            assert_eq!(guess_version(&data), Some(version));
+            // The damage goes on into the first record.
+            data[HEADER_SIZE] = 0xEE;
             assert_eq!(guess_version(&data), Some(version));
         }
         let mut nothing = segment(10, &[]);
         nothing.extend_from_slice(&[0xEE; 30]);
         assert_eq!(guess_version(&nothing), None);
+        assert_eq!(guess_version(&nothing[..5]), None);
+    }
+
+    #[test]
+    fn no_put_is_smaller_than_the_smallest() {
+        for version in [10, WAL_VERSION_MAX] {
+            let mut job = Job::new(
+                0,
+                0,
+                Duration::ZERO,
+                Duration::ZERO,
+                Vec::new(),
+                "t".to_string(),
+            );
+            job.created_at_epoch = 0;
+            let len = serialize_full_job(&job, version).len();
+            assert!(len >= SMALLEST_PUT, "v{version}: {len}");
+        }
+    }
+
+    /// Of puts 1 to 9, with one or more records damaged.
+    #[test]
+    fn the_ids_given_out_past_damage_are_counted() {
+        for version in [10, WAL_VERSION_MAX] {
+            let puts: Vec<_> = (1..=9).map(|id| put(id, version)).collect();
+            let len = puts[0].len();
+            let at = |id: usize| HEADER_SIZE + (id - 1) * len;
+            let whole = segment(version, &puts);
+            let damaged = |ids: &[usize]| {
+                let mut data = whole.clone();
+                ids.iter().for_each(|&id| data[at(id) + len / 2] ^= 0x10);
+                data
+            };
+            // The records past it say.
+            assert_eq!(highest_id(&damaged(&[2]), at(2), version, 1), 9);
+            // Nothing does. Its room is that of job 9, and perhaps of more.
+            let room = ids_in(len);
+            assert!((1..10).contains(&room), "v{version}: {room}");
+            assert_eq!(highest_id(&damaged(&[9]), at(9), version, 8), 8 + room);
+            assert!(highest_id(&damaged(&[7, 8, 9]), at(7), version, 6) >= 9);
+            // An older job's record past it, as compaction writes, doesn't.
+            let mut data = damaged(&[9]);
+            data.extend_from_slice(&puts[2]);
+            assert_eq!(highest_id(&data, at(9), version, 8), 8 + room);
+
+            // Zeros at the end never held a record, nor did a crash leave a
+            // whole one where the end cuts it short.
+            let mut data = damaged(&[9]);
+            data.resize(data.len() + 100_000, 0);
+            assert_eq!(highest_id(&data, at(9), version, 8), 8 + room);
+            let torn = &whole[..whole.len() - 1];
+            assert_eq!(highest_id(torn, at(9), version, 8), 8);
+        }
     }
 
     /// A job's record naming TOAST body `body`, with a CRC.

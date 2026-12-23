@@ -1203,7 +1203,7 @@ Bodies     0 missing (their jobs dropped), 0 of deleted jobs and 0 of no job rec
 
 ### WAL dump
 
-Print what WAL segments hold, a record a line: a WAL directory's segments, or the `.corrupt` copy a start keeps when it cuts a segment at damage, with the bodies it kept beside it. It only reads, so it can run on a running server's WAL.
+Print what WAL segments hold, a record a line: a WAL directory's segments, or the `.corrupt` copy a start keeps when it cuts a segment at damage (`.corrupt.1` and so on if it's damaged again), with the bodies it kept beside it. It only reads, so it can run on a running server's WAL.
 
 ```bash
 tuber wal dump <segment>... [--json] [--wal-version <n>]
@@ -1212,7 +1212,7 @@ tuber wal dump <segment>... [--json] [--wal-version <n>]
 | Option | Default | Description |
 |---|---|---|
 | `--json` | off | A JSON object a line, in place of text. Its keys are the text's with `_` for `-`; times are RFC 3339, durations are seconds, and a body CRC is a number |
-| `--wal-version` | the header's | Read the records in this WAL version. Without it, a segment whose header is bad is read in the newest version its first record reads in |
+| `--wal-version` | the header's | Read the records in this WAL version. Without it, a segment whose header is bad is read in the newest version its first readable record reads in |
 
 At a record it can't read, it says where and why, then looks for the next record that reads, a byte at a time, and goes on from there. Every record after the damage is marked `recovered`. The start cut the segment at the damage, so none of them are in the WAL now:
 
@@ -1234,12 +1234,12 @@ $ tuber wal dump /data/binlog.000001.corrupt
 
 What to do about a recovered record:
 
-- **A delete** (`state=deleted`): its job came back, and may run again. Job ids aren't reused, so `stats-job <id>` says whether it's back, and `cancel <id>` deletes it.
+- **A delete** (`state=deleted`): its job came back, and may run again. The ids of jobs a start cut aren't given out again, so `stats-job <id>` says whether it's back, and `cancel <id>` deletes it.
 - **A job** (`full-job`): it was lost, unless a later record deletes it, which a dump of the newer segments shows. To run it, `tuber put` it again. A body of 256 bytes or less is in the record (`body`). A larger one is in TOAST (`body-id`), which drops it once no record names it, so the start that cut the segment keeps the bodies of the jobs it cut beside the copy, as `<copy>.bodies`. The dump shows each of those as the job's `body`, after its `body-id` (or `kept-body-error=bad-crc` if its bytes aren't the record's). A body TOAST had already lost, or one a tuber before this release dropped, has only its `body-id`.
 
 A session's ID is left out, as it is from `stats` and the log, since whoever has it can take the session's jobs: a record in one says `in-session`. The newest segment can end in a record the server is still writing, which is shown as `unfinished`, not as damage, or with `--sync-interval 0` in up to 1 MiB of zeros it hasn't used yet, shown as `unused`. To compare two dumps, of the same records written in two WAL versions say, leave out the offsets: `cut -d' ' -f2-`.
 
-It exits 0 if every record reads, 1 if it found damage (a bad header, or records that don't read), and 2 if a segment couldn't be read at all: a file that won't open, one a newer tuber wrote, or one with a bad header whose first record no version reads.
+It exits 0 if every record reads, 1 if it found damage (a bad header, or records that don't read), and 2 if a segment couldn't be read at all: a file that won't open, one a newer tuber wrote, or one with a bad header and no record in its first 1 MiB that any version reads.
 
 ## Protocol Reference
 

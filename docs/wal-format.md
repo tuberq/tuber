@@ -753,8 +753,25 @@ damage are; once the copy can be written, the same flag gets past it. A
 torn tail in the newest segment is truncated either way, since appends
 continue past it.
 
+A segment that was cut can be damaged again, in what's left of it. The first
+copy is then the only place that what the first cut dropped still is, so
+it's never written over: the next one is `<segment>.corrupt.1`, and so on,
+for TOAST's segments too. A start that made a copy and then stopped, say
+because it couldn't keep the bodies (below), finds that copy the same as the
+segment and uses its name again, so one that keeps being restarted doesn't
+fill the disk.
+
+**Job ids aren't given out again.** A client may have been told the id of a
+job whose record was cut, and `cancel` and `stats-job` go by it. So the next
+id is above every one the segment names, past the damage too. If no record
+after the damage says how far they had got, as when the damage is at the end,
+as many are skipped as the unreadable bytes had room for (one for each 16
+bytes), so `total-jobs-created` can be too high by that. The same goes for a
+newest segment that can't be read. What a crash loses unsynced leaves
+nothing to count, and those ids are given out again.
+
 With a `.corrupt` copy, the start keeps the TOAST bodies the records past
-the damage name, as `<segment>.corrupt.bodies`: for each job, the body
+the damage name, as `<copy>.bodies`: for each job, the body
 its last record there names, unless a later record there deletes it.
 Once those records are cut nothing names the bodies, and the same start
 drops them from TOAST with the other bodies no job points at, so they're
@@ -768,7 +785,10 @@ be; the newest is cut regardless. A body TOAST no longer has is left
 out. The start's log and `tuber check` say how many were kept and how
 many had gone. A segment set aside whole for a bad header keeps its
 jobs' bodies the same way, its records read in the newest version its
-first record reads in.
+first record reads in, or the first that any version reads, if the damage
+goes on past the header. If none does in its first 1 MiB, or the segment
+can't be read at all, there's no telling which bodies were its jobs', and
+TOAST drops them: the start logs an ERROR that says so.
 
 `tuber wal dump` reads a `.corrupt` copy, or any segment, past the
 damage: at a record that doesn't read it looks for the next one whose CRC
@@ -1119,7 +1139,8 @@ synchronisation point.
   starts without the bodies that were past its end. With `--wal-skip-corrupt`
   it starts with the bodies before the damage and keeps a copy of the
   segment as `<segment>.corrupt` (or moves it there when its file header
-  is bad). The segment is then truncated at the damage, so a later
+  is bad), or `<segment>.corrupt.1` and so on if an earlier copy has that.
+  The segment is then truncated at the damage, so a later
   start doesn't need the flag again. If the copy can't be written, the
   server refuses to start and leaves the segment whole, since the bodies
   past the damage may still be recoverable from it. Jobs whose
