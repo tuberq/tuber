@@ -98,6 +98,10 @@ From v10 the payload of a FullJob or a StateChange can end in extension
 fields, which a reader that doesn't know them skips: see Extension fields
 below. A record type a reader doesn't know is damage.
 
+No record has type 0, and none ever will: zeros to the end of the newest
+segment are space no record has used yet ("Zeros ahead of the records",
+under Durability).
+
 ### 0x01 — FullJob (v6+)
 
 Written on `put`. Contains the complete job metadata plus a body section
@@ -720,6 +724,12 @@ next restart doesn't trip on it again. A newest segment shorter than its
 header (a crash between creating it and fsyncing the header) holds no
 records and is removed.
 
+If all that's left of the newest segment, from the first byte that isn't a
+record, is zeros, it isn't damage: that's space a strict-mode server hadn't
+used. It's cut off, with an INFO and no copy. If it can't be, the start
+fails, since zeros in an older segment are damage. Zeros after part of a
+record are part of that damage.
+
 Damage anywhere else stops the server from starting (the TOAST body
 store follows the same rule; see its Crash Safety section):
 
@@ -790,6 +800,29 @@ overview.
   be lost on a crash. On clean shutdown the tail is always synced regardless
   of interval.
 
+### Zeros ahead of the records
+
+With `--sync-interval 0`, the newest segment is filled with zeros ahead of
+its records, 1 MiB at a time and up to the segment's size, and synced with
+`fdatasync`. An fsync of a file that has grown waits for the filesystem's
+journal as well as the data. One of blocks the file already had needs only
+the data, which on ext4 took about a third of the time
+(`docs/future/preallocated-segments.md`).
+
+- **The zeros come after the header's fsync**, with the segment's first
+  record, so a crash can't leave zeros where the header should be.
+- **Only the newest segment can end in them, and only until a clean stop.**
+  A rotation, a promotion and a clean stop cut the segment to its records
+  and fsync it, before the next segment is created.
+- **If they can't be written** (a full disk), the segment grows with its
+  records, as it does at any other interval.
+- **A standby is never sent them.** A manifest's lengths count records.
+
+The disk can write blocks in any order, so a power cut can lose one record
+and keep a later one, where a growing file only loses its end. Replay stops
+at the first it can't read, as ever, and nothing past the last fsync had been
+answered for.
+
 There is no "never fsync" mode: if you don't care about durability at all,
 don't pass `-b`/`--binlog-dir`. Setting a very large interval (e.g. `24h`)
 approximates that behaviour while still syncing on clean shutdown.
@@ -843,7 +876,8 @@ A shorter failure leaves the same hole.
 ### Segmentation and Rotation
 
 WAL files rotate when the current segment reaches `max_file_size` (default
-10 MiB). The current file is fsynced before a new segment is created.
+10 MiB). The current file is cut to its records, if it has zeros past them,
+and fsynced before a new segment is created.
 
 StateChange records are allowed to slightly exceed the size limit — this
 avoids per-file balancing complexity while keeping segments roughly bounded.
@@ -879,7 +913,8 @@ cap entirely so an operator can always drain a wedged queue.
 
 The WAL reserve guarantees there's always room to journal the deletes
 that would free TOAST space — without it, a TOAST-full state would
-deadlock.
+deadlock. It also covers the zeros a strict-mode server writes ahead, which
+are within that segment, so they aren't counted.
 
 ### Directory Locking
 
@@ -925,6 +960,10 @@ once a v2 TOAST segment exists.
 0.36 reads v11 before any release writes it by default, so the one that
 does can be rolled back to it without flags: it starts on the v11 segments
 and writes v10 after them. 0.36 writes v11 only with `--wal-format 11`.
+
+0.37 and earlier take the zeros a killed strict-mode server leaves for a torn
+record: they start with every job, but log an ERROR and keep a `.corrupt`
+copy. After a clean stop there are none.
 
 ---
 
