@@ -193,6 +193,42 @@ impl Iterator for Scan<'_> {
     }
 }
 
+/// Of a segment that's all zeros from `at`, where it should have records.
+pub(crate) fn only_zeros(at: usize, len: usize) -> String {
+    format!("holds only zeros from offset {at} of {len} bytes")
+}
+
+/// What's wrong with the WAL segment at `path`, all of which was fsynced, so
+/// that none of it is a record a crash cut short: the first such thing. One a
+/// newer tuber wrote is for the start to refuse.
+pub(crate) fn damage_in(path: &Path) -> io::Result<Option<String>> {
+    use std::io::Read;
+    let mut file = File::open(path)?;
+    let _ = crate::page_cache::forget(&file);
+    let mut data = Vec::new();
+    file.read_to_end(&mut data)?;
+    let version = match header(&data) {
+        Header::Good { version, .. } => version,
+        Header::Newer { .. } => return Ok(None),
+        Header::Short => {
+            let len = data.len();
+            return Ok(Some(format!("is {len} bytes, shorter than its header")));
+        }
+        Header::Bad(e) => return Ok(Some(format!("has a bad header ({e})"))),
+    };
+    let len = data.len();
+    Ok(Scan::new(&data, version).find_map(|found| match found {
+        Scanned::Record { .. } => None,
+        Scanned::Damaged { at, error, .. } => Some(format!(
+            "has a corrupt record at offset {at} of {len} bytes ({error})"
+        )),
+        Scanned::Unfinished { at, .. } => Some(format!(
+            "ends partway through a record, at offset {at} of {len}"
+        )),
+        Scanned::Unused { at, .. } => Some(only_zeros(at, len)),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

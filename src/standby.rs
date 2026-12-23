@@ -48,7 +48,7 @@ use jiff::{SignedDuration, Timestamp};
 
 use crate::body_store::{fsync_dir, fsync_file};
 use crate::mirror::{Durable, Manifest, Store};
-use crate::wal::{ChangeAction, Damaged, DirLock, StartupChange, Wal};
+use crate::wal::{ChangeAction, Damaged, DirLock, StartupChange, Wal, scan, unused_zeros};
 
 /// The file's name, in the WAL directory.
 pub const FILE: &str = "mirror";
@@ -112,9 +112,9 @@ fn checked<'a>(text: &'a [u8], first: &str) -> Result<&'a str, String> {
     Ok(lines)
 }
 
-/// Read `dir`'s file `name`, if it has one.
-fn read_if_there(dir: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
-    match fs::read(dir.join(name)) {
+/// Read the file at `path`, if there is one.
+fn read_if_there(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match fs::read(path) {
         Ok(text) => Ok(Some(text)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
@@ -374,7 +374,7 @@ impl Request {
 
     /// `dir`'s, if it has one: done with or not.
     pub fn read(dir: &Path) -> io::Result<Option<Request>> {
-        let Some(text) = read_if_there(dir, REQUEST_FILE)? else {
+        let Some(text) = read_if_there(&dir.join(REQUEST_FILE))? else {
             return Ok(None);
         };
         let request = Self::parse(&text).map_err(|why| {
@@ -502,7 +502,7 @@ impl std::str::FromStr for DirId {
 impl DirId {
     /// `dir`'s, if it has one.
     pub fn read(dir: &Path) -> io::Result<Option<DirId>> {
-        let Some(text) = read_if_there(dir, ID_FILE)? else {
+        let Some(text) = read_if_there(&dir.join(ID_FILE))? else {
             return Ok(None);
         };
         let id = checked(&text, ID_FIRST_LINE).and_then(|lines| {
@@ -674,6 +674,65 @@ fn read_whole_copy(dir: &Path) -> io::Result<MirrorFile> {
     Ok(file)
 }
 
+/// [`Damaged`] if the newest segment of either store in `dir`, which has been
+/// made what `held` lists, can't be read to its end.
+///
+/// A start takes what it can't read there for what a crash left, and cuts it.
+/// But a standby lists only what it has fsynced, so in its copy that's damage,
+/// and jobs would go with it. In an older segment, the start refuses it itself.
+fn check_ends(dir: &Path, held: &Held) -> io::Result<()> {
+    for store in [Store::Wal, Store::Toast] {
+        // One of which nothing was durable is as a crash can leave it.
+        let Some(newest) = held.segments(store).last().filter(|s| s.len > 0) else {
+            continue;
+        };
+        let path = store.path(dir, newest.seq);
+        let damage = match store {
+            Store::Wal => scan::damage_in(&path)?,
+            Store::Toast => crate::body_store::damage_in(&path)?,
+        };
+        if let Some(damage) = damage {
+            return Err(Damaged(format!(
+                "{} {damage}, but this standby had all of it on disk, by its `{FILE}` file. To \
+                 start from here would lose jobs. If the primary can still run, copy it all again \
+                 (tuber resync). If this copy is all there is, `tuber promote --wal-skip-corrupt` \
+                 goes on without what can't be read",
+                path.display(),
+            ))
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// Of damage that [`check_ends`] finds, what the start won't say it went on
+/// without: it takes zeros at the end of the WAL for room a strict-mode server
+/// hadn't used. A standby is never sent those.
+fn zeros_at_the_end(dir: &Path, held: &Held) -> io::Result<Option<StartupChange>> {
+    let Some(newest) = held.wal.last() else {
+        return Ok(None);
+    };
+    let path = Store::Wal.path(dir, newest.seq);
+    // Gone, with `skip_corrupt`.
+    let Some(data) = read_if_there(&path)? else {
+        return Ok(None);
+    };
+    let zeros = unused_zeros(&data).map(|at| StartupChange {
+        path,
+        found: scan::only_zeros(at, data.len()),
+        action: ChangeAction::Cut {
+            at: at as u64,
+            dropped: (data.len() - at) as u64,
+        },
+        lost: true,
+        kept: None,
+    });
+    if let Some(zeros) = &zeros {
+        tracing::error!("{zeros}");
+    }
+    Ok(zeros)
+}
+
 /// Do to `dir`, which isn't a primary's, what a start that promotes it does
 /// before it opens any segment, so `tuber check` sees the ones that start would.
 pub(crate) fn settle_as_promoted(dir: &Path, skip_corrupt: bool) -> io::Result<()> {
@@ -763,6 +822,10 @@ impl Promotion {
                     );
                 }
                 changes = settle(dir, held, skip_corrupt)?;
+                match skip_corrupt {
+                    false => check_ends(dir, held)?,
+                    true => changes.extend(zeros_at_the_end(dir, held)?),
+                }
             }
             State::Promoting { .. } => tracing::warn!(
                 "finishing the promotion that put this server in place of {}, which was cut short",

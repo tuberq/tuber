@@ -1,9 +1,9 @@
 # Replication: a standby that mirrors the files
 
-> **Status: built, experimental. 2026-12-22.** `--replication-listen`, `--peer`,
+> **Status: built, experimental. 2026-12-23.** `--replication-listen`, `--peer`,
 > `tuber promote` and `tuber resync` work, but are hidden from `--help`, and
-> nothing has run in production. Not built yet: the hourly check start (Running
-> a standby, below), and what's under Later. Dan agreed the direction on
+> nothing has run in production. What isn't built is under Later. Dan agreed the
+> direction on
 > 2026-12-11, and settled its questions on 2026-12-13 and 2026-12-22 (Decisions,
 > below). It replaced a stream of WAL records, whose design is in
 > `git show 2517dbe:ee/docs/replication.md`.
@@ -68,8 +68,8 @@ What mirroring costs:
   files cached (0.26.0). Since #43 a start reads from the disk, not the cache,
   so this needs measuring on misc01.
 - **Nothing proves the copy can be read until it's started.** A replaying
-  standby would find bad data as it went. So the standby runs a check start on
-  a scratch copy now and then (Running a standby, below).
+  standby would find bad data as it went. So the standby starts on a copy of its
+  copy once an hour (Checking the copy, below).
 - **The standby serves nothing**: no stats, no reads.
 - **Dead bytes go too.** The standby holds what the primary holds, garbage not
   yet compacted included, so it needs as much disk.
@@ -192,8 +192,15 @@ without reaching the fsync, and a power cut could still undo it.
 **A listed segment that's missing or short is damage:** it was fsynced before it
 was listed. It isn't promoted, nor followed on with. If the primary is gone and
 this copy is all there is, `tuber promote --wal-skip-corrupt` goes on without
-what it lacks, and logs each such segment as an error. `tuber check --promote`
-says beforehand what that loses.
+what it lacks, and logs each such segment as an error. `tuber check --promote
+--wal-skip-corrupt` says beforehand what that loses.
+
+**So is anything in it that can't be read.** A server's newest segments can end
+in what a crash tore, or in zeros that strict mode hadn't used, and a start cuts
+that and goes on. A standby's can't, as it's sent neither, but the start doesn't
+know that, and would cut them at the damage and lose the jobs past it. So a promotion first reads the newest segment of each store to its end,
+and refuses as above, before it changes anything (`standby::check_ends`). In an
+older segment every start refuses damage.
 
 **A failed write or fsync stops the receiver** (exit 74, as the server does,
 #42), since Linux may keep bytes in the cache that never reached the disk. The
@@ -351,7 +358,9 @@ and copy everything from the peer. It's for a server that was replaced, and for
 a standby the primary has refused, or whose copy is damaged.
 
 - It refuses on a primary's directory that hasn't been replaced, and on a copy
-  that can still follow, which only the primary can tell.
+  that can still follow, which only the primary can tell. But one that the last
+  check start, or a promotion, found damaged is emptied though the primary would
+  have it: the primary compares only the end of each segment.
 - Nothing is emptied until the primary has answered and is ready to send. The
   request waits for that, through restarts too.
 - What only that directory had is lost. For an old primary that's the jobs of
@@ -425,21 +434,61 @@ Its `mirror` object:
 | `wal_segment`, `wal_offset` | Where its WAL ends |
 | `behind_seconds` | How long since it had everything its primary did, or since it started. With an idle primary that's up to a second, as that's how often it hears |
 | `copied_bytes` | How much it has copied since it started |
+| `check` | What the last check start found (below), once there's been one |
 
 It tries a lost primary again after 1 second, then less often, up to every 8.
 One that refused it, every 30 seconds.
 
-**A check start, now and then** (not built yet). Every hour by default, between
-manifests, the receiver copies its directory into `mirror-check/` inside it and
-runs on the copy the same start as `tuber check`, then removes it. The result
-goes in `/status` and `/metrics`, and Pedant alerts if it fails. This stands in
-for the proof a replaying standby gives by running. The copy needs as much free
-disk as the data, less where the filesystem can clone. Inside the data
-directory it needs no other mount; a receiver that starts, and a promote,
-remove one a crash left behind.
-
 The mirror copies only segments, `binlog.*` and `toast/body.*`, and the `id`:
 not `lock`, `.corrupt` copies, or the `mirror` and `request` files.
+
+### Checking the copy
+
+Once an hour the standby copies its directory into `mirror-check/` inside it,
+and runs `tuber check` on that, which starts on it as `tuber promote` would.
+Then it removes it. The first is a minute after the standby starts, or once its
+first copy is whole. `--mirror-check-interval` (`TUBER_MIRROR_CHECK_INTERVAL`)
+changes how often, `0` for never.
+
+What it found is in `/status`, as `check` in the `mirror` object, and in the
+log:
+
+| `result` | With | What it means |
+|---|---|---|
+| `passed` | `jobs`, `start_seconds` | The copy starts, with that many jobs. A failover's start would take about that long |
+| `failed` | `why` | It doesn't start, or not without losing something |
+| `unknown` | `why` | It couldn't be checked, for want of disk, say |
+
+`at` is when it began. `/metrics` has `tuber_mirror_check_passed` (1, or 0 for
+either of the others), `tuber_mirror_check_timestamp_seconds` and, if it passed,
+`tuber_mirror_check_start_seconds`. Alert on a `result` that isn't `passed`, and
+on an `at` that's hours old. A failed check changes nothing else: the standby
+goes on following, `tuber status` still exits 0, and `tuber promote` still does
+as it's told.
+
+- **The receiver doesn't wait for the copy.** What the `mirror` file lists stays
+  as it is: segments are only added to past where it's listed, and one that's
+  removed can still be read by whoever has it open. So the check opens each
+  listed segment, and copies them while the receiver goes on.
+- **The start is a process of its own.** It takes the memory a primary would. If
+  there isn't that much, it's killed and the standby isn't, and the check has
+  failed, as a promotion would. `tuber promote` doesn't wait for a check: it
+  kills it.
+- **It leaves 1 GiB of disk free**, or the check is `unknown`: a standby that
+  can't write what it's sent exits. So the disk needs room for the data twice
+  and 1 GiB. Where the filesystem can clone (btrfs, XFS), the copy takes little
+  of that, but the room has to be there.
+- **It doesn't read every body.** A start checks each body's header and place,
+  and a body's own CRC only when it's read. So a body gone bad on the standby's
+  disk isn't found.
+
+A receiver that starts, and a promote, remove a `mirror-check/` that a crash
+left.
+
+On a Mac, with 300,000 jobs in 354 MB, a check took 1.4 s and its process
+132 MB, beside the standby's 9. A `tuber promote` that came in the middle of one
+was done in 0.7 s. In a container limited to 64 MB, with 400,000 jobs, each
+check was killed, and the standby went on.
 
 ## On the primary
 
@@ -690,6 +739,8 @@ With primary → A → B:
   `/status`. The disk is written on a thread of its own, so a slow fsync doesn't
   stop the standby saying it's alive.
 - `copy.rs`: the standby's directory, and every write to it.
+- `check.rs`: the check start. The start itself is `tuber check --on-copy`, a
+  hidden flag that takes only a `mirror-check` folder.
 - `wire.rs`: the frames. Each has a CRC, since nothing reads the copy until
   it's promoted.
 
@@ -725,7 +776,12 @@ With primary → A → B:
   two cleanly three times, and check nothing is lost. Bring an old primary back
   while its peer is out of reach, and check it stops once it isn't. Empty
   directories, a damaged copy, one directory copied by hand, and another queue's
-  server. Restart either end. Fail the standby's disk.
+  server. Restart either end. Fail the standby's disk. The kill and the swaps
+  run with a check nearly always under way.
+- **A check's copy is some manifest's** (`ee/tests/link_test.rs`), byte for byte,
+  though the standby is added to and has segments removed while it's made. It
+  finds damage in the newest segment, as a promotion does, and a resync then puts
+  that right (`ee/tests/binary_test.rs`, `tests/standby.rs`).
 
 ## Later
 
@@ -765,7 +821,7 @@ settled how two servers change roles:
 2. **Promote and resync by commands that need the directory**, not a port, as
    anything that could reach a port could promote. A `POST` waits for
    authentication (Later).
-3. **The check start runs hourly**, in `mirror-check/` (Running a standby,
+3. **The check start runs hourly**, in `mirror-check/` (Checking the copy,
    above).
 4. **A directory has an id**, since a peer's answer can stop a primary. **A
    running primary stops itself** when its peer has a newer generation, rather

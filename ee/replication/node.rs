@@ -22,9 +22,10 @@ use tuber::mirror::{Hub, Reports};
 use tuber::net::HttpAddr;
 use tuber::server::{EXIT_WAL_FAILED, ServerConfig, Status, told_to};
 use tuber::standby::{self, Ask, DirId, MirrorFile, Refused, Request, State, Whose};
-use tuber::wal::DirLock;
+use tuber::wal::{Damaged, DirLock};
 
 use super::Timing;
+use super::check::{Checked, Checks};
 use super::copy::Copy;
 use super::follower::{Follower, Progress};
 use super::primary::{Door, Primary};
@@ -44,11 +45,16 @@ pub struct Node {
     peer: String,
     status_at: HttpAddr,
     follower: Follower,
+    /// How often a standby checks that it can be promoted.
+    check_every: Duration,
     door: Arc<Door>,
     /// The last request acted on, so it isn't again.
     seen: Option<Timestamp>,
     /// Why the directory couldn't be made a primary's, once a start has tried.
     failed: Option<String>,
+    /// That it's damaged, if that's why: what the next `/status` says, and a
+    /// reason to copy everything again.
+    damaged: Option<Checked>,
 }
 
 /// What to do now.
@@ -65,11 +71,13 @@ type Stop = Option<watch::Receiver<bool>>;
 
 impl Node {
     /// The server that `config` describes, whose directory is `dir`, and whose
-    /// peer comes to `door`.
+    /// peer comes to `door`. As a standby, it checks its copy every
+    /// `check_every`.
     pub fn new(
         config: ServerConfig,
         dir: PathBuf,
         peer: &str,
+        check_every: Duration,
         door: Arc<Door>,
     ) -> io::Result<Node> {
         Ok(Node {
@@ -78,9 +86,11 @@ impl Node {
             peer: peer.to_string(),
             status_at: tuber::net::peer_addr(peer, "/status")?,
             follower: Follower::new(peer)?,
+            check_every,
             door,
             seen: None,
             failed: None,
+            damaged: None,
         })
     }
 
@@ -287,6 +297,10 @@ impl Node {
             // A start that was to promote it, and didn't. What was asked of it
             // needs asking differently, so it stays to be asked.
             (Err(e), _) if standby::is_standbys(&self.dir)? => {
+                if e.get_ref().is_some_and(|e| e.is::<Damaged>()) {
+                    // As a check of it would have found.
+                    self.damaged = Some(Checked::damaged(e.to_string()));
+                }
                 self.not_promoted(e.to_string())?;
                 Ok(Next::Look)
             }
@@ -330,8 +344,13 @@ impl Node {
             copy.give_up(why);
         }
         progress.holds(&copy);
+        if let Some(damaged) = self.damaged.take() {
+            progress.checked(damaged);
+        }
+        let mut checks = Checks::new(&self.dir, self.check_every, &self.config);
         loop {
             let (end, ending) = watch::channel(false);
+            let checking = tokio::spawn(checks.run(Arc::clone(&progress), Some(ending.clone())));
             let (left, followed, asked) = {
                 let following = self.follower.follow(copy, &progress, Some(ending));
                 tokio::pin!(following);
@@ -351,6 +370,9 @@ impl Node {
                 }
             };
             copy = left;
+            // Whatever comes next has the directory, and the memory, to itself.
+            end.send_replace(true);
+            checks = checking.await.expect("checking doesn't panic");
             if let Err(failed) = followed {
                 tracing::error!(
                     "the standby's disk failed: {failed}; exiting with status {EXIT_WAL_FAILED} \
@@ -364,11 +386,17 @@ impl Node {
             self.seen = Some(request.at);
             match request.ask {
                 // The follower goes by what's asked in the directory.
-                Ask::Resync => tracing::warn!(
-                    "asked to empty {} and copy everything from {}",
-                    self.dir.display(),
-                    self.peer
-                ),
+                Ask::Resync => {
+                    tracing::warn!(
+                        "asked to empty {} and copy everything from {}",
+                        self.dir.display(),
+                        self.peer
+                    );
+                    if let Some(why) = progress.needs_resync() {
+                        copy.give_up(why);
+                    }
+                    checks.soon();
+                }
                 Ask::Promote { .. } => match self.peer_has_stopped().await {
                     Ok(()) => {
                         self.failed = None;

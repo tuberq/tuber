@@ -27,8 +27,8 @@ use crate::outln;
 use crate::server::{CheckConfig, StartupCheck};
 use crate::standby::{self, Ask, MirrorFile, Request, State};
 use crate::wal::{
-    Damaged, FormatVersions, NewerFormat, WAL_VERSION, WAL_VERSION_MAX, WAL_VERSION_MIN, Wal,
-    WalConfig, format_bytes,
+    ChangeAction, Damaged, FormatVersions, NewerFormat, WAL_VERSION, WAL_VERSION_MAX,
+    WAL_VERSION_MIN, Wal, WalConfig, format_bytes,
 };
 
 /// Exit status: it opens cleanly.
@@ -57,8 +57,15 @@ pub struct CheckArgs {
     /// removed afterwards. On the same filesystem, where it can clone
     /// files, the copy costs little; elsewhere it takes the directory's
     /// size.
-    #[arg(long)]
-    pub scratch: PathBuf,
+    #[arg(long, required_unless_present = "on_copy")]
+    pub scratch: Option<PathBuf>,
+
+    /// The directory is a copy already, a standby's own in its `mirror-check`
+    /// folder: start on it as it is, which changes it.
+    // How a standby checks that its copy can be promoted
+    // (`ee/replication/check.rs`).
+    #[arg(long, hide = true, conflicts_with = "scratch")]
+    pub on_copy: bool,
 
     /// As for `tuber server`: the largest job body.
     #[arg(
@@ -188,22 +195,6 @@ fn check(args: &CheckArgs, report: &mut Report) -> Result<i32, String> {
     if !source.is_dir() {
         return Err(format!("{} is not a directory", source.display()));
     }
-    if !args.scratch.is_dir() {
-        return Err(format!(
-            "--scratch {} is not a directory",
-            args.scratch.display()
-        ));
-    }
-    let canonical = |p: &Path| fs::canonicalize(p).map_err(|e| format!("{}: {e}", p.display()));
-    if canonical(&args.scratch)?.starts_with(canonical(source)?) {
-        return Err(format!(
-            "--scratch {} is inside {}: put the copy outside the directory it copies",
-            args.scratch.display(),
-            source.display()
-        ));
-    }
-    let lock = share_lock(source)?;
-
     let wal_format = args.wal_format.unwrap_or(WAL_VERSION);
     report.line(
         "Binary",
@@ -214,43 +205,46 @@ fn check(args: &CheckArgs, report: &mut Report) -> Result<i32, String> {
         ),
     );
 
-    let copy = Copy::new(
-        args.scratch
-            .join(format!("tuber-check-{}", std::process::id())),
-    )?;
-    let started = Instant::now();
-    let bytes = copy_dir(source, &copy.0, true)
-        .map_err(|e| format!("copying {} to {}: {e}", source.display(), copy.0.display()))?;
-    // The source isn't read again, so a server may start on it now.
-    drop(lock);
-    report.line(
-        "Directory",
-        format!(
-            "{}, copied to {} in {:.1} s ({})",
-            source.display(),
-            copy.0.display(),
-            started.elapsed().as_secs_f64(),
-            format_bytes(bytes)
-        ),
-    );
+    // Held until this returns: dropping it removes the copy.
+    let made;
+    let copy: &Path = match &args.scratch {
+        Some(scratch) => {
+            made = copy_to(scratch, source, report)?;
+            &made.0
+        }
+        // A start changes what it's run on.
+        None if source.file_name() != Some(standby::CHECK_FOLDER.as_ref()) => {
+            return Err(format!(
+                "--on-copy is only for a standby's {} folder, not {}",
+                standby::CHECK_FOLDER,
+                source.display()
+            ));
+        }
+        None => {
+            report.line("Directory", format!("{}, a copy already", source.display()));
+            source
+        }
+    };
     // Paths in what the start says are the copy's; name the source's.
     let in_source =
-        |text: &str| text.replace(&copy.0.display().to_string(), &source.display().to_string());
+        |text: &str| text.replace(&copy.display().to_string(), &source.display().to_string());
 
     // A directory that isn't a primary's, which a start refuses until it's
     // asked to promote it. Then it first makes a standby's copy what the copy's
     // list says, so only the segments that leaves count below.
-    let is_standbys = standby::is_standbys(&copy.0).map_err(|e| e.to_string())?;
+    let is_standbys = standby::is_standbys(copy).map_err(|e| e.to_string())?;
     let mut wal_skip_corrupt = args.wal_skip_corrupt;
     let mut promoted = None;
+    let mut all_was_durable = false;
     if is_standbys {
-        let asked = Request::pending(&copy.0).map_err(|e| e.to_string())?;
+        let asked = Request::pending(copy).map_err(|e| e.to_string())?;
         let asked = asked.map(|r| r.ask);
         wal_skip_corrupt |= asked == Some(Ask::Promote { skip_corrupt: true });
-        if let Err(e) = standby::settle_as_promoted(&copy.0, wal_skip_corrupt) {
+        if let Err(e) = standby::settle_as_promoted(copy, wal_skip_corrupt) {
             return stopped(report, &e, &in_source);
         }
-        let state = MirrorFile::read(&copy.0).map_err(|e| e.to_string())?.state;
+        let state = MirrorFile::read(copy).map_err(|e| e.to_string())?.state;
+        all_was_durable = matches!(state, State::Following(_));
         let (why, does) = match state {
             State::Following(_) => ("it's a standby's copy", "promoting a standby's copy"),
             State::Promoting { .. } => ("", "finishing a promotion"),
@@ -267,7 +261,7 @@ fn check(args: &CheckArgs, report: &mut Report) -> Result<i32, String> {
 
     // The format gate, first, as a start has it: a refusal only without
     // --migrate-wal. The copy is migrated either way, to show the result.
-    let versions = match Wal::open(&copy.0, WalConfig::default()) {
+    let versions = match Wal::open(copy, WalConfig::default()) {
         Ok(wal) => {
             let versions = wal.format_versions().map_err(|e| e.to_string())?;
             report.line(
@@ -292,7 +286,7 @@ fn check(args: &CheckArgs, report: &mut Report) -> Result<i32, String> {
     let max_job_bytes = (args.max_jobs_size != 0).then_some(args.max_jobs_size);
     let started = Instant::now();
     let outcome = crate::server::check_startup(CheckConfig {
-        dir: &copy.0,
+        dir: copy,
         max_job_size: args.max_job_size,
         max_job_bytes,
         migrate_wal: args.migrate_wal || needs_migrate.is_some(),
@@ -300,10 +294,16 @@ fn check(args: &CheckArgs, report: &mut Report) -> Result<i32, String> {
         promote: is_standbys,
         wal_format,
     });
-    let check = match outcome {
+    let mut check = match outcome {
         Ok(check) => check,
         Err(e) => return stopped(report, &e, &in_source),
     };
+    // A start takes what it can't read at the end of the newest segment for what
+    // a crash left there. But a standby lists only what it has fsynced, so in
+    // its copy that's damage.
+    for change in &mut check.changes {
+        change.lost |= all_was_durable && matches!(change.action, ChangeAction::Cut { .. });
+    }
     let took = started.elapsed().as_secs_f64();
 
     let loses_data = check.missing_bodies > 0 || check.changes.iter().any(|c| c.lost);
@@ -363,6 +363,42 @@ fn check(args: &CheckArgs, report: &mut Report) -> Result<i32, String> {
         },
     );
     Ok(status)
+}
+
+/// Copy `source` into a folder of its own in `scratch`.
+fn copy_to(scratch: &Path, source: &Path, report: &mut Report) -> Result<Copy, String> {
+    if !scratch.is_dir() {
+        return Err(format!(
+            "--scratch {} is not a directory",
+            scratch.display()
+        ));
+    }
+    let canonical = |p: &Path| fs::canonicalize(p).map_err(|e| format!("{}: {e}", p.display()));
+    if canonical(scratch)?.starts_with(canonical(source)?) {
+        return Err(format!(
+            "--scratch {} is inside {}: put the copy outside the directory it copies",
+            scratch.display(),
+            source.display()
+        ));
+    }
+    let lock = share_lock(source)?;
+    let copy = Copy::new(scratch.join(format!("tuber-check-{}", std::process::id())))?;
+    let started = Instant::now();
+    let bytes = copy_dir(source, &copy.0, true)
+        .map_err(|e| format!("copying {} to {}: {e}", source.display(), copy.0.display()))?;
+    // The source isn't read again, so a server may start on it now.
+    drop(lock);
+    report.line(
+        "Directory",
+        format!(
+            "{}, copied to {} in {:.1} s ({})",
+            source.display(),
+            copy.0.display(),
+            started.elapsed().as_secs_f64(),
+            format_bytes(bytes)
+        ),
+    );
+    Ok(copy)
 }
 
 /// The versions a WAL's segments are in, `v10`, or with how many are in each

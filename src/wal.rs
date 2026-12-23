@@ -2003,7 +2003,7 @@ fn read_header(data: &[u8]) -> Result<(u32, u32), WalError> {
 
 /// Human-readable byte size for log lines. Picks the largest binary
 /// prefix where the value would render with a meaningful integer part.
-pub(crate) fn format_bytes(n: u64) -> String {
+pub fn format_bytes(n: u64) -> String {
     const KIB: u64 = 1024;
     const MIB: u64 = KIB * 1024;
     const GIB: u64 = MIB * 1024;
@@ -2231,7 +2231,6 @@ fn unused_from(data: &[u8], version: u32) -> Option<usize> {
 }
 
 /// [`unused_from`], for a segment read on its own.
-#[cfg(test)]
 pub(crate) fn unused_zeros(data: &[u8]) -> Option<usize> {
     let (version, _) = read_header(data).ok()?;
     unused_from(data, version)

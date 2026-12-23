@@ -33,6 +33,7 @@ use tuber::server::ServerConfig;
 use node::Node;
 use primary::{Door, Primary};
 
+pub mod check;
 pub mod copy;
 pub mod follower;
 pub mod node;
@@ -85,6 +86,29 @@ pub fn with_flags(server: Command) -> Command {
                 )
                 .hide(true),
         )
+        .arg(
+            Arg::new("mirror_check_interval")
+                .long("mirror-check-interval")
+                .env("TUBER_MIRROR_CHECK_INTERVAL")
+                .value_name("DURATION")
+                .default_value("1h")
+                .value_parser(parse_check_interval)
+                .help(
+                    "How often a standby checks that it can be promoted, by a start on a copy of \
+                     its files, e.g. 30m or 6h (0 for never)",
+                )
+                .hide(true),
+        )
+}
+
+/// A duration with its unit: a number alone would be milliseconds, as it is for
+/// `--sync-interval`, and nobody means that here.
+fn parse_check_interval(s: &str) -> Result<Duration, String> {
+    let every = tuber::cli::parse_duration(s)?;
+    if !every.is_zero() && s.trim().ends_with(|c: char| c.is_ascii_digit()) {
+        return Err(format!("{s:?} needs a unit, e.g. 30m or 1h"));
+    }
+    Ok(every)
 }
 
 /// The [`tuber::cli::run`] hook: open `--replication-listen` for a server that
@@ -107,7 +131,8 @@ pub fn configure(server: &ArgMatches, config: &mut ServerConfig) -> Result<Start
     let door = Door::new(Arc::clone(&config.status));
     if let Some(peer) = peer {
         // Its address is checked before anything is opened.
-        let node = Node::new(config.clone(), dir, peer, Arc::clone(&door))
+        let check_every = *(server.get_one("mirror_check_interval")).expect("it has a default");
+        let node = Node::new(config.clone(), dir, peer, check_every, Arc::clone(&door))
             .map_err(|e| format!("--peer {peer}: {e}"))?;
         listen_on(listen, door)?;
         return Ok(Start::Instead(Box::pin(node.run())));

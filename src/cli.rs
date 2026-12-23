@@ -59,9 +59,10 @@ fn parse_name(s: &str) -> Result<String, String> {
 }
 
 /// Parse a human-readable duration (e.g. `0`, `50ms`, `1s`, `2m`) into a `Duration`.
-/// `0` (with or without a unit) means "fsync on every write".
+/// A number alone is milliseconds. For `--sync-interval`, `0` (with or without
+/// a unit) means "fsync on every write".
 /// Minimal ms/s/m/h parser so we don't pull in a new dep.
-fn parse_sync_interval(s: &str) -> Result<Duration, String> {
+pub fn parse_duration(s: &str) -> Result<Duration, String> {
     let s = s.trim();
     let (num_str, unit) = s
         .find(|c: char| !c.is_ascii_digit() && c != '.')
@@ -135,7 +136,7 @@ pub struct ServerArgs {
         long,
         alias = "wal-sync-interval",
         default_value = "100ms",
-        value_parser = parse_sync_interval,
+        value_parser = parse_duration,
         env = "TUBER_SYNC_INTERVAL"
     )]
     pub sync_interval: Duration,

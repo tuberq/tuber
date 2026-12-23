@@ -17,9 +17,16 @@ use std::time::{Duration, Instant};
 
 const PATIENCE: Duration = Duration::from_secs(20);
 
-/// Loopback ports nothing is listening on, as of now, all different.
+/// Loopback ports nothing is listening on, as of now, all different. Not ones the
+/// system gives to outgoing connections (from 32768 on Linux, 49152 on macOS):
+/// another test's could then have one for as long as it lasts.
 fn free_ports<const N: usize>() -> [u16; N] {
-    let listeners = [(); N].map(|()| TcpListener::bind("127.0.0.1:0").unwrap());
+    use std::hash::{BuildHasher, RandomState};
+    let listeners = [(); N].map(|()| {
+        std::iter::repeat_with(|| 10_000 + (RandomState::new().hash_one(0) % 22_000) as u16)
+            .find_map(|port| TcpListener::bind(("127.0.0.1", port)).ok())
+            .unwrap()
+    });
     listeners.map(|l| l.local_addr().unwrap().port())
 }
 
@@ -74,6 +81,11 @@ impl Host {
         self.dir.path().join("wal")
     }
 
+    /// Where its standby checks a copy.
+    fn checking(&self) -> PathBuf {
+        self.wal().join("mirror-check")
+    }
+
     fn sock(&self) -> PathBuf {
         self.dir.path().join("sock")
     }
@@ -93,7 +105,12 @@ impl Host {
             .args(args)
             .stdout(log.try_clone().unwrap())
             .stderr(log);
-        for var in ["PEER", "REPLICATION_LISTEN", "METRICS_PORT"] {
+        for var in [
+            "PEER",
+            "REPLICATION_LISTEN",
+            "MIRROR_CHECK_INTERVAL",
+            "METRICS_PORT",
+        ] {
             cmd.env_remove(format!("TUBER_{var}"));
         }
         cmd
@@ -291,7 +308,9 @@ fn body_of(id: u64) -> String {
 #[test]
 fn a_standby_promoted_after_a_kill_has_what_its_primary_had_just_before() {
     let (a, b) = hosts();
-    let (primary, promoted) = started(&a, &b, &["--sync-interval", "20ms"]);
+    // With a check of the standby's nearly always running.
+    let extra = ["--sync-interval", "20ms", "--mirror-check-interval", "50ms"];
+    let (primary, promoted) = started(&a, &b, &extra);
 
     // One connection, so what it did has one order. Its ids are 1, 2, 3...
     let done: Arc<Mutex<Vec<(Did, Instant)>>> = Arc::default();
@@ -321,8 +340,15 @@ fn a_standby_promoted_after_a_kill_has_what_its_primary_had_just_before() {
     load.join().unwrap();
     let done = std::mem::take(&mut *done.lock().unwrap());
 
+    promoted.says(r#""result":"passed""#);
+    assert!(
+        !b.log().contains("can't be promoted as it is"),
+        "{}",
+        b.log()
+    );
     let said = b.ask("promote", 0);
     assert!(said.contains("doesn't prove it has stopped"), "{said}");
+    assert!(!b.checking().exists());
     promoted.says(r#""generation":1"#);
     let mut client = b.client();
 
@@ -380,8 +406,9 @@ fn a_standby_promoted_after_a_kill_has_what_its_primary_had_just_before() {
 #[test]
 fn two_servers_swap_roles_and_back_with_no_flag_changed() {
     let (a, b) = hosts();
-    // Long enough that the last puts are only synced by the stop.
-    let extra = ["--sync-interval", "10s"];
+    // Long enough that the last puts are only synced by the stop. A check is
+    // nearly always running.
+    let extra = ["--sync-interval", "10s", "--mirror-check-interval", "50ms"];
     let (in_a, in_b) = started(&a, &b, &extra);
     let mut client = a.client();
     for n in 1..=200 {
@@ -627,6 +654,113 @@ fn a_damaged_copy_is_promoted_only_without_what_it_lacks() {
     assert_eq!(client.body(2), None);
 }
 
+/// A standby says whether it could be promoted, from a start on a copy of its
+/// files, and goes on following whatever that finds.
+#[test]
+fn a_standby_checks_that_it_can_be_promoted() {
+    let (a, b) = hosts();
+    let often = ["--sync-interval", "0", "--mirror-check-interval", "200ms"];
+    let (in_a, in_b) = started(&a, &b, &often);
+    let mut client = a.client();
+    for n in 1..=20 {
+        client.put(&body_of(n)).unwrap();
+    }
+    in_a.caught_up();
+    let status = in_b.says(r#""result":"passed","jobs":20,"start_seconds":"#);
+    assert!(status.contains(r#""state":"standby""#), "{status}");
+    let metrics = in_b.get("/metrics");
+    assert!(
+        metrics.contains("\ntuber_mirror_check_passed 1\n"),
+        "{metrics}"
+    );
+    for name in ["timestamp_seconds", "start_seconds"] {
+        let name = format!("\ntuber_mirror_check_{name} ");
+        assert!(metrics.contains(&name), "{name}: {metrics}");
+    }
+    // Not of a primary.
+    assert!(!in_a.get("/status").contains(r#""check""#));
+
+    // The disk loses some of what the standby had put there.
+    let wal = b.wal().join("binlog.000001");
+    let file = std::fs::File::options().write(true).open(&wal).unwrap();
+    use std::os::unix::fs::FileExt;
+    file.write_all_at(&[0xff; 64], 600).unwrap();
+    let status = in_b.says(r#""result":"failed""#);
+    // Named as it is in the standby's directory.
+    assert!(status.contains("/wal/binlog.000001"), "{status}");
+    assert!(!status.contains("mirror-check"), "{status}");
+    assert!(b.log().contains("tuber resync -b"), "{}", b.log());
+    let metrics = in_b.get("/metrics");
+    assert!(
+        metrics.contains("\ntuber_mirror_check_passed 0\n"),
+        "{metrics}"
+    );
+    // It's still a standby, and `tuber status` leaves it running.
+    client.put("one more").unwrap();
+    in_a.caught_up();
+    assert!(in_b.asked().0);
+
+    // Its primary sees nothing wrong with it, but a resync is what it says to
+    // do, so it does it.
+    let said = b.ask("resync", 0);
+    assert!(said.contains("emptied"), "{said}");
+    in_b.says(r#""result":"passed","jobs":21"#);
+    in_b.stop();
+    assert!(!b.checking().exists());
+}
+
+/// Damage at the end of the copy is found by the promotion if no check has. It
+/// stops it, the standby says so, and it can be copied again.
+#[test]
+fn a_promotion_stops_at_damage_and_the_copy_can_be_made_again() {
+    let (a, b) = hosts();
+    let extra = ["--sync-interval", "0", "--mirror-check-interval", "0"];
+    let (in_a, in_b) = started(&a, &b, &extra);
+    let mut client = a.client();
+    for n in 1..=20 {
+        client.put(&body_of(n)).unwrap();
+    }
+    in_a.caught_up();
+    in_a.stop();
+    let wal = b.wal().join("binlog.000001");
+    let file = std::fs::File::options().write(true).open(&wal).unwrap();
+    use std::os::unix::fs::FileExt;
+    file.write_all_at(&[0xff; 64], 600).unwrap();
+
+    let said = b.ask("promote", 1);
+    assert!(said.contains("--wal-skip-corrupt"), "{said}");
+    let status = in_b.says(r#""state":"standby","generation":0"#);
+    assert!(status.contains(r#""result":"failed""#), "{status}");
+    assert!(!b.is_open());
+
+    let in_a = a.start(&extra);
+    in_a.caught_up();
+    let said = b.ask("resync", 0);
+    assert!(said.contains("emptied"), "{said}");
+    in_a.caught_up();
+    in_a.stop();
+    b.ask("promote", 0);
+    let mut client = b.client();
+    for n in 1..=20 {
+        assert_eq!(client.body(n), Some(body_of(n)), "job {n}");
+    }
+}
+
+/// What a crash left of a check is removed, though there are to be no more.
+#[test]
+fn a_checks_leftovers_are_removed_and_it_can_be_turned_off() {
+    let (a, b) = hosts();
+    std::fs::create_dir_all(b.checking().join("toast")).unwrap();
+    std::fs::write(b.checking().join("binlog.000001"), "half of one").unwrap();
+    let off = ["--sync-interval", "0", "--mirror-check-interval", "0"];
+    let (_in_a, in_b) = started(&a, &b, &off);
+    wait_for("the leftovers to go", || {
+        (!b.checking().exists()).then_some(())
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!in_b.get("/status").contains(r#""check""#));
+}
+
 /// One directory copied from the other by hand: each is a primary's.
 #[test]
 fn of_two_primaries_at_one_generation_the_second_does_not_serve() {
@@ -816,6 +950,8 @@ fn what_the_flags_cannot_do_together_is_refused() {
         let said = refused(&[listen, "--peer", addr]);
         assert!(said.contains(why), "{addr}: {said}");
     }
+    let said = refused(&[listen, "--mirror-check-interval=60"]);
+    assert!(said.contains("needs a unit"), "{said}");
     // Gone, and not taken for something else.
     for old in ["--follow=127.0.0.1:1", "--resync", "--promote"] {
         let said = refused(&[listen, old]);

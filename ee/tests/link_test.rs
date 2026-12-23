@@ -3,10 +3,12 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream, duplex, split};
 use tokio::task::JoinHandle;
+use tuber::ee::replication::check::copy_to;
 use tuber::ee::replication::copy::Copy;
 use tuber::ee::replication::follower::{Ended, Progress, mirror};
 use tuber::ee::replication::primary::{Door, Primary};
@@ -661,4 +663,119 @@ async fn only_a_resync_empties_a_directory_and_only_once_there_is_a_primary() {
     let standby = Standby::start(copy, new.connect());
     standby.holds(1).await;
     assert_same(&new, old.dir.path());
+}
+
+/// A copy made for a check while the standby is being written is some
+/// manifest's, whole, and the standby doesn't wait for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_to_check_is_what_was_listed_though_the_standby_goes_on() {
+    let primary = Files::new();
+    let standby = tempfile::tempdir().unwrap();
+    primary.write(Store::Wal, 1, 50_000);
+    primary.write(Store::Toast, 0, 90_000);
+    primary.publish();
+    let link = Standby::start(open(standby.path()).await, primary.connect());
+    link.holds(1).await;
+
+    let to = standby.path().join("mirror-check");
+    let done = Arc::new(AtomicBool::new(false));
+    let copied = Arc::new(AtomicUsize::new(0));
+    let copying = {
+        let (dir, to) = (standby.path().to_path_buf(), to.clone());
+        let (done, copied) = (Arc::clone(&done), Arc::clone(&copied));
+        std::thread::spawn(move || {
+            let mut copies = Vec::new();
+            while !done.load(Ordering::Relaxed) {
+                assert!(copy_to(&dir, &to, 0, &AtomicBool::new(false)).unwrap());
+                // By its own list, so one that's shorter would show.
+                let State::Following(held) = MirrorFile::read(&to).unwrap().state else {
+                    panic!("it isn't a standby's");
+                };
+                let mut segments = Vec::new();
+                for store in [Store::Wal, Store::Toast] {
+                    let seqs: Vec<u64> = held.segments(store).iter().map(|s| s.seq).collect();
+                    assert_eq!(store.segments(&to).unwrap(), seqs, "{store:?}");
+                    for s in held.segments(store) {
+                        let bytes = std::fs::read(store.path(&to, s.seq)).unwrap();
+                        assert_eq!(bytes.len() as u64, s.len, "{store:?} {}", s.seq);
+                        segments.push((store, s.seq, crc32fast::hash(&bytes), s.len));
+                    }
+                }
+                assert_eq!(DirId::read(&to).unwrap(), Some(ID));
+                copies.push(segments);
+                copied.fetch_add(1, Ordering::Relaxed);
+            }
+            copies
+        })
+    };
+    // Each segment is added to for a while, and then goes.
+    let mut all = std::collections::HashMap::new();
+    let started = std::time::Instant::now();
+    let mut rounds = 0;
+    while rounds < 30 || copied.load(Ordering::Relaxed) < 5 {
+        // Each waits for the disk several times, which others may be busy with.
+        assert!(started.elapsed() < 6 * PATIENCE, "it's very slow");
+        rounds += 1;
+        for (store, keep) in [(Store::Wal, 3), (Store::Toast, 2)] {
+            let newest = 1 + rounds / 3;
+            primary.write(store, newest, 7_000);
+            if let Some(old) = newest.checked_sub(keep)
+                && store.path(primary.dir.path(), old).exists()
+            {
+                let bytes = std::fs::read(store.path(primary.dir.path(), old)).unwrap();
+                all.insert((store, old), bytes);
+                primary.remove(store, old);
+            }
+        }
+        let number = primary.publish();
+        link.holds(number).await;
+    }
+    done.store(true, Ordering::Relaxed);
+    let copies = tokio::task::spawn_blocking(|| copying.join().unwrap());
+    let copies = copies.await.unwrap();
+    for store in [Store::Wal, Store::Toast] {
+        for seq in store.segments(primary.dir.path()).unwrap() {
+            let bytes = std::fs::read(store.path(primary.dir.path(), seq)).unwrap();
+            all.insert((store, seq), bytes);
+        }
+    }
+    for (store, seq, crc, len) in copies.iter().flatten() {
+        let whole = &all[&(*store, *seq)];
+        let same = crc32fast::hash(&whole[..*len as usize]) == *crc;
+        assert!(same, "{store:?} segment {seq} differs");
+    }
+}
+
+/// A check doesn't fill the disk, stops when it's told to, and waits for a
+/// whole copy.
+#[tokio::test]
+async fn a_copy_to_check_is_only_made_of_a_whole_one_and_with_room_for_it() {
+    let primary = Files::new();
+    let standby = tempfile::tempdir().unwrap();
+    let to = standby.path().join("mirror-check");
+    let go = AtomicBool::new(false);
+    assert!(
+        !copy_to(standby.path(), &to, 0, &go).unwrap(),
+        "nothing yet"
+    );
+
+    primary.write(Store::Wal, 1, 1000);
+    primary.publish();
+    let link = Standby::start(open(standby.path()).await, primary.connect());
+    link.holds(1).await;
+    link.cut().await;
+    let full = copy_to(standby.path(), &to, u64::MAX, &go).unwrap_err();
+    assert_eq!(full.kind(), std::io::ErrorKind::StorageFull, "{full}");
+    assert!(full.to_string().contains("is free"), "{full}");
+    assert!(!to.exists());
+    let stopped = AtomicBool::new(true);
+    assert!(!copy_to(standby.path(), &to, 0, &stopped).unwrap());
+    assert!(copy_to(standby.path(), &to, 0, &go).unwrap());
+
+    // Listed, but gone from the disk: the start on the copy is to find that.
+    std::fs::remove_file(Store::Wal.path(standby.path(), 1)).unwrap();
+    assert!(copy_to(standby.path(), &to, 0, &go).unwrap());
+    assert!(Store::Wal.segments(&to).unwrap().is_empty());
+    was_replaced(standby.path(), 3);
+    assert!(!copy_to(standby.path(), &to, 0, &go).unwrap());
 }
