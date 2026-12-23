@@ -1048,6 +1048,8 @@ impl ServerState {
         // deliberately picked a smaller one. ~1600 state-change records
         // fit in 64 KiB, well above any realistic per-tick burst. With the WAL
         // disabled there is nothing to reserve for and no WAL bytes on disk.
+        // The zeros a strict-mode WAL writes ahead (`Wal::unused_bytes`) are
+        // within that segment, so the reserve has them covered.
         const MIN_WAL_RESERVE: u64 = 64 * 1024;
         let (wal_bytes, wal_reserve) = match self.wal.as_ref() {
             Some(wal) => (
@@ -4340,7 +4342,7 @@ impl ServerState {
                     wal.current_seq(),
                     wal.max_file_size(),
                     wal.file_count(),
-                    wal.total_disk_bytes(),
+                    wal.total_disk_bytes() + wal.unused_bytes(),
                 ),
                 None => (0, 0, 0, 0, 0),
             };
@@ -5446,6 +5448,8 @@ struct StateConfig<'a> {
 struct SegmentSizes {
     wal: usize,
     toast: u64,
+    /// [`crate::wal::WalConfig::fill`].
+    wal_fill: usize,
 }
 
 impl Default for SegmentSizes {
@@ -5453,6 +5457,7 @@ impl Default for SegmentSizes {
         SegmentSizes {
             wal: crate::wal::DEFAULT_MAX_FILE_SIZE,
             toast: crate::body_store::DEFAULT_SEGMENT_SIZE,
+            wal_fill: crate::wal::DEFAULT_FILL,
         }
     }
 }
@@ -5637,6 +5642,7 @@ fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
                 sync_interval,
                 skip_corrupt: wal_skip_corrupt,
                 format: wal_format,
+                fill: segment_sizes.wal_fill,
             },
             lock,
         )?;

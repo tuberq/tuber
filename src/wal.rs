@@ -161,6 +161,9 @@ const STATE_CHANGE_PAYLOAD_LEN: u32 = STATE_CHANGE_PAYLOAD_LEN_V7;
 const STATE_CHANGE_RECORD_SIZE: usize = 1 + 8 + 4 + STATE_CHANGE_PAYLOAD_LEN as usize + 4;
 /// Default cap on a single WAL segment before rotation (10 MiB).
 pub const DEFAULT_MAX_FILE_SIZE: usize = 10 * 1024 * 1024;
+/// How many zeros a strict-mode WAL writes ahead of its records at a time
+/// ([`WalConfig::fill`]).
+pub const DEFAULT_FILL: usize = 1024 * 1024;
 const FILE_PREFIX: &str = "binlog.";
 /// Userland write buffer capacity per WAL file. Amortises syscall overhead.
 /// Durability is not affected: every path that calls `sync_all` first calls `flush`.
@@ -2124,11 +2127,118 @@ struct WalFile {
     /// ([`Wal::durable_segments`]). A segment found at startup is durable
     /// whole: opening fsyncs it, and replay's cuts fsync too.
     durable: u64,
+    /// Where the zeros written ahead of its records end
+    /// ([`WalFile::write`]). The file is this long, if it's past
+    /// `bytes_written`; if not, it has none.
+    filled: usize,
     /// Value of `Wal::ops_written` when `refs` last dropped to zero.
     /// GC only unlinks the file once `synced_ops` has caught up — the
     /// records that superseded this file's contents (migration FullJobs,
     /// delete StateChanges) must be durable before the old copy goes away.
     zero_refs_at_op: u64,
+}
+
+impl WalFile {
+    /// Append `bytes`, which are one or more whole records. With `fill`, if
+    /// they'd go past the segment's zeros, write that many more first, up to
+    /// `max`: an fsync of blocks the file already has needn't wait for the
+    /// filesystem's journal, which costs more than the data does
+    /// (`docs/future/preallocated-segments.md`). The next fsync covers them.
+    ///
+    /// Zeros that can't be written (a full disk) are gone without: the file
+    /// then grows with its records.
+    fn write(&mut self, bytes: &[u8], fill: usize, max: usize) -> io::Result<()> {
+        let fd = self
+            .fd
+            .as_mut()
+            .ok_or_else(|| io::Error::other("WAL file not open for writing"))?;
+        if fill > 0 && self.bytes_written + bytes.len() > self.filled {
+            // Never over a record: those written so far, buffered ones
+            // included, end at `bytes_written`.
+            let from = self.filled.max(self.bytes_written);
+            let to = (from + fill).min(max);
+            if from < to {
+                if let Err(e) = write_zeros(fd.get_ref(), from, to) {
+                    tracing::warn!("WAL: couldn't write zeros ahead in {:?}: {}", self.path, e);
+                }
+                // As far as they may have got, for `seal` to cut.
+                self.filled = to;
+            }
+        }
+        fd.write_all(bytes)?;
+        self.bytes_written += bytes.len();
+        Ok(())
+    }
+
+    /// How many bytes of the file hold no record yet.
+    fn unused(&self) -> usize {
+        self.filled.saturating_sub(self.bytes_written)
+    }
+
+    /// Cut the file to its records and fsync it. Before the next segment is
+    /// created, so that only the newest can end in zeros: in an older one
+    /// they're damage.
+    fn seal(&mut self) -> io::Result<()> {
+        let unused = self.unused() > 0;
+        let Some(fd) = self.fd.as_mut() else {
+            return Ok(());
+        };
+        fd.flush()?;
+        if unused {
+            #[cfg(test)]
+            crate::crash_sim::before("cut", &self.path);
+            fd.get_ref().set_len(self.bytes_written as u64)?;
+            self.filled = 0;
+        }
+        crate::body_store::fsync_file(&self.path, || fd.get_ref().sync_all())?;
+        self.durable = self.bytes_written as u64;
+        Ok(())
+    }
+}
+
+/// Write zeros over bytes `from` to `to` of `file`, leaving its cursor where
+/// it is.
+fn write_zeros(file: &File, from: usize, to: usize) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    #[cfg(test)]
+    if tests::NO_ROOM_FOR_ZEROS.get() {
+        return Err(io::Error::other("injected: no room for zeros"));
+    }
+    static ZEROS: [u8; 64 * 1024] = [0; 64 * 1024];
+    let mut at = from;
+    while at < to {
+        let n = ZEROS.len().min(to - at);
+        file.write_all_at(&ZEROS[..n], at as u64)?;
+        at += n;
+    }
+    Ok(())
+}
+
+/// Where the zeros at the end of the segment `data` start, if it ends in
+/// some: what a strict-mode server hadn't used when it was killed. No record
+/// starts with a 0, so they can't be one, and a record that ends in zeros is
+/// whole.
+fn unused_from(data: &[u8], version: u32) -> Option<usize> {
+    if data.last() != Some(&0) {
+        return None;
+    }
+    let mut offset = HEADER_SIZE;
+    while let Ok((_, consumed)) = deserialize_record(data.get(offset..)?, version) {
+        offset += consumed;
+    }
+    let rest = &data[offset..];
+    (!rest.is_empty() && all_zeros(rest)).then_some(offset)
+}
+
+/// [`unused_from`], for a segment read on its own.
+pub(crate) fn unused_zeros(data: &[u8]) -> Option<usize> {
+    let (version, _) = read_header(data).ok()?;
+    unused_from(data, version)
+}
+
+/// Whether `bytes` holds nothing but zeros.
+pub(crate) fn all_zeros(bytes: &[u8]) -> bool {
+    bytes.iter().all(|&b| b == 0)
 }
 
 /// Configuration for [`Wal::open`].
@@ -2147,6 +2257,10 @@ pub struct WalConfig {
     /// The version of the segments this WAL creates, one of
     /// [`WAL_VERSIONS_WRITTEN`]. [`WAL_VERSION`] by default.
     pub format: u32,
+    /// With a `sync_interval` of zero, how many zeros to write at a time
+    /// ahead of the records ([`DEFAULT_FILL`]). 0 for none. Unused at any
+    /// other interval: with few fsyncs there's little to save.
+    pub fill: usize,
 }
 
 impl Default for WalConfig {
@@ -2156,6 +2270,7 @@ impl Default for WalConfig {
             sync_interval: DEFAULT_SYNC_INTERVAL,
             skip_corrupt: false,
             format: WAL_VERSION,
+            fill: DEFAULT_FILL,
         }
     }
 }
@@ -2178,6 +2293,8 @@ pub struct Wal {
     skip_corrupt: bool,
     /// See [`WalConfig::format`].
     format: u32,
+    /// See [`WalConfig::fill`]. 0 unless this is a strict-mode WAL.
+    fill: usize,
     /// Highest job id replayed or written, stamped into each new segment's
     /// id mark.
     max_job_id: u64,
@@ -2267,6 +2384,12 @@ impl Wal {
     /// Total bytes written across all WAL files.
     pub fn total_disk_bytes(&self) -> u64 {
         self.total_disk_bytes
+    }
+
+    /// Bytes on disk that hold no record yet: the zeros a strict-mode WAL
+    /// writes ahead in its newest segment.
+    pub fn unused_bytes(&self) -> u64 {
+        self.files.back().map_or(0, |f| f.unused() as u64)
     }
 
     /// Format versions of the WAL files on disk: how many are in each, and the
@@ -2363,6 +2486,11 @@ impl Wal {
             sync_interval: config.sync_interval,
             skip_corrupt: config.skip_corrupt,
             format: config.format,
+            fill: if config.sync_interval.is_zero() {
+                config.fill
+            } else {
+                0
+            },
             max_job_id: 0,
             last_sync_at: Instant::now(),
             files: VecDeque::new(),
@@ -2424,7 +2552,7 @@ impl Wal {
         self.injected_failure()?;
         let point = self.pre_sync_body_store()?;
         if let Some(f) = self.files.back_mut()
-            && let Some(fd) = f.fd.as_mut()
+            && f.fd.is_some()
         {
             // Record how far TOAST is now durable, in the batch this fsync
             // makes durable. Written after the TOAST fsync returned, so a
@@ -2433,13 +2561,23 @@ impl Wal {
                 && (point != self.toast_mark || self.body_refs_since_mark)
             {
                 let mark = serialize_toast_mark(p, self.format);
-                fd.write_all(&mark)?;
-                f.bytes_written += mark.len();
+                f.write(&mark, self.fill, self.max_file_size)?;
                 self.total_disk_bytes += mark.len() as u64;
                 self.toast_mark = point;
                 self.body_refs_since_mark = false;
             }
-            Self::flush_and_fsync(fd, &f.path)?;
+            if let Some(fd) = f.fd.as_mut() {
+                fd.flush()?;
+                crate::body_store::fsync_file(&f.path, || {
+                    // Over zeros, fdatasync has only the data to write. A
+                    // file that has grown it syncs the length of too.
+                    if self.fill > 0 {
+                        fd.get_ref().sync_data()
+                    } else {
+                        fd.get_ref().sync_all()
+                    }
+                })?;
+            }
             f.durable = f.bytes_written as u64;
         }
         self.record_sync();
@@ -2540,6 +2678,7 @@ impl Wal {
                 refs: 0,
                 bytes_written: bytes,
                 durable: bytes as u64,
+                filled: 0,
                 zero_refs_at_op: 0,
             });
             self.total_disk_bytes += bytes as u64;
@@ -2651,6 +2790,9 @@ impl Wal {
             refs: 0,
             bytes_written: opening_bytes,
             durable: opening_bytes as u64,
+            // None until its first record, so a crash can't leave zeros
+            // where the header should be.
+            filled: 0,
             zero_refs_at_op: 0,
         });
         self.total_disk_bytes += opening_bytes as u64;
@@ -2713,10 +2855,10 @@ impl Wal {
             self.toast_mark = Some(point);
         }
         if let Some(f) = self.files.back_mut()
-            && let Some(mut fd) = f.fd.take()
+            && f.fd.is_some()
         {
-            Self::flush_and_fsync(&mut fd, &f.path)?;
-            f.durable = f.bytes_written as u64;
+            f.seal()?;
+            f.fd = None;
             self.record_sync();
         }
         self.create_next_file()
@@ -3004,13 +3146,9 @@ impl Wal {
         self.injected_failure()?;
         self.rotate_if_needed()?;
 
+        let (fill, max) = (self.fill, self.max_file_size);
         let file = self.current_file_mut()?;
-        let fd = file
-            .fd
-            .as_mut()
-            .ok_or_else(|| io::Error::other("WAL file not open for writing"))?;
-        fd.write_all(record)?;
-        file.bytes_written += record.len();
+        file.write(record, fill, max)?;
         let seq = file.seq;
         self.total_disk_bytes += record.len() as u64;
         self.ops_written += 1;
@@ -3038,7 +3176,8 @@ impl Wal {
     }
 
     /// What the last [`Wal::replay`] did to segments beyond reading them:
-    /// each one it cut, set aside or removed, in order.
+    /// each one it cut, set aside or removed, in order. Not the unused zeros
+    /// it cut off the newest ([`Wal::cut_unused`]).
     pub fn startup_changes(&self) -> &[StartupChange] {
         &self.startup_changes
     }
@@ -3132,6 +3271,38 @@ impl Wal {
             damaged: offset < data.len(),
             max_id,
         })
+    }
+
+    /// Cut the zeros a strict-mode server hadn't used off the newest segment,
+    /// from `at`, and off `data`, its bytes. They never held a record, so
+    /// this isn't one of the [`Wal::startup_changes`]. It has to be done, or
+    /// the start fails: the segment is about to stop being the newest, and
+    /// zeros in an older one are damage.
+    fn cut_unused(
+        &mut self,
+        path: &Path,
+        seq: u64,
+        data: &mut Vec<u8>,
+        at: usize,
+    ) -> io::Result<()> {
+        let unused = data.len() - at;
+        tracing::info!(
+            "WAL: {:?} ends in {} it hadn't used when its server stopped; cutting them off",
+            path,
+            format_bytes(unused as u64),
+        );
+        #[cfg(test)]
+        crate::crash_sim::before("cut", path);
+        let f = OpenOptions::new().write(true).open(path)?;
+        f.set_len(at as u64)?;
+        crate::body_store::fsync_file(path, || f.sync_all())?;
+        data.truncate(at);
+        if let Some(f) = self.files.iter_mut().find(|f| f.seq == seq) {
+            f.bytes_written = at;
+            f.durable = at as u64;
+        }
+        self.total_disk_bytes = self.total_disk_bytes.saturating_sub(unused as u64);
+        Ok(())
     }
 
     /// Cut the newest segment at `lost`, a job whose body a crash lost, and
@@ -3326,7 +3497,7 @@ impl Wal {
         self.settings.clear();
 
         let total_segments = file_infos.len();
-        let total_bytes = self.total_disk_bytes;
+        let mut total_bytes = self.total_disk_bytes;
         let mut bytes_done: u64 = 0;
         // Tube-name intern cache: deserialization allocates a fresh
         // Arc<str> per FullJob record; swap it for a shared one so the
@@ -3470,6 +3641,11 @@ impl Wal {
                     continue;
                 }
             };
+
+            if !older && let Some(at) = unused_from(&data, version) {
+                self.cut_unused(path, *seq, &mut data, at)?;
+                total_bytes = self.total_disk_bytes;
+            }
 
             if !older && let Some(lost) = self.job_without_its_body(&data, version) {
                 max_id = max_id.max(lost.max_id);
@@ -3935,10 +4111,14 @@ impl Wal {
         }
     }
 
-    /// Last-gasp sync on shutdown. Same body as `sync()`; the wrapper exists
-    /// so the engine's shutdown path doesn't need to plumb a `Result`.
+    /// Last-gasp sync on shutdown, which leaves no zeros past the records.
+    /// The engine's shutdown path has nowhere to take a `Result`.
     pub fn flush_and_sync(&mut self) {
-        if let Err(e) = self.sync() {
+        let unused = self.unused_bytes() > 0;
+        if let Err(e) = self.sync().and_then(|()| match self.files.back_mut() {
+            Some(f) if unused => f.seal(),
+            _ => Ok(()),
+        }) {
             tracing::warn!("WAL flush_and_sync: {}", e);
         }
     }
@@ -4008,6 +4188,208 @@ impl Wal {
 mod tests {
     use super::*;
     use crate::job::BodyId;
+
+    thread_local! {
+        /// Makes [`write_zeros`] fail, as on a full disk.
+        pub(super) static NO_ROOM_FOR_ZEROS: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+    }
+
+    // --- Zeros written ahead (strict mode) ---
+
+    const FILL: usize = 1000;
+
+    fn strict(max_file_size: usize) -> WalConfig {
+        WalConfig {
+            max_file_size: Some(max_file_size),
+            sync_interval: Duration::ZERO,
+            fill: FILL,
+            ..WalConfig::default()
+        }
+    }
+
+    /// Put jobs `ids`, with a sync after each, as strict mode's clients would.
+    fn put_synced(wal: &mut Wal, ids: std::ops::RangeInclusive<u64>) {
+        for id in ids {
+            wal.write_put(&mut make_test_job(id, b"")).unwrap();
+            wal.sync().unwrap();
+        }
+    }
+
+    /// The segments in `dir`, oldest first, and any `.corrupt` copies.
+    fn segments_and_copies(dir: &Path) -> (Vec<Vec<u8>>, usize) {
+        let segments = list_segment_seqs(dir).unwrap();
+        let copies = fs::read_dir(dir)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains("corrupt")
+            })
+            .count();
+        let read = |seq| fs::read(segment_path(dir, seq)).unwrap();
+        (segments.into_iter().map(read).collect(), copies)
+    }
+
+    #[test]
+    fn strict_mode_writes_over_zeros_and_a_kill_leaves_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wal = Wal::open(dir.path(), strict(1 << 20)).unwrap();
+        put_synced(&mut wal, 1..=20);
+        let records = wal.total_disk_bytes() as usize;
+        assert!(records > 2 * FILL, "past the first zeros: {records}");
+        let (files, _) = segments_and_copies(dir.path());
+        assert_eq!(files[0].len(), records + wal.unused_bytes() as usize);
+        assert!((1..=FILL as u64).contains(&wal.unused_bytes()));
+        assert_eq!(unused_zeros(&files[0]), Some(records));
+        assert_eq!(
+            wal.durable_segments()[0].len,
+            records as u64,
+            "a standby isn't sent them"
+        );
+
+        // Dropped as a kill would: nothing cuts them.
+        drop(wal);
+        let mut wal = Wal::open(dir.path(), strict(1 << 20)).unwrap();
+        let (jobs, next_id, ..) = wal.replay().unwrap();
+        assert_eq!((jobs.len(), next_id), (20, 21));
+        assert_eq!(wal.startup_changes(), [], "no record went");
+        assert_eq!(wal.durable_segments()[0].len, records as u64);
+        let (files, copies) = segments_and_copies(dir.path());
+        assert_eq!((files[0].len(), copies), (records, 0));
+        assert_eq!(
+            wal.total_disk_bytes() as usize,
+            files.iter().map(Vec::len).sum::<usize>()
+        );
+    }
+
+    #[test]
+    fn only_the_newest_segment_ends_in_zeros_and_none_after_a_clean_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wal = Wal::open(dir.path(), strict(2500)).unwrap();
+        put_synced(&mut wal, 1..=40);
+        let (files, _) = segments_and_copies(dir.path());
+        assert!(files.len() > 2, "{}", files.len());
+        let (newest, older) = files.split_last().unwrap();
+        assert!(older.iter().all(|f| unused_zeros(f).is_none()));
+        assert!(newest.len() <= 2500, "zeros don't go past a segment's size");
+
+        // One put more than its last sync covered.
+        wal.write_put(&mut make_test_job(41, b"")).unwrap();
+        wal.flush_and_sync();
+        assert_eq!(wal.unused_bytes(), 0);
+        let (files, _) = segments_and_copies(dir.path());
+        assert!(files.iter().all(|f| unused_zeros(f).is_none()));
+        // And it can go on.
+        put_synced(&mut wal, 42..=60);
+        drop(wal);
+        let mut wal = Wal::open(dir.path(), strict(2500)).unwrap();
+        assert_eq!(wal.replay().unwrap().0.len(), 60);
+    }
+
+    /// A promotion rolls onto a new segment wherever the old one has got to,
+    /// where size-based rotation has used its zeros up.
+    #[test]
+    fn a_promotion_cuts_the_zeros_off_the_segment_it_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wal = Wal::open(dir.path(), strict(1 << 20)).unwrap();
+        put_synced(&mut wal, 1..=3);
+        assert!(wal.unused_bytes() > 0);
+        wal.promote().unwrap();
+        put_synced(&mut wal, 4..=5);
+        let (files, _) = segments_and_copies(dir.path());
+        assert_eq!(files.len(), 2);
+        assert_eq!(unused_zeros(&files[0]), None);
+        assert_eq!(wal.durable_segments()[0].len, files[0].len() as u64);
+        drop(wal);
+        let mut wal = Wal::open(dir.path(), strict(1 << 20)).unwrap();
+        assert_eq!(wal.replay().unwrap().0.len(), 5);
+        assert_eq!(wal.generation(), 1);
+    }
+
+    #[test]
+    fn a_wal_that_syncs_at_an_interval_writes_no_zeros() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = WalConfig {
+            sync_interval: DEFAULT_SYNC_INTERVAL,
+            ..strict(1 << 20)
+        };
+        let mut wal = Wal::open(dir.path(), config).unwrap();
+        put_synced(&mut wal, 1..=5);
+        let (files, _) = segments_and_copies(dir.path());
+        assert_eq!(
+            (wal.unused_bytes(), files[0].len()),
+            (0, wal.total_disk_bytes() as usize)
+        );
+    }
+
+    #[test]
+    fn with_no_room_for_zeros_the_segment_grows_with_its_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wal = Wal::open(dir.path(), strict(2500)).unwrap();
+        NO_ROOM_FOR_ZEROS.set(true);
+        put_synced(&mut wal, 1..=20);
+        NO_ROOM_FOR_ZEROS.set(false);
+        put_synced(&mut wal, 21..=40);
+        drop(wal);
+        let mut wal = Wal::open(dir.path(), strict(2500)).unwrap();
+        assert_eq!(wal.replay().unwrap().0.len(), 40);
+        assert_eq!(wal.startup_changes(), []);
+    }
+
+    #[test]
+    fn a_record_bigger_than_the_fill_goes_past_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wal = Wal::open(dir.path(), strict(1 << 20)).unwrap();
+        let mut job = make_test_job(1, b"");
+        job.ext_mut().group = Some("g".repeat(3 * FILL));
+        wal.write_put(&mut job).unwrap();
+        wal.sync().unwrap();
+        assert_eq!(wal.unused_bytes(), 0);
+        put_synced(&mut wal, 2..=3);
+        assert!(wal.unused_bytes() > 0);
+        drop(wal);
+        let mut wal = Wal::open(dir.path(), strict(1 << 20)).unwrap();
+        assert_eq!(wal.replay().unwrap().0.len(), 3);
+    }
+
+    #[test]
+    fn a_torn_record_before_the_zeros_is_still_damage() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wal = Wal::open(dir.path(), strict(1 << 20)).unwrap();
+        put_synced(&mut wal, 1..=3);
+        let end = wal.total_disk_bytes() as usize;
+        drop(wal);
+        // The end of the last record never reached the disk.
+        let path = segment_path(dir.path(), 1);
+        let mut data = fs::read(&path).unwrap();
+        data[end - 40..end].fill(0);
+        fs::write(&path, &data).unwrap();
+        let mut wal = Wal::open(dir.path(), strict(1 << 20)).unwrap();
+        assert_eq!(wal.replay().unwrap().0.len(), 2);
+        assert!(matches!(
+            wal.startup_changes(),
+            [StartupChange { lost: false, .. }]
+        ));
+        assert_eq!(segments_and_copies(dir.path()).1, 1);
+    }
+
+    #[test]
+    fn zeros_at_the_end_of_an_older_segment_stop_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wal = Wal::open(dir.path(), strict(2500)).unwrap();
+        put_synced(&mut wal, 1..=40);
+        drop(wal);
+        let path = segment_path(dir.path(), 1);
+        let mut data = fs::read(&path).unwrap();
+        data.extend([0; 100]);
+        fs::write(&path, &data).unwrap();
+        let mut wal = Wal::open(dir.path(), strict(2500)).unwrap();
+        assert!(wal.replay().is_err());
+        assert_eq!(fs::read(&path).unwrap(), data, "left as it was");
+    }
 
     /// Switch a test-built job to a synthetic external `BodyRef`. The WAL's
     /// v5 serializer requires `BodyRef::External`; unit tests don't run a

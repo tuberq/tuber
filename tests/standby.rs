@@ -129,8 +129,32 @@ impl Client {
 /// Where nothing answers.
 const PRIMARY: &str = "127.0.0.1:1";
 
+/// Where each record of a WAL segment starts, and where the zeros do that a
+/// strict-mode server hadn't used when it was killed, if it has any.
+fn records(segment: &Path) -> (Vec<u64>, Option<u64>) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_tuber"));
+    let out = cmd.args(["wal", "dump", "--json"]).arg(segment).output();
+    let (mut records, mut unused) = (Vec::new(), None);
+    for line in String::from_utf8(out.unwrap().stdout).unwrap().lines() {
+        let line: serde_json::Value = serde_json::from_str(line).unwrap();
+        match (line["offset"].as_u64(), line["type"].as_str()) {
+            (Some(at), Some("unused")) => unused = Some(at),
+            (Some(at), _) => records.push(at),
+            (None, _) => {}
+        }
+    }
+    (records, unused)
+}
+
 /// Write the `mirror` file a standby holding all that's in `wal` would have.
 fn make_a_standbys(wal: &Path, whole: bool) {
+    // A primary sends only as far as its records go.
+    let newest = Store::Wal.segments(wal).unwrap().pop().unwrap();
+    let newest = Store::Wal.path(wal, newest);
+    if let Some(at) = records(&newest).1 {
+        let file = std::fs::File::options().write(true).open(&newest).unwrap();
+        file.set_len(at).unwrap();
+    }
     let segments = |store: Store| {
         (store.segments(wal).unwrap().into_iter())
             .map(|seq| Durable {
@@ -385,7 +409,12 @@ fn tuber_check_goes_by_what_the_copy_lists_not_what_an_update_left() {
 /// is lost, and it's not promoted without being told to go on.
 #[test]
 fn damage_at_the_end_of_a_standbys_copy_is_not_taken_for_a_crashs() {
-    for store in [Store::Wal, Store::Toast] {
+    let bad = [
+        (Store::Wal, false),
+        (Store::Wal, true),
+        (Store::Toast, false),
+    ];
+    for (store, zeros) in bad {
         let dir = tempfile::tempdir().unwrap();
         standby(dir.path());
         let wal = dir.path().join("wal");
@@ -398,6 +427,12 @@ fn damage_at_the_end_of_a_standbys_copy_is_not_taken_for_a_crashs() {
             Store::Toast => bytes.len() - 5000 - 10,
         };
         bytes[at] ^= 0xff;
+        if zeros {
+            // From where a record starts, or the start doesn't take them for
+            // room it hadn't used.
+            let (at, _) = records(&newest);
+            bytes[*at.last().unwrap() as usize..].fill(0);
+        }
         std::fs::write(&newest, &bytes).unwrap();
         let name = newest.file_name().unwrap().to_str().unwrap();
         let mirror = std::fs::read(wal.join(FILE)).unwrap();
@@ -406,6 +441,7 @@ fn damage_at_the_end_of_a_standbys_copy_is_not_taken_for_a_crashs() {
         let said = refused(dir.path(), &[]);
         assert!(said.contains(name), "{said}");
         assert!(said.contains("tuber promote --wal-skip-corrupt"), "{said}");
+        assert_eq!(said.contains("only zeros"), zeros, "{said}");
         // Nothing was changed, so it can still be followed on with.
         assert!(std::fs::read(&newest).unwrap() == bytes, "{store:?}");
         assert_eq!(std::fs::read(wal.join(FILE)).unwrap(), mirror);

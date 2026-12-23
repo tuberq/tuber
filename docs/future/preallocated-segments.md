@@ -1,7 +1,8 @@
 # Preallocated segments
 
-> **Status: agreed, not built (2026-12-23).** To be built after replication.
-> What was decided is at the end.
+> **Status: the WAL's part is built (2026-12-23)**, for the release after
+> 0.37.0. TOAST's isn't. What was decided, and what changed in the building,
+> is at the end.
 
 With `--sync-interval 0`, fill the WAL segment with zeros a little ahead of
 the records, and sync with `fdatasync`. A sync then costs about a third of
@@ -25,9 +26,8 @@ On buildhost (4 vCPUs, ext4, Linux 6.1), the mean of a write and a sync:
 These use `fdatasync`. By itself that gains little: 710 µs, against 812 for
 `fsync`. Each column is noisy by 10 to 20%, and the order of them wasn't.
 
-One producer now gets about 1,000 puts a second. I'd expect a bit over 2,000,
-where beanstalkd gets 1,995. That's an estimate from the table, not a
-measurement of tuber.
+From that table I expected one producer to go from about 1,000 puts a second to
+a bit over 2,000. [It did](#what-it-gained).
 
 ## What changes
 
@@ -74,7 +74,7 @@ so it needs no change of its own.
 
 **Counting.** `bytes_written` and `total_disk_bytes` stay the records' bytes,
 as rotation and compaction go by them. The unused zeros, 1 MiB at most, are
-added only where `--max-storage-bytes` is checked and in `stats`.
+added only in `stats`.
 
 ## Going back to 0.36
 
@@ -121,8 +121,8 @@ Nothing changes in `src/mirror.rs`, `src/standby.rs` or `ee/`. The manifest's
 length is `WalFile::durable`, which counts records and not the file, and the
 sender reads only that far, so a standby's copy never has the zeros. The one
 care needed is at startup: `scan_dir` takes `durable` from the file's length,
-so the cut has to correct it before the first manifest. The mirror crash tests
-would catch that.
+so the cut has to correct it before the first manifest. A crash test checks
+that after every start.
 
 ## TOAST
 
@@ -133,6 +133,36 @@ its bodies before sealing it, and the startup scan already cuts what's past the
 recovery point. Zeros there would be cut without today's WARN.
 
 I'd do it second, as its own PR, once the WAL's has been through a release.
+
+## What it gained
+
+tuber itself on buildhost, jobs a second with `--sync-interval 0`: 0.37.0, this
+on top of it, and beanstalkd 1.13 with `-f 0`. Medians of five rounds, every
+case shuffled in each, the server on two cores and the clients on the other two:
+
+| | 0.37.0 | With zeros | beanstalkd |
+|---|---|---|---|
+| `put`, 1 producer | 1,097 | 2,342 | 1,920 |
+| `put`, 2 producers | 1,227 | 2,714 | |
+| `put`, 8 producers | 6,122 | 12,608 | 2,432 |
+| `put`, 64 producers | 28,927 | 45,990 | |
+| `put`, 1 producer, 1,000-byte bodies (TOAST) | 593 | 762 | |
+| `put-batch` of 1,000, 1 producer | 338,111 | 484,502 | |
+| `reserve` and `delete`, 1 worker | 529 | 1,129 | |
+
+Bodies are 64 bytes where it doesn't say. In every row, the slowest round with
+zeros beat the fastest without.
+
+The fills don't show up as pauses. One producer's 40,000 puts of 250 bytes,
+through about a dozen fills and a rotation, once each:
+
+| | Half within | 99% | 99.9% | Slowest | Over 5 ms |
+|---|---|---|---|---|---|
+| 0.37.0 | 0.96 ms | 2.1 ms | 7.5 ms | 34 ms | 92 puts |
+| With zeros | 0.44 ms | 0.8 ms | 4.0 ms | 16 ms | 29 puts |
+
+The default 100 ms mode takes as many instructions a put as it did, to within
+0.2%.
 
 ## What I'd not do
 
@@ -160,6 +190,19 @@ unreadable-record arm), `src/wal/scan.rs`, `src/cmd_wal.rs`,
    0.36 already starts on what this writes and loses nothing.
 2. **Strict mode only.**
 3. **The WAL first**, as the test of the idea. TOAST after, as its own PR.
-4. **After replication**, since this edits `append`, `rotate` and replay in
-   `src/wal.rs`. Check then that the standby still reads segments only as far
-   as the manifest says.
+4. **Without waiting for replication to finish.** This first said after it.
+   The replication session then said the two hardly overlap: the sender reads
+   each segment as far as the manifest says, and never the file's length.
+
+## What changed in the building
+
+- **`--max-storage-bytes` doesn't count the zeros.** It already keeps one
+  segment's worth in reserve, and the zeros are within that segment. Counting
+  them too would have refused puts 1 MiB sooner for nothing.
+- **Replay cuts the zeros before it reads the segment**, not where it meets a
+  record it can't read, so how it treats damage is untouched.
+- **A segment gets its first zeros with its first record**, not when it's
+  created: a crash could otherwise leave zeros where the header should be,
+  which is a bad header.
+- **Only a promotion or a clean stop has zeros to cut.** They never go past
+  the segment's size, so size-based rotation has used them up.

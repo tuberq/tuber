@@ -117,6 +117,10 @@ pub(crate) enum Scanned {
     /// start reads as one: the record the server was writing, in the newest
     /// segment, or after a crash.
     Unfinished { at: usize, len: usize },
+    /// The segment ends in zeros: what a strict-mode server has written
+    /// ahead of its records and not used. The newest segment of one that's
+    /// running, or was killed.
+    Unused { at: usize, len: usize },
 }
 
 /// A segment's records, from the first, and the damage between them.
@@ -168,6 +172,13 @@ impl Iterator for Scan<'_> {
                     recovered: self.past_damage,
                 })
             }
+            Err(_) if super::all_zeros(&self.data[at..]) => {
+                self.at = self.data.len();
+                Some(Scanned::Unused {
+                    at,
+                    len: self.at - at,
+                })
+            }
             Err(error) => {
                 let next = self.next_readable(at + 1);
                 self.at = next.unwrap_or(self.data.len());
@@ -180,6 +191,11 @@ impl Iterator for Scan<'_> {
             }
         }
     }
+}
+
+/// Of a segment that's all zeros from `at`, where it should have records.
+pub(crate) fn only_zeros(at: usize, len: usize) -> String {
+    format!("holds only zeros from offset {at} of {len} bytes")
 }
 
 /// What's wrong with the WAL segment at `path`, all of which was fsynced, so
@@ -209,6 +225,7 @@ pub(crate) fn damage_in(path: &Path) -> io::Result<Option<String>> {
         Scanned::Unfinished { at, .. } => Some(format!(
             "ends partway through a record, at offset {at} of {len}"
         )),
+        Scanned::Unused { at, .. } => Some(only_zeros(at, len)),
     }))
 }
 
@@ -275,6 +292,7 @@ mod tests {
                 }
                 Scanned::Damaged { len, .. } => format!("X{len}"),
                 Scanned::Unfinished { len, .. } => format!("U{len}"),
+                Scanned::Unused { len, .. } => format!("Z{len}"),
             })
             .collect()
     }
@@ -359,14 +377,32 @@ mod tests {
         }
     }
 
-    /// Zeros past the last record, as a file extended but not written can
-    /// hold after a crash, aren't a record cut short: replay calls them
-    /// damage too.
     #[test]
     fn bytes_at_the_end_that_are_no_record_are_damage() {
         let mut data = segment(10, &[put(1, 10)]);
         data.extend_from_slice(&[0; 40]);
+        *data.last_mut().unwrap() = 1;
         assert_eq!(brief(&data, 10), ["R1", "X40"]);
+    }
+
+    /// What a strict-mode server has written ahead of its records, however
+    /// little of it is left. After damage it's part of that.
+    #[test]
+    fn zeros_at_the_end_are_not_used_yet() {
+        for version in [10, 11] {
+            for zeros in [1, 40, 5000] {
+                let mut data = segment(version, &[put(1, version)]);
+                data.resize(data.len() + zeros, 0);
+                assert_eq!(
+                    brief(&data, version),
+                    ["R1".to_string(), format!("Z{zeros}")]
+                );
+            }
+        }
+        let mut data = segment(10, &[put(1, 10)]);
+        data.push(0xEE);
+        data.resize(data.len() + 40, 0);
+        assert_eq!(brief(&data, 10), ["R1", "X41"]);
     }
 
     #[test]

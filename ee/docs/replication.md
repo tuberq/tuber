@@ -196,9 +196,9 @@ what it lacks, and logs each such segment as an error. `tuber check --promote
 --wal-skip-corrupt` says beforehand what that loses.
 
 **So is anything in it that can't be read.** A server's newest segments can end
-in what a crash tore, and a start cuts that and goes on. A standby's can't, but
-the start doesn't know that, and would cut them at the damage and lose the jobs
-past it. So a promotion first reads the newest segment of each store to its end,
+in what a crash tore, or in zeros that strict mode hadn't used, and a start cuts
+that and goes on. A standby's can't, as it's sent neither, but the start doesn't
+know that, and would cut them at the damage and lose the jobs past it. So a promotion first reads the newest segment of each store to its end,
 and refuses as above, before it changes anything (`standby::check_ends`). In an
 older segment every start refuses damage.
 
