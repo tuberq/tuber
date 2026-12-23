@@ -20,6 +20,8 @@
 
 [More](docs/wal-format.md#corruption-handling).
 
+**Delayed and buried jobs' `con:` and `rate:` keys count toward `--max-jobs-size`.** A key was charged for only while one of its jobs was ready or reserved. So a server could fill up with delayed jobs that each had a key of their own, and go over its limit once they were due, or kicked, when there was nothing left to refuse: one with a 20 MiB limit used 126% of it. A key is now charged from its first put until its last job is gone, and the same server uses 91%. **Upgrading:** jobs waiting for a retry, or buried, with a key each are charged up to about 1.8 times as much as before with one key, and 2.3 times with both, so if most of a server's jobs are like that, it refuses puts sooner, perhaps from its first start. It starts either way, with every job. Ready jobs, and keys that many jobs share, cost what they did. Compare `current-jobs-size` and `max-jobs-size` in `stats`: [what each job costs](README.md#sizing---max-jobs-size).
+
 ## v0.38.0
 
 **Upgrading from 0.37.0:** nothing to change. The WAL and TOAST formats are the same. Only servers with `--sync-interval 0` work differently, and going back from one loses nothing (below).

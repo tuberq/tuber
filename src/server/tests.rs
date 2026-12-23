@@ -1392,8 +1392,7 @@ fn test_find_best_unblocked_matches_brute_force_under_random_ops() {
                 .map(|(key, k)| (key.clone(), k.declared.clone()))
                 .collect();
             assert_eq!(kept, declared, "seed {seed} step {step}: con limits");
-            // Each key's running count is its reserved jobs, and no entry
-            // outlives what it holds.
+            // Each key's running count is its reserved jobs.
             let mut running: HashMap<String, u32> = HashMap::new();
             for j in s.jobs.values().filter(|j| j.state == JobState::Reserved) {
                 if let Some((key, _)) = j.concurrency_key() {
@@ -1418,16 +1417,11 @@ fn test_find_best_unblocked_matches_brute_force_under_random_ops() {
             let kept: HashMap<String, u32> = s
                 .rates
                 .iter()
-                .filter(|(_, k)| k.ready > 0 || k.interval.is_none())
+                .filter(|(_, k)| k.ready > 0)
                 .map(|(key, k)| (key.clone(), k.ready))
                 .collect();
             assert_eq!(kept, ready, "seed {seed} step {step}: rate ready");
-            assert!(
-                s.cons
-                    .iter()
-                    .all(|(_, k)| k.running > 0 || !k.declared.is_empty() || k.has_settings()),
-                "seed {seed} step {step}: an idle con: entry"
-            );
+            assert_keys_agree(&s, format_args!("seed {seed} step {step}"));
         }
     }
     eprintln!("steps with a blocked top: {blocked_tops}");
@@ -2263,6 +2257,78 @@ pub(super) fn assert_groups_agree(s: &ServerState) {
     assert_eq!(s.cons.memory(), cons);
     let rates: u64 = s.rates.iter().map(|(k, _)| crate::rate::key_memory(k)).sum();
     assert_eq!(s.rates.memory(), rates);
+    assert_keys_agree(s, "");
+}
+
+/// Each `con:` and `rate:` key counts its jobs, whatever their state, and has
+/// an entry, and so is charged for, only while it has one or a setting.
+fn assert_keys_agree(s: &ServerState, when: impl std::fmt::Display) {
+    let mut cons: BTreeMap<&str, u32> = BTreeMap::new();
+    let mut rates: BTreeMap<&str, u32> = BTreeMap::new();
+    for job in s.jobs.values() {
+        if let Some((key, _)) = job.concurrency_key() {
+            *cons.entry(key).or_default() += 1;
+        }
+        if let Some(key) = job.rate_key() {
+            *rates.entry(key).or_default() += 1;
+        }
+    }
+    let kept: BTreeMap<&str, u32> = (s.cons.iter())
+        .filter(|(_, k)| k.jobs > 0 || !k.has_settings())
+        .map(|(key, k)| (key.as_str(), k.jobs))
+        .collect();
+    assert_eq!(kept, cons, "{when}: con jobs");
+    let kept: BTreeMap<&str, u32> = (s.rates.iter())
+        .filter(|(_, k)| k.jobs > 0 || k.interval.is_none())
+        .map(|(key, k)| (key.as_str(), k.jobs))
+        .collect();
+    assert_eq!(kept, rates, "{when}: rate jobs");
+}
+
+/// A delayed or buried job's keys are charged for from the put, as they take
+/// room once it's ready, and nothing can be refused then.
+#[test]
+fn jobs_becoming_ready_dont_take_a_full_server_over_its_limit() {
+    for bury in [false, true] {
+        let mut s = make_state();
+        let limit = 100_000;
+        s.max_job_bytes = Some(limit);
+        let c = register(&mut s);
+        let delay = if bury { 0 } else { 3600 };
+        let mut ids = Vec::new();
+        loop {
+            let line = format!("put 0 {delay} 60 1 con:own-{0} rate:own-{0}", ids.len());
+            match say(&mut s, c, &line) {
+                Response::Inserted(id) => ids.push(id),
+                Response::OutOfMemory => break,
+                other => panic!("{other:?}"),
+            }
+            if bury {
+                let id = *ids.last().unwrap();
+                say(&mut s, c, &format!("reserve-job {id}"));
+                assert_eq!(say(&mut s, c, &format!("bury {id} 0")), Response::Buried);
+            }
+        }
+        let full = s.memory_in_use();
+        assert!(ids.len() > 20 && full <= limit, "{} jobs, {full}", ids.len());
+        // There's nothing to say of a key whose jobs can't run yet, as before.
+        let known = |s: &mut ServerState| {
+            ["stats-con own-0", "stats-rate own-0"]
+                .map(|line| say(s, c, line) != Response::NotFound)
+        };
+        assert_eq!(known(&mut s), [false, false]);
+
+        say(&mut s, c, "kick 1000");
+        assert_eq!(s.ready_ct as usize, ids.len());
+        assert_eq!(s.memory_in_use(), full);
+        assert_eq!(known(&mut s), [true, true]);
+        assert_groups_agree(&s);
+        for id in ids {
+            say(&mut s, c, &format!("delete {id}"));
+        }
+        assert_eq!(s.memory_in_use(), 0);
+        assert!(s.cons.is_empty());
+    }
 }
 
 #[test]

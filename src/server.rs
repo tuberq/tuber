@@ -1125,15 +1125,13 @@ impl ServerState {
     }
 
     /// Count what a job in its state counts toward (`add`), or stop counting
-    /// it: its `con:` key's limit and its tube's times while it's ready or
-    /// reserved, and its `rate:` key's ready jobs while it's ready.
+    /// it: its `con:` and `rate:` keys' jobs in any state, its `con:` key's
+    /// limit and its tube's times while it's ready or reserved, and its
+    /// `rate:` key's ready jobs while it's ready.
     fn count_job(&mut self, job: &Job, add: bool) {
-        if Self::counts_con_limit(job.state) {
-            self.cons.count_declared(job, add);
-        }
-        if job.state == JobState::Ready {
-            self.rates.count_ready(job, add);
-        }
+        self.cons
+            .count_job(job, Self::counts_con_limit(job.state), add);
+        self.rates.count_job(job, job.state == JobState::Ready, add);
         self.state_times.count(job, add);
     }
 
