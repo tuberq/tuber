@@ -403,6 +403,25 @@ impl Request {
         write_checked(dir, REQUEST_FILE, self.to_text())
     }
 
+    /// Whether a promotion of `dir` that a start had begun is for the next to
+    /// finish. A crash leaves the request as it was. Not if it failed: the other
+    /// server may have come back since, and taken more jobs. Nor if a resync was
+    /// asked for in its place. If it isn't, why.
+    pub fn goes_on_promoting(dir: &Path) -> io::Result<Result<(), String>> {
+        Ok(match Self::read(dir) {
+            Ok(None) => Ok(()),
+            Ok(Some(Request {
+                failed: Some(why), ..
+            })) => Err(why),
+            Ok(Some(request)) => match request.ask {
+                Ask::Promote { .. } => Ok(()),
+                Ask::Resync => Err("a resync was asked for since".into()),
+            },
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => Err(e.to_string()),
+            Err(e) => return Err(e),
+        })
+    }
+
     /// It can't be done: have the file say why, for whoever asked, unless
     /// something else has been asked for since.
     pub fn fail(mut self, dir: &Path, why: &str) -> io::Result<()> {
@@ -780,10 +799,25 @@ impl Promotion {
         let skip_corrupt = skip_corrupt || asked == Some(Ask::Promote { skip_corrupt: true });
         let promote = promote || matches!(asked, Some(Ask::Promote { .. }));
         let file = MirrorFile::read(dir);
-        // One that has begun was asked for.
         let begun = matches!(&file, Ok(f) if matches!(f.state, State::Promoting { .. }));
-        if !promote && !begun {
+        // One that has begun was asked for, and still is unless it failed.
+        let refused = match begun {
+            _ if promote => None,
+            true => Request::goes_on_promoting(dir)?.err(),
+            false => Some(String::new()),
+        };
+        if let Some(failed) = refused {
             let (why, or) = match file {
+                Ok(MirrorFile {
+                    from,
+                    state: State::Promoting { .. },
+                }) => (
+                    format!(
+                        "was to be made the primary in place of {from}, which may be serving, and \
+                         wasn't: {failed}"
+                    ),
+                    format!("--peer {from} to become its standby"),
+                ),
                 Ok(MirrorFile {
                     from,
                     state: State::Replaced { generation },

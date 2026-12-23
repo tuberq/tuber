@@ -251,7 +251,8 @@ Three refusals a resync doesn't get past, since copying again wouldn't help:
 **Versions.** The standby writes the bytes as they come, but it has to be able
 to start on them. The handshake checks that the standby's tuber reads the
 primary's WAL and TOAST versions, and refuses it otherwise. So upgrade the
-standby first, as with PG.
+standby first, as with PG. If the version changes the link too, as 0.37.0's did,
+the two can't connect until both are upgraded, so don't fail over between.
 
 **A copy by hand**, such as a backup of a running server, has no manifest to
 go by. Copy the WAL before TOAST, as `tuber check` does, so the TOAST copied
@@ -289,6 +290,7 @@ a proxy.
 |---|---|---|
 | A primary's | Has a newer generation | Writes down that it's been replaced, and serves nothing |
 | A primary's | Is starting at a newer generation, so is being promoted | Serves nothing, and asks again every second |
+| A primary's, with no `id` (below) | Has a newer generation | Serves nothing, logs an error, and asks again every second |
 | A primary's | Is serving at the same generation, as after copying a directory by hand | Serves nothing, logs an error, and asks again every second |
 | A primary's | Anything else, or no answer in 3 s | Serves |
 | A standby's copy | Anything | Follows it, trying again until it's a primary that answers. Never serves |
@@ -322,8 +324,11 @@ means `drain`.
 
 1. **It checks.** It refuses if the first copy isn't whole, or if the peer still
    answers: stop that first. The exception is a peer that's `waiting`, which has
-   nothing to serve. If there's no answer, it says that this doesn't prove the
-   peer has stopped, and how old the copy is, and goes on.
+   nothing to serve. Any other answer counts, though it isn't tuber's `/status`:
+   a 0.36.0 primary answers 404, and never asks whether it's been replaced. A
+   proxy's 502, 503 or 504 doesn't, as that says nothing answers behind it. If
+   there's no answer, it says that this doesn't prove the peer has stopped, and
+   how old the copy is, and goes on.
 2. **It writes a `request` file** in the directory, fsynced. From here a crash
    or a restart finishes the job.
 3. **The running server sees it** within a second, asks its peer once more,
@@ -344,12 +349,21 @@ get that far.
 
 **If it can't be done**, `tuber promote` says why and exits 1, and the server
 stays up as it was, to be asked again. For a damaged copy that's with
-`--wal-skip-corrupt`.
+`--wal-skip-corrupt`. The request keeps why, so a later start doesn't finish that
+promotion by itself, even one that had begun to change the directory: the peer
+may have come back since, and taken more jobs. Nor does one finish it if `tuber
+resync` was asked for in its place.
 
 On a replaced directory it means "go back to this one", as after promoting the
 wrong server. The other must be stopped, and this one's generation is raised
-past it, so the other is then the one replaced. On a primary's directory it does
-nothing.
+past it, so the other is then the one replaced.
+
+On a primary's directory it does nothing. That includes an old primary that
+hasn't heard it was replaced, as when the wrong server was promoted and stopped
+before this one was back. It serves, but at the older generation, so the other
+takes over again once it's started, and the jobs put here since are no longer
+served. `tuber promote` says how to keep this one: empty the other's directory
+before it's started, and it copies everything from here.
 
 ### `tuber resync`
 
@@ -376,6 +390,16 @@ first time it's served from with `--replication-listen`. A standby takes its
 primary's, and a promotion keeps it. The handshake and `/status` carry it. A
 server takes no notice of a peer whose id differs, beyond an error in the log,
 and a primary refuses such a standby, asked to resync or not.
+
+A primary's directory from before 0.37.0 has no id until it's served from by a
+later tuber. If its standby is promoted before the two have ever connected on
+0.37.0, that one makes an id of its own, and the old primary can't tell it from
+another queue's server. So with no id, a primary doesn't serve while its peer has
+a newer generation, and says what to do: empty its directory if it was replaced,
+or correct `--peer`. That needs it to reach its peer at its first start. If it
+can't, it serves and makes an id, and from then on both serve. So `tuber
+promote` warns of it, on a copy with no id: empty the old primary's directory
+before it's started again.
 
 ### In Kubernetes
 

@@ -6,9 +6,12 @@
 //! link that breaks or goes silent `ee/tests/link_test.rs`'s.
 #![cfg(unix)]
 
+use std::fs::Permissions;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -215,6 +218,13 @@ impl Tuber {
         self.terminate();
         let status = exited(&mut self.child);
         assert!(status.success(), "{status}\n{}", self.log());
+    }
+
+    /// Stop it while it's starting, which a signal ends at once.
+    fn stop_starting(mut self) {
+        self.terminate();
+        let status = exited(&mut self.child);
+        assert_eq!(status.signal(), Some(15), "{status}\n{}", self.log());
     }
 
     fn terminate(&self) {
@@ -588,6 +598,209 @@ fn an_old_primary_stops_once_it_can_reach_the_one_that_replaced_it() {
     assert!(!a.is_open());
 }
 
+/// Something that isn't a tuber with a `/status`, where a server's peer should
+/// be: it answers everything with the status it's given.
+struct Other {
+    status: Arc<Mutex<&'static str>>,
+    gone: Arc<AtomicBool>,
+}
+
+impl Other {
+    fn at(port: u16, status: &'static str) -> Other {
+        let other = Other {
+            status: Arc::new(Mutex::new(status)),
+            gone: Arc::new(AtomicBool::new(false)),
+        };
+        let listener = wait_for("the port", || TcpListener::bind(("127.0.0.1", port)).ok());
+        listener.set_nonblocking(true).unwrap();
+        let (status, gone) = (Arc::clone(&other.status), Arc::clone(&other.gone));
+        std::thread::spawn(move || {
+            while !gone.load(Ordering::SeqCst) {
+                let Ok((stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                stream.set_nonblocking(false).unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                while stream.read_line(&mut line).is_ok_and(|n| n > 0) && line != "\r\n" {
+                    line.clear();
+                }
+                let status = *status.lock().unwrap();
+                let _ = write!(
+                    stream.get_mut(),
+                    "HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n"
+                );
+            }
+        });
+        other
+    }
+
+    fn answers(&self, status: &'static str) {
+        *self.status.lock().unwrap() = status;
+    }
+}
+
+impl Drop for Other {
+    fn drop(&mut self) {
+        self.gone.store(true, Ordering::SeqCst);
+    }
+}
+
+/// A primary on 0.36.0 answers `/status` with a 404, and never asks whether
+/// it's been replaced: promoting its standby would have both serve for good.
+#[test]
+fn a_standby_is_not_promoted_while_its_peer_answers_as_something_else() {
+    let (a, b) = hosts();
+    let (in_a, in_b) = started(&a, &b, &["--sync-interval", "0"]);
+    a.client().put("one").unwrap();
+    in_a.caught_up();
+    in_a.stop();
+    let other = Other::at(a.link, "404 Not Found");
+    let said = b.ask("promote", 1);
+    assert!(said.contains("404 Not Found"), "{said}");
+    assert!(said.contains("stop it first"), "{said}");
+    in_b.says(r#""state":"standby""#);
+    assert!(!b.is_open());
+
+    // A proxy with nothing to pass it on to.
+    other.answers("502 Bad Gateway");
+    let said = b.ask("promote", 0);
+    assert!(said.contains("502 Bad Gateway"), "{said}");
+    assert!(said.contains("doesn't prove it has stopped"), "{said}");
+    assert_eq!(b.client().body(1).as_deref(), Some("one"));
+}
+
+/// A tuber before 0.37.0 gave its directory no id. So its standby, promoted
+/// before the two were ever connected on this version, makes one that the old
+/// primary can't know.
+#[test]
+fn an_old_primary_with_no_id_does_not_serve_beside_a_newer_one() {
+    let (a, b) = hosts();
+    let strict = ["--sync-interval", "0"];
+    let (in_a, in_b) = started(&a, &b, &strict);
+    a.client().put("one").unwrap();
+    in_a.caught_up();
+    in_a.stop();
+    in_b.stop();
+    for host in [&a, &b] {
+        std::fs::remove_file(host.wal().join("id")).unwrap();
+    }
+
+    let in_b = b.start(&strict);
+    let said = b.ask("promote", 0);
+    assert!(said.contains("empty its directory"), "{said}");
+    in_b.says(r#""state":"primary","generation":1"#);
+    let in_a = a.start(&strict);
+    in_a.says(r#""step":"asking its peer""#);
+    wait_for("it to say why", || {
+        a.log().contains("has no id").then_some(())
+    });
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(!a.is_open(), "{}", a.log());
+
+    // As it says to.
+    in_a.stop_starting();
+    std::fs::remove_dir_all(a.wal()).unwrap();
+    std::fs::create_dir(a.wal()).unwrap();
+    let in_a = a.start(&strict);
+    in_a.says(r#""whole":true"#);
+    in_b.caught_up();
+    in_b.stop();
+    // The two have an id now.
+    let said = a.ask("promote", 0);
+    assert!(!said.contains("empty its directory"), "{said}");
+    b.start(&strict)
+        .says(r#""state":"replaced","generation":1"#);
+}
+
+/// The wrong server was promoted, and stopped before the old primary was back
+/// to hear of it. That one can't be promoted past it, but says what to do.
+#[test]
+fn an_old_primary_that_never_heard_can_be_kept_by_emptying_the_other() {
+    let (a, b) = hosts();
+    let strict = ["--sync-interval", "0"];
+    let (in_a, in_b) = started(&a, &b, &strict);
+    a.client().put("one").unwrap();
+    in_a.caught_up();
+    in_a.stop();
+    b.ask("promote", 0);
+    in_b.stop();
+
+    let in_a = a.start(&strict);
+    in_a.says(r#""state":"primary","generation":0"#);
+    assert_eq!(a.client().put("taken since").unwrap(), 2);
+    let said = a.ask("promote", 0);
+    assert!(said.contains("nothing to do"), "{said}");
+    assert!(said.contains("empty that one's directory"), "{said}");
+
+    // As it says to.
+    std::fs::remove_dir_all(b.wal()).unwrap();
+    std::fs::create_dir(b.wal()).unwrap();
+    let in_b = b.start(&strict);
+    in_b.says(r#""whole":true"#);
+    in_a.caught_up();
+    in_a.says(r#""state":"primary","generation":0"#);
+    assert_eq!(a.client().body(2).as_deref(), Some("taken since"));
+    in_a.stop();
+    b.ask("promote", 0);
+    assert_eq!(b.client().body(2).as_deref(), Some("taken since"));
+}
+
+/// A promotion that failed is over, though it had begun to change the
+/// directory: the primary may have come back since, and taken more jobs.
+#[test]
+fn a_promotion_that_failed_is_not_finished_by_a_later_start() {
+    let (a, b) = hosts();
+    let strict = ["--sync-interval", "0"];
+    let (in_a, in_b) = started(&a, &b, &strict);
+    a.client().put(&"x".repeat(5000)).unwrap();
+    in_a.caught_up();
+    in_a.stop();
+    // Which the start only finds once it has begun: it's to write to it.
+    let toast = std::fs::read_dir(b.wal().join("toast")).unwrap();
+    let toast = toast.map(|f| f.unwrap().path()).max().unwrap();
+    let mode = |mode| std::fs::set_permissions(&toast, Permissions::from_mode(mode)).unwrap();
+    mode(0o444);
+    if std::fs::File::options().append(true).open(&toast).is_ok() {
+        eprintln!("skipped: root can write to any file");
+        return;
+    }
+    let failure = b.ask("promote", 1);
+    assert!(failure.contains("Permission denied"), "{failure}");
+    let mirror = || std::fs::read_to_string(b.wal().join("mirror")).unwrap();
+    assert!(mirror().contains("promoting 1"), "{}", mirror());
+    // Whatever was wrong no longer is.
+    mode(0o644);
+
+    let in_a = a.start(&strict);
+    assert_eq!(a.client().put("taken since").unwrap(), 2);
+    in_a.stop();
+    in_b.stop();
+    let does_not_serve = |in_b: &Tuber| {
+        in_b.says(r#""state":"standby""#);
+        std::thread::sleep(Duration::from_secs(1));
+        in_b.says(r#""state":"standby""#);
+        assert!(!b.is_open(), "{}", b.log());
+    };
+    let in_b = b.start(&strict);
+    does_not_serve(&in_b);
+    in_b.says("couldn't be made the primary");
+    in_b.stop();
+    // Nor once it's been asked for the opposite.
+    let said = b.ask("resync", 0);
+    assert!(said.contains("the next start"), "{said}");
+    let in_b = b.start(&strict);
+    does_not_serve(&in_b);
+
+    let in_a = a.start(&strict);
+    in_b.says(r#""whole":true"#);
+    in_a.caught_up();
+    in_a.stop();
+    b.ask("promote", 0);
+    assert_eq!(b.client().body(2).as_deref(), Some("taken since"));
+}
+
 /// Neither of two empty directories is served, and a primary whose directory
 /// came back empty waits for its jobs from the standby.
 #[test]
@@ -783,16 +996,10 @@ fn of_two_primaries_at_one_generation_the_second_does_not_serve() {
 
     let in_a = a.start(&[]);
     in_a.says(r#""state":"primary""#);
-    let mut in_b = b.start(&[]);
+    let in_b = b.start(&[]);
     in_b.says(r#""step":"asking its peer""#);
     // Held back, it's starting: a signal ends that at once, as any start.
-    in_b.terminate();
-    let status = exited(&mut in_b.child);
-    assert_eq!(
-        std::os::unix::process::ExitStatusExt::signal(&status),
-        Some(15)
-    );
-    drop(in_b);
+    in_b.stop_starting();
     let in_b = b.start(&[]);
     in_b.says(r#""step":"asking its peer""#);
     wait_for("it to say why", || {

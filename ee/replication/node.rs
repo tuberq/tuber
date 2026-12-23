@@ -141,22 +141,17 @@ impl Node {
         }
     }
 
-    async fn ask(&self) -> Option<Answer> {
-        match cmd_status::ask(&self.status_at).await {
-            Ok(answer) => Some(answer),
-            Err(e) => {
-                tracing::debug!("the other server doesn't answer: {e}");
-                None
-            }
+    async fn ask(&self) -> io::Result<Answer> {
+        let asked = cmd_status::ask(&self.status_at).await;
+        if let Err(e) = &asked {
+            tracing::debug!("the other server doesn't say what it is: {e}");
         }
+        asked
     }
 
     /// Whether the other server leaves this one free to be promoted, or why not.
     async fn peer_has_stopped(&self) -> Result<(), String> {
-        match self.ask().await {
-            Some(answer) => answer.lets_another_be_promoted(&self.peer),
-            None => Ok(()),
-        }
+        cmd_status::lets_another_be_promoted(&self.ask().await, &self.peer)
     }
 
     /// The directory is a primary's: ask the peer whether it still is, until
@@ -175,7 +170,7 @@ impl Node {
                 answer = self.ask() => answer,
                 _ = told_to(stop) => return Ok(Next::Stop),
             };
-            match own.hears(answer.as_ref()) {
+            match own.hears(answer.as_ref().ok()) {
                 Verdict::Serve => return Ok(Next::Serve),
                 Verdict::Ignore(why) => {
                     said.error(&self.peer, &why);
@@ -218,10 +213,15 @@ impl Node {
     }
 
     /// Whether `file` is of a promotion that was cut short, to be finished now.
-    /// Not if the other server has come back meanwhile: it may have been made
-    /// the primary again.
+    /// Not one that failed ([`Request::goes_on_promoting`]). Nor if the other
+    /// server has come back meanwhile: it may have been made the primary again.
     async fn goes_on_promoting(&mut self, file: &MirrorFile) -> io::Result<bool> {
         if !matches!(file.state, State::Promoting { .. }) || self.failed.is_some() {
+            return Ok(false);
+        }
+        if let Err(why) = Request::goes_on_promoting(&self.dir)? {
+            tracing::warn!("this server isn't made the primary, as it once was to be: {why}");
+            self.failed = Some(why);
             return Ok(false);
         }
         let Err(why) = self.peer_has_stopped().await else {
@@ -320,7 +320,7 @@ impl Node {
                     id: hub.id(),
                     generation: latest.generation,
                 };
-                match own.hears(self.ask().await.as_ref()) {
+                match own.hears(self.ask().await.as_ref().ok()) {
                     Verdict::Serve => said = Said::default(),
                     Verdict::Ignore(why) | Verdict::Wait(why) => said.error(&self.peer, &why),
                     Verdict::Replaced(generation) => return generation,
@@ -491,13 +491,23 @@ impl Own {
         else {
             return Verdict::Serve;
         };
+        let ours = self.generation;
+        // It may have replaced this one, and there's no telling.
+        if self.id.is_none() && *theirs > ours {
+            return Verdict::Wait(format!(
+                "is at generation {theirs}, newer than this one's, {ours}, and may have replaced \
+                 this server: this directory has no id to tell by, as no tuber since 0.37.0 has \
+                 served from it with --replication-listen. If it has, stop this one, empty its \
+                 directory, and start it again, to copy everything from the other. If it's \
+                 another queue's server, correct --peer"
+            ));
+        }
         if self.id != Some(*id) {
             return Verdict::Ignore(format!(
                 "is another queue's server, by its directory's id, {id}, so what it says counts \
                  for nothing: check --peer"
             ));
         }
-        let ours = self.generation;
         match theirs.cmp(&ours) {
             // Not a primary yet, and may not become one.
             std::cmp::Ordering::Greater if state == "starting" => Verdict::Wait(format!(
@@ -592,9 +602,26 @@ mod tests {
             let heard = own.hears(Some(&answer("primary", Some(generation), other)));
             assert!(matches!(heard, Verdict::Ignore(_)), "{heard:?}");
         }
-        // One that has never had a standby, nor been one, has no id.
-        let new = Own { id: None, ..own };
-        let heard = new.hears(Some(&answer("primary", Some(4), Some(ID))));
-        assert!(matches!(heard, Verdict::Ignore(_)), "{heard:?}");
+    }
+
+    /// One that has never had a standby, nor been one, has no id. Nor does an old
+    /// primary's from before 0.37.0, which a newer one may have replaced.
+    #[test]
+    fn with_no_id_a_primary_does_not_serve_beside_a_newer_generation() {
+        let own = Own {
+            id: None,
+            generation: 3,
+        };
+        let hears = |state, generation| own.hears(Some(&answer(state, generation, Some(ID))));
+        for state in ["primary", "starting", "stuck", "standby"] {
+            let heard = hears(state, Some(4));
+            assert!(matches!(heard, Verdict::Wait(_)), "{state}: {heard:?}");
+            for generation in [2, 3] {
+                let heard = hears(state, Some(generation));
+                assert!(matches!(heard, Verdict::Ignore(_)), "{state}: {heard:?}");
+            }
+        }
+        assert_eq!(own.hears(None), Verdict::Serve);
+        assert_eq!(hears("waiting", None), Verdict::Serve);
     }
 }

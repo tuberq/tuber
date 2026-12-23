@@ -14,7 +14,7 @@ use clap::Args;
 
 use crate::net::peer_addr;
 use crate::outln;
-use crate::standby::{Ask, Held, MirrorFile, Request, State, Whose, ago};
+use crate::standby::{Ask, DirId, Held, MirrorFile, Request, State, Whose, ago};
 use crate::wal::DirLock;
 
 #[derive(Args, Debug)]
@@ -74,10 +74,22 @@ fn exit(done: Result<String, Refusal>) -> i32 {
 async fn ask_to_promote(dir: &Path, skip_corrupt: bool) -> Result<String, Refusal> {
     let at = dir.display();
     match whose(dir)? {
-        Whose::Primarys => return Ok(format!("{at} is a primary's already: nothing to do")),
+        // It can't tell of one promoted in its place while it was down, nor
+        // so go past that one's generation.
+        Whose::Primarys => {
+            return Ok(format!(
+                "{at} is a primary's already: nothing to do. If another server was promoted in its \
+                 place and has stopped, that one takes over again once it's back. To keep this \
+                 one, empty that one's directory before it's started, and it copies everything \
+                 from here"
+            ));
+        }
         // Nothing to say which server to ask about. The one here knows.
         Whose::Nobodys => {}
         Whose::Standbys(MirrorFile { from, state }) => {
+            // Its primary can't have one either, unless it's made one since.
+            let never_linked =
+                matches!(state, State::Following(_)) && DirId::read(dir).map_err(failed)?.is_none();
             let has = match state {
                 State::Following(Held { updated: None, .. }) => {
                     return Err(format!(
@@ -96,15 +108,30 @@ async fn ask_to_promote(dir: &Path, skip_corrupt: bool) -> Result<String, Refusa
                     "This is what the server here had when {from} replaced it, at generation \
                      {generation}"
                 )),
-                // Under way. It was checked before.
-                State::Promoting { .. } => None,
+                State::Promoting { .. } => match Request::goes_on_promoting(dir).map_err(failed)? {
+                    // Under way. It was checked before.
+                    Ok(()) => None,
+                    Err(why) => Some(format!(
+                        "This copy was to be promoted before, and wasn't: {why}"
+                    )),
+                },
             };
             if let Some(has) = has {
-                stopped(&from).await?;
+                let addr = peer_addr(&from, "/status").map_err(|e| format!("{from}: {e}"))?;
+                let asked = crate::cmd_status::ask(&addr).await;
+                crate::cmd_status::lets_another_be_promoted(&asked, &from)?;
+                let how = asked.err().map(|e| format!(" ({e})")).unwrap_or_default();
                 crate::errln!(
-                    "{from} doesn't answer. That doesn't prove it has stopped: if it hasn't, \
+                    "{from} doesn't answer{how}. That doesn't prove it has stopped: if it hasn't, \
                      both serve until it finds out. {has}."
                 );
+                if never_linked {
+                    crate::errln!(
+                        "It may never find out: this copy was made before 0.37.0, and has no id \
+                         for {from} to know it by. Before that one is started again, empty its \
+                         directory, and it copies everything from here."
+                    );
+                }
             }
         }
     }
@@ -118,15 +145,6 @@ async fn ask_to_promote(dir: &Path, skip_corrupt: bool) -> Result<String, Refusa
     Ok(format!(
         "promoted: this is the primary now, at generation {generation}"
     ))
-}
-
-/// The server `peer` names doesn't answer, or has nothing to serve.
-async fn stopped(peer: &str) -> Result<(), Refusal> {
-    let addr = peer_addr(peer, "/status").map_err(|e| format!("{peer}: {e}"))?;
-    match crate::cmd_status::ask(&addr).await {
-        Ok(answer) => answer.lets_another_be_promoted(peer),
-        Err(_) => Ok(()),
-    }
 }
 
 async fn ask_to_resync(dir: &Path) -> Result<String, Refusal> {
