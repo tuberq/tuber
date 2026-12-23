@@ -1,6 +1,18 @@
 # Changes
 
-## Unreleased
+## v0.39.0
+
+**Upgrading from 0.38.0: if many delayed or buried jobs have a `con:` or `rate:` key each, compare `current-jobs-size` and `max-jobs-size` in `stats` first.** Those jobs count for more than they did (below), so a server near its limit refuses puts sooner. Nothing else needs changing. If you're trying out replication, upgrade both servers, and see that the standby's disk has room for the hourly check (below). The WAL and TOAST formats are the same, and going back to 0.38.0 loses nothing.
+
+**Delayed and buried jobs' `con:` and `rate:` keys count toward `--max-jobs-size`.** A key was charged for only while one of its jobs was ready or reserved. So a server could fill up with delayed jobs that each had a key of their own, and go over its limit once they were due, or kicked, when there was nothing left to refuse: one with a 20 MiB limit used 126% of it. A key is now charged from its first put until its last job is gone, and the same server uses 91%. **Upgrading:** jobs waiting for a retry, or buried, with a key each are charged up to about 1.8 times as much as before with one key, and 2.3 times with both, so if most of a server's jobs are like that, it refuses puts sooner, perhaps from its first start. It starts either way, with every job. Ready jobs, and keys that many jobs share, cost what they did. Compare `current-jobs-size` and `max-jobs-size` in `stats`: [what each job costs](README.md#sizing---max-jobs-size).
+
+**Repairing a damaged WAL segment no longer gives job ids out twice, or loses what an earlier repair kept.** A start that finds a record it can't read in the newest segment cuts the segment there, as does one with `--wal-skip-corrupt` in an older one, and keeps a copy as `.corrupt`. Three things went wrong:
+
+- The next job got the id of the first one cut, though clients had been told the ids after it. So a `cancel` or `stats-job` for a job that was lost could find another. The next id is now above all of them.
+- A segment damaged a second time had its second copy written over the first, the only place the jobs of the first cut still were. It's now `.corrupt.1`, and so on. TOAST segments did the same, and are fixed too.
+- If the damage took a segment's header and its first record too, the bodies over 256 bytes of all its jobs were dropped, and nothing said so. They're now kept if a record in its first 1 MiB reads, and if none does, an ERROR says they're gone. `tuber wal dump` reads such a copy without `--wal-version` too.
+
+[More](docs/wal-format.md#corruption-handling).
 
 **Three ways a failover could leave two primaries, or bring back an old copy, are closed** (replication, still experimental and hidden from `--help`). `tuber promote` took any answer from the other server that wasn't tuber's `/status` for none, and went ahead: with that one still on 0.36.0, which answers 404, both then served. It now refuses until that's stopped, unless the answer is a proxy's 502, 503 or 504. An old primary last run on 0.36.0 took the standby that had replaced it for another queue's server, and served beside it, if the two had never been connected on 0.37.0. It now serves nothing and says what to do, and `tuber promote` warns of it. And a promotion that failed partway was finished by the standby's next restart if the primary was down just then, without the jobs that one had taken since. It now has to be asked for again. Also, on an old primary that hadn't heard it was replaced, `tuber promote` said only that there was nothing to do; it now says how to keep that one. [More](ee/docs/replication.md#tuber-promote).
 
@@ -11,16 +23,6 @@
 **`tuber resync` works on a standby whose copy is damaged**, once a check or a promotion has found that. Its primary compares only the end of each segment, so it would have gone on with the copy, and the resync was refused.
 
 **`tuber promote` can be tried again on a standby with `--http-port`.** A promotion that failed left the HTTP port open, so each one after it failed too, with "Address already in use", until the standby was restarted.
-
-**Repairing a damaged WAL segment no longer gives job ids out twice, or loses what an earlier repair kept.** A start that finds a record it can't read in the newest segment cuts the segment there, as does one with `--wal-skip-corrupt` in an older one, and keeps a copy as `.corrupt`. Three things went wrong:
-
-- The next job got the id of the first one cut, though clients had been told the ids after it. So a `cancel` or `stats-job` for a job that was lost could find another. The next id is now above all of them.
-- A segment damaged a second time had its second copy written over the first, the only place the jobs of the first cut still were. It's now `.corrupt.1`, and so on. TOAST segments did the same, and are fixed too.
-- If the damage took a segment's header and its first record too, the bodies over 256 bytes of all its jobs were dropped, and nothing said so. They're now kept if a record in its first 1 MiB reads, and if none does, an ERROR says they're gone. `tuber wal dump` reads such a copy without `--wal-version` too.
-
-[More](docs/wal-format.md#corruption-handling).
-
-**Delayed and buried jobs' `con:` and `rate:` keys count toward `--max-jobs-size`.** A key was charged for only while one of its jobs was ready or reserved. So a server could fill up with delayed jobs that each had a key of their own, and go over its limit once they were due, or kicked, when there was nothing left to refuse: one with a 20 MiB limit used 126% of it. A key is now charged from its first put until its last job is gone, and the same server uses 91%. **Upgrading:** jobs waiting for a retry, or buried, with a key each are charged up to about 1.8 times as much as before with one key, and 2.3 times with both, so if most of a server's jobs are like that, it refuses puts sooner, perhaps from its first start. It starts either way, with every job. Ready jobs, and keys that many jobs share, cost what they did. Compare `current-jobs-size` and `max-jobs-size` in `stats`: [what each job costs](README.md#sizing---max-jobs-size).
 
 ## v0.38.0
 
