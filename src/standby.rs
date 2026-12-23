@@ -48,7 +48,7 @@ use jiff::{SignedDuration, Timestamp};
 
 use crate::body_store::{fsync_dir, fsync_file};
 use crate::mirror::{Durable, Manifest, Store};
-use crate::wal::{ChangeAction, Damaged, DirLock, StartupChange, Wal};
+use crate::wal::{ChangeAction, Damaged, DirLock, StartupChange, Wal, scan};
 
 /// The file's name, in the WAL directory.
 pub const FILE: &str = "mirror";
@@ -674,6 +674,37 @@ fn read_whole_copy(dir: &Path) -> io::Result<MirrorFile> {
     Ok(file)
 }
 
+/// [`Damaged`] if the newest segment of either store in `dir`, which has been
+/// made what `held` lists, can't be read to its end.
+///
+/// A start takes what it can't read there for what a crash left, and cuts it.
+/// But a standby lists only what it has fsynced, so in its copy that's damage,
+/// and jobs would go with it. In an older segment, the start refuses it itself.
+fn check_ends(dir: &Path, held: &Held) -> io::Result<()> {
+    for store in [Store::Wal, Store::Toast] {
+        // One of which nothing was durable is as a crash can leave it.
+        let Some(newest) = held.segments(store).last().filter(|s| s.len > 0) else {
+            continue;
+        };
+        let path = store.path(dir, newest.seq);
+        let damage = match store {
+            Store::Wal => scan::damage_in(&path)?,
+            Store::Toast => crate::body_store::damage_in(&path)?,
+        };
+        if let Some(damage) = damage {
+            return Err(Damaged(format!(
+                "{} {damage}, but this standby had all of it on disk, by its `{FILE}` file. To \
+                 start from here would lose jobs. If the primary can still run, copy it all again \
+                 (tuber resync). If this copy is all there is, `tuber promote --wal-skip-corrupt` \
+                 goes on without what can't be read",
+                path.display(),
+            ))
+            .into());
+        }
+    }
+    Ok(())
+}
+
 /// Do to `dir`, which isn't a primary's, what a start that promotes it does
 /// before it opens any segment, so `tuber check` sees the ones that start would.
 pub(crate) fn settle_as_promoted(dir: &Path, skip_corrupt: bool) -> io::Result<()> {
@@ -763,6 +794,9 @@ impl Promotion {
                     );
                 }
                 changes = settle(dir, held, skip_corrupt)?;
+                if !skip_corrupt {
+                    check_ends(dir, held)?;
+                }
             }
             State::Promoting { .. } => tracing::warn!(
                 "finishing the promotion that put this server in place of {}, which was cut short",

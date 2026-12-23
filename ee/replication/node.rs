@@ -22,10 +22,10 @@ use tuber::mirror::{Hub, Reports};
 use tuber::net::HttpAddr;
 use tuber::server::{EXIT_WAL_FAILED, ServerConfig, Status, told_to};
 use tuber::standby::{self, Ask, DirId, MirrorFile, Refused, Request, State, Whose};
-use tuber::wal::DirLock;
+use tuber::wal::{Damaged, DirLock};
 
 use super::Timing;
-use super::check::Checks;
+use super::check::{Checked, Checks};
 use super::copy::Copy;
 use super::follower::{Follower, Progress};
 use super::primary::{Door, Primary};
@@ -52,6 +52,9 @@ pub struct Node {
     seen: Option<Timestamp>,
     /// Why the directory couldn't be made a primary's, once a start has tried.
     failed: Option<String>,
+    /// That it's damaged, if that's why: what the next `/status` says, and a
+    /// reason to copy everything again.
+    damaged: Option<Checked>,
 }
 
 /// What to do now.
@@ -87,6 +90,7 @@ impl Node {
             door,
             seen: None,
             failed: None,
+            damaged: None,
         })
     }
 
@@ -293,6 +297,10 @@ impl Node {
             // A start that was to promote it, and didn't. What was asked of it
             // needs asking differently, so it stays to be asked.
             (Err(e), _) if standby::is_standbys(&self.dir)? => {
+                if e.get_ref().is_some_and(|e| e.is::<Damaged>()) {
+                    // As a check of it would have found.
+                    self.damaged = Some(Checked::damaged(e.to_string()));
+                }
                 self.not_promoted(e.to_string())?;
                 Ok(Next::Look)
             }
@@ -336,6 +344,9 @@ impl Node {
             copy.give_up(why);
         }
         progress.holds(&copy);
+        if let Some(damaged) = self.damaged.take() {
+            progress.checked(damaged);
+        }
         let mut checks = Checks::new(&self.dir, self.check_every, &self.config);
         loop {
             let (end, ending) = watch::channel(false);

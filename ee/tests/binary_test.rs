@@ -709,6 +709,43 @@ fn a_standby_checks_that_it_can_be_promoted() {
     assert!(!b.checking().exists());
 }
 
+/// Damage at the end of the copy is found by the promotion if no check has. It
+/// stops it, the standby says so, and it can be copied again.
+#[test]
+fn a_promotion_stops_at_damage_and_the_copy_can_be_made_again() {
+    let (a, b) = hosts();
+    let extra = ["--sync-interval", "0", "--mirror-check-interval", "0"];
+    let (in_a, in_b) = started(&a, &b, &extra);
+    let mut client = a.client();
+    for n in 1..=20 {
+        client.put(&body_of(n)).unwrap();
+    }
+    in_a.caught_up();
+    in_a.stop();
+    let wal = b.wal().join("binlog.000001");
+    let file = std::fs::File::options().write(true).open(&wal).unwrap();
+    use std::os::unix::fs::FileExt;
+    file.write_all_at(&[0xff; 64], 600).unwrap();
+
+    let said = b.ask("promote", 1);
+    assert!(said.contains("--wal-skip-corrupt"), "{said}");
+    let status = in_b.says(r#""state":"standby","generation":0"#);
+    assert!(status.contains(r#""result":"failed""#), "{status}");
+    assert!(!b.is_open());
+
+    let in_a = a.start(&extra);
+    in_a.caught_up();
+    let said = b.ask("resync", 0);
+    assert!(said.contains("emptied"), "{said}");
+    in_a.caught_up();
+    in_a.stop();
+    b.ask("promote", 0);
+    let mut client = b.client();
+    for n in 1..=20 {
+        assert_eq!(client.body(n), Some(body_of(n)), "job {n}");
+    }
+}
+
 /// What a crash left of a check is removed, though there are to be no more.
 #[test]
 fn a_checks_leftovers_are_removed_and_it_can_be_turned_off() {

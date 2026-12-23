@@ -51,6 +51,16 @@ pub struct Checked {
     pub found: Found,
 }
 
+impl Checked {
+    /// What a promotion that `why` stopped, just now, has found.
+    pub fn damaged(why: String) -> Checked {
+        Checked {
+            at: Timestamp::now(),
+            found: Found::Failed { resync: true, why },
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Found {
     /// It can be promoted, to a server with this many jobs. `seconds` is what

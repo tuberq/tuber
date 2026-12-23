@@ -4,9 +4,9 @@
 
 **A standby checks once an hour that it can be promoted** (replication, still experimental and hidden from `--help`). It copies its files into `mirror-check/` in its data directory, starts on the copy as `tuber promote` would, removes it, and says in `/status` and `/metrics` whether that passed, with how many jobs, and how long the start took. Until now nothing showed that a standby's copy could be read until it was needed. The disk needs room for the data twice and 1 GiB; without it the check is skipped, and says so. `--mirror-check-interval` changes how often, `0` for never. [More](ee/docs/replication.md#checking-the-copy).
 
-**`tuber resync` works on a standby whose copy is damaged**, once a check has found that. Its primary compares only the end of each segment, so it would have gone on with the copy, and the resync was refused.
+**`tuber promote` refuses a standby's copy with damage at its end.** A start takes a record it can't read in the newest WAL segment for what a crash left, cuts the segment there, and goes on without the jobs past it. That's right for a server's own directory. A standby lists only what it had fsynced, so there it's damage, and those jobs were lost with only an error in the log. It now stops before changing anything, as it did for a segment that's missing or short: copy it again with `tuber resync`, or go on without them with `tuber promote --wal-skip-corrupt`. `tuber check --promote` exited 0 for such a copy, and now exits 2.
 
-**`tuber check --promote` exits 2 for damage at the end of a standby's copy.** It took a record it couldn't read in the newest WAL segment for what a crash leaves, and exited 0, whatever came after it. That's right for a server's own directory. A standby lists only what it had fsynced, so there it's lost jobs.
+**`tuber resync` works on a standby whose copy is damaged**, once a check or a promotion has found that. Its primary compares only the end of each segment, so it would have gone on with the copy, and the resync was refused.
 
 ## v0.37.0
 

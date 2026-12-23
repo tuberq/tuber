@@ -389,20 +389,7 @@ impl BodyStore {
         // newer tuber wrote is refused before any is scanned. It isn't damage,
         // so --wal-skip-corrupt doesn't apply.
         for seq in &seqs {
-            let path = segment_path(dir, *seq);
-            let mut hbuf = [0u8; FILE_HEADER_SIZE];
-            if File::open(&path)?.read_exact(&mut hbuf).is_err() || &hbuf[0..4] != TOAST_MAGIC {
-                continue; // the scan's business
-            }
-            let version = u32::from_le_bytes([hbuf[4], hbuf[5], hbuf[6], hbuf[7]]);
-            if written_by_a_newer_tuber(version, TOAST_VERSION) {
-                return Err(BodyStoreError::Newer(NewerFormat {
-                    store: "TOAST",
-                    segment: path,
-                    version,
-                    reads: TOAST_VERSION_NO_HEADER_CRC..=TOAST_VERSION,
-                }));
-            }
+            refuse_newer(&segment_path(dir, *seq))?;
         }
 
         let mut segments: BTreeMap<u64, Segment> = BTreeMap::new();
@@ -1711,6 +1698,35 @@ struct ScanEntry {
     body_offset: u64,
     len: u32,
     crc: u32,
+}
+
+/// An error if a newer tuber wrote the segment at `path`. One with no header to
+/// say so is the scan's business.
+fn refuse_newer(path: &Path) -> Result<(), BodyStoreError> {
+    let mut hbuf = [0u8; FILE_HEADER_SIZE];
+    if File::open(path)?.read_exact(&mut hbuf).is_err() || &hbuf[0..4] != TOAST_MAGIC {
+        return Ok(());
+    }
+    let version = u32::from_le_bytes([hbuf[4], hbuf[5], hbuf[6], hbuf[7]]);
+    if written_by_a_newer_tuber(version, TOAST_VERSION) {
+        return Err(BodyStoreError::Newer(NewerFormat {
+            store: "TOAST",
+            segment: path.to_path_buf(),
+            version,
+            reads: TOAST_VERSION_NO_HEADER_CRC..=TOAST_VERSION,
+        }));
+    }
+    Ok(())
+}
+
+/// What's wrong with the TOAST segment at `path`, all of which was fsynced, so
+/// that none of it is a write a crash cut short. Changes nothing.
+pub(crate) fn damage_in(path: &Path) -> Result<Option<String>, BodyStoreError> {
+    refuse_newer(path)?;
+    let mut file = File::open(path)?;
+    let _ = crate::page_cache::forget(&file);
+    let scan = scan_segment(&mut file, path, None)?;
+    Ok(scan.damage.map(|damage| damage.what))
 }
 
 struct SegmentScan {

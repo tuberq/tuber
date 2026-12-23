@@ -380,28 +380,96 @@ fn tuber_check_goes_by_what_the_copy_lists_not_what_an_update_left() {
     assert_eq!(client.stat("binlog-generation"), 1);
 }
 
-/// A server's newest segment can end in what a crash tore. A standby's can't: it
-/// had fsynced all that it lists. So what can't be read there is lost.
+/// A server's newest segment can end in what a crash tore, which a start cuts. A
+/// standby's can't: it had fsynced all that it lists. So what can't be read there
+/// is lost, and it's not promoted without being told to go on.
 #[test]
-fn tuber_check_takes_no_damage_in_a_standbys_copy_for_a_crashs() {
+fn damage_at_the_end_of_a_standbys_copy_is_not_taken_for_a_crashs() {
+    for store in [Store::Wal, Store::Toast] {
+        let dir = tempfile::tempdir().unwrap();
+        standby(dir.path());
+        let wal = dir.path().join("wal");
+        let newest = store.segments(&wal).unwrap().pop().unwrap();
+        let newest = store.path(&wal, newest);
+        let mut bytes = std::fs::read(&newest).unwrap();
+        // The last record of the WAL's, or the header of TOAST's only body.
+        let at = match store {
+            Store::Wal => bytes.len() - 1,
+            Store::Toast => bytes.len() - 5000 - 10,
+        };
+        bytes[at] ^= 0xff;
+        std::fs::write(&newest, &bytes).unwrap();
+        let name = newest.file_name().unwrap().to_str().unwrap();
+        let mirror = std::fs::read(wal.join(FILE)).unwrap();
+
+        promote(dir.path());
+        let said = refused(dir.path(), &[]);
+        assert!(said.contains(name), "{said}");
+        assert!(said.contains("tuber promote --wal-skip-corrupt"), "{said}");
+        // Nothing was changed, so it can still be followed on with.
+        assert!(std::fs::read(&newest).unwrap() == bytes, "{store:?}");
+        assert_eq!(std::fs::read(wal.join(FILE)).unwrap(), mirror);
+
+        let (code, said) = check(dir.path(), &["--promote"]);
+        assert_eq!(code, 2, "{said}");
+        assert!(said.contains("would lose data"), "{said}");
+        let skip = ["--promote", "--wal-skip-corrupt"];
+        let (code, said) = check(dir.path(), &skip);
+        assert_eq!(code, 2, "{said}");
+        assert!(said.contains("cut at byte"), "{said}");
+        assert!(!said.contains("what a crash leaves"), "{said}");
+
+        let (code, said) = ask(dir.path(), &["promote", "--wal-skip-corrupt"]);
+        assert_eq!(code, 0, "{said}");
+        let (_server, mut client) = serve(dir.path(), &[]);
+        assert_eq!(client.stat("binlog-generation"), 1, "{store:?}");
+        assert_eq!(
+            client.stat("current-jobs-ready") + client.stat("current-jobs-reserved"),
+            match store {
+                Store::Wal => 2,
+                Store::Toast => 1,
+            }
+        );
+    }
+
+    // A server's own is started on, as before.
     let dir = tempfile::tempdir().unwrap();
     standby(dir.path());
     let wal = dir.path().join("wal");
+    std::fs::remove_file(wal.join(FILE)).unwrap();
     let newest = Store::Wal.segments(&wal).unwrap().pop().unwrap();
     let newest = Store::Wal.path(&wal, newest);
-    let mut bytes = std::fs::read(&newest).unwrap();
-    let last = bytes.len() - 1;
-    bytes[last] ^= 0xff;
-    std::fs::write(&newest, bytes).unwrap();
-    let (code, said) = check(dir.path(), &["--promote"]);
-    assert_eq!(code, 2, "{said}");
-    assert!(said.contains("would lose data"), "{said}");
-    assert!(!said.contains("what a crash leaves"), "{said}");
-
-    std::fs::remove_file(wal.join(FILE)).unwrap();
+    let len = std::fs::metadata(&newest).unwrap().len();
+    let file = std::fs::File::options().write(true).open(&newest).unwrap();
+    file.set_len(len - 1).unwrap();
     let (code, said) = check(dir.path(), &[]);
     assert_eq!(code, 0, "{said}");
     assert!(said.contains("what a crash leaves"), "{said}");
+}
+
+/// Nor is what a newer tuber wrote taken for damage, which nothing could be done
+/// about by going on without it.
+#[test]
+fn a_copy_of_a_newer_tubers_files_is_refused_as_that() {
+    for (store, magic) in [(Store::Wal, b"TWAL"), (Store::Toast, b"TBOD")] {
+        let dir = tempfile::tempdir().unwrap();
+        standby(dir.path());
+        let wal = dir.path().join("wal");
+        let newest = store.segments(&wal).unwrap().pop().unwrap();
+        let newest = store.path(&wal, newest);
+        let mut bytes = std::fs::read(&newest).unwrap();
+        assert_eq!(&bytes[..4], magic);
+        bytes[4..8].copy_from_slice(&12u32.to_le_bytes());
+        std::fs::write(&newest, bytes).unwrap();
+        let mirror = std::fs::read(wal.join(FILE)).unwrap();
+        promote(dir.path());
+        let said = refused(dir.path(), &[]);
+        assert!(said.contains("newer tuber"), "{store:?}: {said}");
+        assert!(!said.contains("goes on without"), "{store:?}: {said}");
+        assert_eq!(std::fs::read(wal.join(FILE)).unwrap(), mirror);
+        let (code, said) = check(dir.path(), &["--promote"]);
+        assert_eq!(code, 1, "{store:?}: {said}");
+    }
 }
 
 /// How a standby checks its copy: on one it has made, in place, which is

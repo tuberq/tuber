@@ -192,8 +192,15 @@ without reaching the fsync, and a power cut could still undo it.
 **A listed segment that's missing or short is damage:** it was fsynced before it
 was listed. It isn't promoted, nor followed on with. If the primary is gone and
 this copy is all there is, `tuber promote --wal-skip-corrupt` goes on without
-what it lacks, and logs each such segment as an error. `tuber check --promote`
-says beforehand what that loses.
+what it lacks, and logs each such segment as an error. `tuber check --promote
+--wal-skip-corrupt` says beforehand what that loses.
+
+**So is anything in it that can't be read.** A server's newest segments can end
+in what a crash tore, and a start cuts that and goes on. A standby's can't, but
+the start doesn't know that, and would cut them at the damage and lose the jobs
+past it. So a promotion first reads the newest segment of each store to its end,
+and refuses as above, before it changes anything (`standby::check_ends`). In an
+older segment every start refuses damage.
 
 **A failed write or fsync stops the receiver** (exit 74, as the server does,
 #42), since Linux may keep bytes in the cache that never reached the disk. The
@@ -351,9 +358,9 @@ and copy everything from the peer. It's for a server that was replaced, and for
 a standby the primary has refused, or whose copy is damaged.
 
 - It refuses on a primary's directory that hasn't been replaced, and on a copy
-  that can still follow, which only the primary can tell. If the last check
-  start found the copy damaged, it's emptied though the primary would have it:
-  the primary compares only the end of each segment.
+  that can still follow, which only the primary can tell. But one that the last
+  check start, or a promotion, found damaged is emptied though the primary would
+  have it: the primary compares only the end of each segment.
 - Nothing is emptied until the primary has answered and is ready to send. The
   request waits for that, through restarts too.
 - What only that directory had is lost. For an old primary that's the jobs of
@@ -471,9 +478,6 @@ as it's told.
   can't write what it's sent exits. So the disk needs room for the data twice
   and 1 GiB. Where the filesystem can clone (btrfs, XFS), the copy takes little
   of that, but the room has to be there.
-- **Nothing in the copy is what a crash left.** A server's newest segment can
-  end in a torn record, which a start cuts. A standby lists only what it had
-  fsynced, so in its copy that's damage, and the check fails.
 - **It doesn't read every body.** A start checks each body's header and place,
   and a body's own CRC only when it's read. So a body gone bad on the standby's
   disk isn't found.
@@ -776,8 +780,8 @@ With primary → A → B:
   run with a check nearly always under way.
 - **A check's copy is some manifest's** (`ee/tests/link_test.rs`), byte for byte,
   though the standby is added to and has segments removed while it's made. It
-  finds damage in the newest segment, and a resync then puts that right
-  (`ee/tests/binary_test.rs`).
+  finds damage in the newest segment, as a promotion does, and a resync then puts
+  that right (`ee/tests/binary_test.rs`, `tests/standby.rs`).
 
 ## Later
 
