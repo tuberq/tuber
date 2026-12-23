@@ -70,7 +70,7 @@ pub struct DumpArgs {
 
     /// Read the records in this WAL version whatever the header says, for a
     /// segment whose header is bad. Without it, such a segment is read in
-    /// the newest version its first record reads in.
+    /// the newest version its first readable record reads in.
     #[arg(
         long,
         value_parser = clap::value_parser!(u32).range(WAL_VERSION_MIN as i64..=WAL_VERSION_MAX as i64)
@@ -186,13 +186,15 @@ fn dump_segment<W: Write>(
             fields.push(("error", Value::Text(error.into())));
             match wal_version.or_else(|| scan::guess_version(&data)) {
                 Some(version) if wal_version.is_none() => {
-                    prose += &format!(", read as v{version}, the newest its first record reads in");
+                    prose += &format!(
+                        ", read as v{version}, the newest its first readable record reads in"
+                    );
                     fields.push(("read-as", Value::Num(version.into())));
                     version
                 }
                 Some(version) => version,
                 None => {
-                    prose += ", and no version reads its first record: name one with --wal-version";
+                    prose += ", and no version reads a record near its start: name one with --wal-version";
                     out.note(&file, "segment", &prose, &fields)?;
                     return Ok(UNREADABLE);
                 }
@@ -1054,11 +1056,22 @@ mod tests {
         assert!(
             text.contains(
                 ": 2307 bytes, bad header (bad-magic), read as v10, the newest its first \
-                 record reads in\n"
+                 readable record reads in\n"
             ),
             "{text}"
         );
         assert!(text.ends_with(": 31 records\n"), "{text}");
+
+        // The damage may go on into that one.
+        data[12] = 0xEE;
+        let worse = write(dir.path(), "binlog.000003.corrupt", &data);
+        let (status, text) = run_dump(&[worse], false, None);
+        assert_eq!(status, DAMAGED);
+        assert!(text.contains(", read as v10, "), "{text}");
+        assert!(
+            text.contains(": 30 records, 30 of them recovered"),
+            "{text}"
+        );
 
         // Named, it's read in that version, which here is wrong: v9 has no
         // setting records.
@@ -1076,7 +1089,10 @@ mod tests {
         let junk = write(dir.path(), "junk", &junk);
         let (status, text) = run_dump(&[junk], false, None);
         assert_eq!(status, UNREADABLE);
-        assert!(text.contains("no version reads its first record"), "{text}");
+        assert!(
+            text.contains("no version reads a record near its start"),
+            "{text}"
+        );
     }
 
     #[test]

@@ -10,6 +10,14 @@
 
 **`tuber promote` can be tried again on a standby with `--http-port`.** A promotion that failed left the HTTP port open, so each one after it failed too, with "Address already in use", until the standby was restarted.
 
+**Repairing a damaged WAL segment no longer gives job ids out twice, or loses what an earlier repair kept.** A start that finds a record it can't read in the newest segment cuts the segment there, as does one with `--wal-skip-corrupt` in an older one, and keeps a copy as `.corrupt`. Three things went wrong:
+
+- The next job got the id of the first one cut, though clients had been told the ids after it. So a `cancel` or `stats-job` for a job that was lost could find another. The next id is now above all of them.
+- A segment damaged a second time had its second copy written over the first, the only place the jobs of the first cut still were. It's now `.corrupt.1`, and so on. TOAST segments did the same, and are fixed too.
+- If the damage took a segment's header and its first record too, the bodies over 256 bytes of all its jobs were dropped, and nothing said so. They're now kept if a record in its first 1 MiB reads, and if none does, an ERROR says they're gone. `tuber wal dump` reads such a copy without `--wal-version` too.
+
+[More](docs/wal-format.md#corruption-handling).
+
 ## v0.38.0
 
 **Upgrading from 0.37.0:** nothing to change. The WAL and TOAST formats are the same. Only servers with `--sync-interval 0` work differently, and going back from one loses nothing (below).
