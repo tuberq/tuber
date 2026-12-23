@@ -58,27 +58,33 @@ pub fn drop_cached(dir: &Path, prefix: &str) -> io::Result<()> {
         };
         let file = File::open(&path).map_err(|e| context("opening", e))?;
         unless_read_only(fsync_file(&path, || file.sync_all())).map_err(|e| context("fsync", e))?;
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::fd::AsRawFd;
-            // SAFETY: `file` is open for the duration of the call.
-            let rc =
-                unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
-            if rc != 0 {
-                // The fsync, not this, is what says the disk is failing.
-                // A filesystem that won't take the advice is read as before.
-                tracing::warn!(
-                    "{}; reading it through the page cache",
-                    context(
-                        "dropping the cached pages of",
-                        io::Error::from_raw_os_error(rc)
-                    )
-                );
-            }
+        // The fsync, not this, is what says the disk is failing. A filesystem
+        // that won't take the advice is read as before.
+        if let Err(e) = forget(&file) {
+            tracing::warn!(
+                "{}; reading it through the page cache",
+                context("dropping the cached pages of", e)
+            );
         }
     }
     unless_read_only(fsync_dir(dir))
         .map_err(|e| io::Error::new(e.kind(), format!("fsync {}: {e}", dir.display())))
+}
+
+/// Drop what's cached of `file` and already on the disk, so the next read of it
+/// comes from there. Does nothing but on Linux.
+pub fn forget(file: &File) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `file` is open for the duration of the call.
+        let rc = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc));
+        }
+    }
+    let _ = file;
+    Ok(())
 }
 
 /// An fsync's result, but fine if macOS refused it because the volume is

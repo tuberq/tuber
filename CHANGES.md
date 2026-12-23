@@ -1,5 +1,13 @@
 # Changes
 
+## Unreleased
+
+**A standby checks once an hour that it can be promoted** (replication, still experimental and hidden from `--help`). It copies its files into `mirror-check/` in its data directory, starts on the copy as `tuber promote` would, removes it, and says in `/status` and `/metrics` whether that passed, with how many jobs, and how long the start took. Until now nothing showed that a standby's copy could be read until it was needed. The disk needs room for the data twice and 1 GiB; without it the check is skipped, and says so. `--mirror-check-interval` changes how often, `0` for never. [More](ee/docs/replication.md#checking-the-copy).
+
+**`tuber resync` works on a standby whose copy is damaged**, once a check has found that. Its primary compares only the end of each segment, so it would have gone on with the copy, and the resync was refused.
+
+**`tuber check --promote` exits 2 for damage at the end of a standby's copy.** It took a record it couldn't read in the newest WAL segment for what a crash leaves, and exited 0, whatever came after it. That's right for a server's own directory. A standby lists only what it had fsynced, so there it's lost jobs.
+
 ## v0.37.0
 
 **Upgrading from 0.36.0: two things to check, and nothing to change otherwise.** With the Docker image and `TUBER_METRICS_PORT` set, the health check now asks that port, so if something else has it, the container is unhealthy (below). And if you're trying out replication, `--follow`, `--promote` and `--resync` are gone: give both servers `--replication-listen` and `--peer`, and upgrade both (below). The WAL and TOAST formats are unchanged, and without replication, going back to 0.36.0 loses nothing.

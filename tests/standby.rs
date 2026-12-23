@@ -380,6 +380,58 @@ fn tuber_check_goes_by_what_the_copy_lists_not_what_an_update_left() {
     assert_eq!(client.stat("binlog-generation"), 1);
 }
 
+/// A server's newest segment can end in what a crash tore. A standby's can't: it
+/// had fsynced all that it lists. So what can't be read there is lost.
+#[test]
+fn tuber_check_takes_no_damage_in_a_standbys_copy_for_a_crashs() {
+    let dir = tempfile::tempdir().unwrap();
+    standby(dir.path());
+    let wal = dir.path().join("wal");
+    let newest = Store::Wal.segments(&wal).unwrap().pop().unwrap();
+    let newest = Store::Wal.path(&wal, newest);
+    let mut bytes = std::fs::read(&newest).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xff;
+    std::fs::write(&newest, bytes).unwrap();
+    let (code, said) = check(dir.path(), &["--promote"]);
+    assert_eq!(code, 2, "{said}");
+    assert!(said.contains("would lose data"), "{said}");
+    assert!(!said.contains("what a crash leaves"), "{said}");
+
+    std::fs::remove_file(wal.join(FILE)).unwrap();
+    let (code, said) = check(dir.path(), &[]);
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("what a crash leaves"), "{said}");
+}
+
+/// How a standby checks its copy: on one it has made, in place, which is
+/// changed. Nothing else is to be started on so.
+#[test]
+fn tuber_check_starts_on_a_standbys_own_copy_as_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    standby(dir.path());
+    let wal = dir.path().join("wal");
+    let on_copy = |dir: &Path| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_tuber"));
+        cmd.args(["check", "--on-copy", "--promote", "-b"]).arg(dir);
+        let out = cmd.output().unwrap();
+        (out.status.code().unwrap(), said(&out))
+    };
+    let before = std::fs::read(wal.join(FILE)).unwrap();
+    let (code, said) = on_copy(&wal);
+    assert_eq!(code, 3, "{said}");
+    assert!(said.contains("only for a standby's mirror-check"), "{said}");
+    assert_eq!(std::fs::read(wal.join(FILE)).unwrap(), before);
+
+    let copy = dir.path().join(CHECK_FOLDER);
+    std::fs::rename(&wal, &copy).unwrap();
+    let (code, said) = on_copy(&copy);
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("opens cleanly, promoting"), "{said}");
+    // It has been, and it's for whoever made it to remove.
+    assert!(copy.exists() && !copy.join(FILE).exists());
+}
+
 /// With the primary gone, a damaged copy may be all there is.
 #[test]
 fn a_damaged_copy_is_promoted_with_wal_skip_corrupt() {

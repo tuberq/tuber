@@ -19,6 +19,7 @@ use tuber::net::HttpAddr;
 use tuber::server::told_to;
 use tuber::standby::{DirId, Held};
 
+use super::check::{Checked, Found};
 use super::copy::{Copy, CopyError};
 use super::wire::{Frame, Hello, LINK_VERSION, read_frame, write_frame};
 use super::{MIRROR_PATH, MIRROR_PROTOCOL, Timing};
@@ -385,6 +386,8 @@ struct Got {
     /// When it last had everything its primary did, or else when it started.
     up_to_date: Instant,
     copied: u64,
+    /// The last check of whether the copy can be promoted.
+    checked: Option<Checked>,
 }
 
 impl Default for Progress {
@@ -407,6 +410,7 @@ impl Progress {
             latest: 0,
             up_to_date: Instant::now(),
             copied: 0,
+            checked: None,
         }))
     }
 
@@ -437,6 +441,10 @@ impl Progress {
         got.id = copy.id();
         got.held = copy.held().cloned();
         got.generation = copy.generation();
+        if got.held.is_none() {
+            // It was of one that's gone.
+            got.checked = None;
+        }
     }
 
     fn copied(&self, bytes: u64) {
@@ -456,6 +464,24 @@ impl Progress {
         let mut got = self.0.lock().unwrap();
         got.latest = got.latest.max(number);
         got.note();
+    }
+
+    /// Whether there's a whole copy.
+    pub fn is_whole(&self) -> bool {
+        self.0.lock().unwrap().held.is_some()
+    }
+
+    pub fn checked(&self, checked: Checked) {
+        self.0.lock().unwrap().checked = Some(checked);
+    }
+
+    /// Why the copy should be made again, if the last check found that. The
+    /// primary can't tell: it compares only the end of each segment.
+    pub fn needs_resync(&self) -> Option<String> {
+        match &self.0.lock().unwrap().checked.as_ref()?.found {
+            Found::Failed { resync: true, why } => Some(why.clone()),
+            _ => None,
+        }
     }
 
     /// The manifest the copy is, by this connection's numbers: 0 before the
@@ -506,17 +532,30 @@ impl Reports for Progress {
             json += &format!(r#","wal_segment":{},"wal_offset":{}"#, end.seq, end.len);
         }
         json += &format!(
-            r#","behind_seconds":{:.1},"copied_bytes":{}}}"#,
+            r#","behind_seconds":{:.1},"copied_bytes":{}"#,
             got.behind(),
             got.copied
         );
-        json
+        if let Some(Checked { at, found }) = &got.checked {
+            json += &format!(r#","check":{{"at":"{at:.0}","result":"#);
+            let (result, why) = match found {
+                Found::Passed { jobs, seconds } => {
+                    json += &format!(r#""passed","jobs":{jobs},"start_seconds":{seconds:.1}}}"#);
+                    return json + "}";
+                }
+                Found::Failed { why, .. } => ("failed", why),
+                Found::Unknown(why) => ("unknown", why),
+            };
+            json += &format!(r#""{result}","why":"#);
+            tuber::cmd_wal::json_string(&mut json, why);
+            json += "}";
+        }
+        json + "}"
     }
 
     fn metrics(&self) -> String {
         let got = self.0.lock().unwrap();
-        let mut out = String::new();
-        for (kind, name, help, value) in [
+        let mut metrics = vec![
             (
                 "gauge",
                 "tuber_mirror_connected",
@@ -541,7 +580,32 @@ impl Reports for Progress {
                 "Bytes of segments copied from the primary",
                 got.copied.to_string(),
             ),
-        ] {
+        ];
+        if let Some(Checked { at, found }) = &got.checked {
+            let passed = matches!(found, Found::Passed { .. });
+            metrics.push((
+                "gauge",
+                "tuber_mirror_check_passed",
+                "Whether the last start on a copy of this standby's files went as a promotion should",
+                (passed as u8).to_string(),
+            ));
+            metrics.push((
+                "gauge",
+                "tuber_mirror_check_timestamp_seconds",
+                "When that check began",
+                at.as_second().to_string(),
+            ));
+            if let Found::Passed { seconds, .. } = found {
+                metrics.push((
+                    "gauge",
+                    "tuber_mirror_check_start_seconds",
+                    "How long that start took",
+                    seconds.to_string(),
+                ));
+            }
+        }
+        let mut out = String::new();
+        for (kind, name, help, value) in metrics {
             out += &format!("# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}\n\n");
         }
         out
