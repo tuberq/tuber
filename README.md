@@ -1,6 +1,6 @@
 # tuber
 
-A simple, fast job queue server. One binary, zero dependencies. Running in production at [Booko.au](https://booko.au), where one server has processed more than 830 million jobs, and newly available in [Splat](https://github.com/dkam/splat).
+A simple, fast job queue server. One binary, zero dependencies. Running in production at [Booko.au](https://booko.au), where one server has processed more than 830 million jobs. Also used in [Splat](https://github.com/dkam/splat), a self-hosted exception and performance monitor.
 
 Tuber is a re-write of Beanstalkd in Rust. It brings along priority queues, delayed jobs, job reservations, and named tubes — and adds unique jobs, concurrency control, job group pipelines, recurring schedules, batch operations, weighted queues, and offloaded job bodies.
 
