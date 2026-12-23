@@ -70,6 +70,10 @@ pub enum SetOutcome {
 /// One `con:` key's state.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ConKey {
+    /// Jobs with the key, whatever their state. The key has its entry, and is
+    /// charged for, as long as there's one: a delayed or buried job's key is
+    /// going to need it, when there may be no room left.
+    pub jobs: u32,
     /// Reservations held by the key's jobs.
     pub running: u32,
     /// The limits declared by the key's ready and reserved jobs, as limit →
@@ -87,8 +91,9 @@ pub struct ConKey {
 }
 
 impl ConKey {
-    /// Whether the entry holds nothing, so it can go.
-    fn is_idle(&self) -> bool {
+    /// Whether there's nothing to say of the key: no settings, and no ready
+    /// or reserved jobs.
+    pub fn is_idle(&self) -> bool {
         self.running == 0 && self.declared.is_empty() && !self.has_settings()
     }
 
@@ -133,6 +138,26 @@ impl ConKey {
         self.last_start?.checked_add(self.interval?)
     }
 
+    fn add_job(&mut self, declared: Option<u32>) {
+        self.jobs += 1;
+        if let Some(limit) = declared {
+            self.declare(limit);
+        }
+    }
+
+    fn declare(&mut self, limit: u32) {
+        *self.declared.entry(limit).or_insert(0) += 1;
+    }
+
+    fn undeclare(&mut self, limit: u32) {
+        if let Some(n) = self.declared.get_mut(&limit) {
+            *n -= 1;
+            if *n == 0 {
+                self.declared.remove(&limit);
+            }
+        }
+    }
+
     /// Ready jobs with the key: those declaring a limit, less the running.
     pub fn ready(&self) -> u32 {
         let counted: u32 = self.declared.values().sum();
@@ -155,7 +180,7 @@ pub(crate) fn key_memory(key: &str) -> u64 {
     ENTRY + memory::alloc(key.len()) + memory::shared_str(key.len())
 }
 
-/// Every `con:` key with something running, declared or set, by key.
+/// Every `con:` key with a job or a setting, by key.
 #[derive(Debug, Default)]
 pub struct ConKeys {
     keys: HashMap<String, ConKey>,
@@ -229,27 +254,38 @@ impl ConKeys {
             .is_some_and(|k| k.running >= k.limit_for(own) || !k.interval_left(now).is_zero())
     }
 
-    /// Count `job`'s declared limit toward its key (`add`), or stop counting
-    /// it.
-    pub fn count_declared(&mut self, job: &Job, add: bool) {
+    /// Count `job` as one of its key's (`add`), or stop counting it, and with
+    /// it the limit it declares if that counts now (`declares`).
+    pub fn count_job(&mut self, job: &Job, declares: bool, add: bool) {
         let Some((key, limit)) = job.concurrency_key() else {
             return;
         };
-        if add {
-            // Look the key up before cloning it: it's usually there already.
-            if let Some(k) = self.keys.get_mut(key.as_str()) {
-                *k.declared.entry(*limit).or_insert(0) += 1;
-            } else {
-                self.entry(key).declared = BTreeMap::from([(*limit, 1)]);
-            }
-        } else if let Some(k) = self.keys.get_mut(key.as_str()) {
-            if let Some(n) = k.declared.get_mut(limit) {
-                *n -= 1;
-                if *n == 0 {
-                    k.declared.remove(limit);
+        let declared = declares.then_some(*limit);
+        // Look the key up before cloning it: it's usually there already.
+        match self.keys.get_mut(key.as_str()) {
+            Some(k) if add => k.add_job(declared),
+            Some(k) => {
+                k.jobs = k.jobs.saturating_sub(1);
+                if let Some(limit) = declared {
+                    k.undeclare(limit);
                 }
+                self.remove_if_idle(key);
             }
-            self.remove_if_idle(key);
+            None if add => self.entry(key).add_job(declared),
+            None => {}
+        }
+    }
+
+    /// Count the limit `job` declares toward its key (`add`), or stop
+    /// counting it, as its state changes. The job itself is counted already.
+    pub fn count_declared(&mut self, job: &Job, add: bool) {
+        if let Some((key, limit)) = job.concurrency_key()
+            && let Some(k) = self.keys.get_mut(key.as_str())
+        {
+            match add {
+                true => k.declare(*limit),
+                false => k.undeclare(*limit),
+            }
         }
     }
 
@@ -393,9 +429,11 @@ impl ConKeys {
         })
     }
 
-    /// Drop `key`'s entry if it holds nothing. The only place that drops one.
+    /// Drop `key`'s entry if it holds nothing and has no jobs. The only place
+    /// that drops one.
     fn remove_if_idle(&mut self, key: &str) {
-        if self.keys.get(key).is_some_and(ConKey::is_idle) {
+        let unused = |k: &ConKey| k.jobs == 0 && k.is_idle();
+        if self.keys.get(key).is_some_and(unused) {
             self.keys.remove(key);
             self.memory -= key_memory(key);
         }

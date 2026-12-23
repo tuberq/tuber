@@ -901,6 +901,10 @@ rounded up past that), and as about 90 bytes if it's on disk. `current-jobs-size
 in `stats` has the total, and `mem-allocated-bytes` what tuber's whole process
 has allocated.
 
+A `con:` or `rate:` key is charged for while any job has it, a delayed or buried
+one too, though it takes most of its room only once the job is ready: a server
+that's full can't refuse that.
+
 The charge is what a job takes at worst, so tuber's jobs take no more than the
 limit, and up to a quarter less. It doesn't cover connections, the replies
 being written to them, or tubes (about 2.6 KB each). So in a container, set the

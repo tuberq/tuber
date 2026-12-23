@@ -42,6 +42,9 @@ pub enum SetOutcome {
 /// One `rate:` key's state.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct RateKey {
+    /// Jobs with the key, whatever their state: as in [`crate::con::ConKey`],
+    /// it has its entry, and is charged for, as long as there's one.
+    pub jobs: u32,
     /// Ready jobs with the key.
     pub ready: u32,
     /// At least this long between starts.
@@ -51,6 +54,12 @@ pub struct RateKey {
 }
 
 impl RateKey {
+    /// Whether there's nothing to say of the key: no interval, and no ready
+    /// jobs.
+    pub fn is_idle(&self) -> bool {
+        self.ready == 0 && self.interval.is_none()
+    }
+
     /// How long until another job can start: zero if one can now. Subtracts
     /// rather than adds to an `Instant`, so it can't overflow.
     pub fn interval_left(&self, now: Instant) -> Duration {
@@ -79,7 +88,7 @@ pub(crate) fn key_memory(key: &str) -> u64 {
     ENTRY + memory::alloc(key.len()) + memory::shared_str(key.len())
 }
 
-/// Every `rate:` key with a ready job or an interval, by key.
+/// Every `rate:` key with a job or an interval, by key.
 #[derive(Debug, Default)]
 pub struct RateKeys {
     keys: HashMap<String, RateKey>,
@@ -135,19 +144,39 @@ impl RateKeys {
             .is_some_and(|k| !k.interval_left(now).is_zero())
     }
 
-    /// Count `job` as ready (`add`), or stop counting it.
-    pub fn count_ready(&mut self, job: &Job, add: bool) {
+    /// Count `job` as one of its key's (`add`), or stop counting it, and
+    /// among the ready ones if it's `ready`.
+    pub fn count_job(&mut self, job: &Job, ready: bool, add: bool) {
         let Some(key) = job.rate_key() else {
             return;
         };
         match self.keys.get_mut(key) {
-            Some(k) if add => k.ready += 1,
+            Some(k) if add => {
+                k.jobs += 1;
+                k.ready += ready as u32;
+            }
             Some(k) => {
-                k.ready = k.ready.saturating_sub(1);
+                k.jobs = k.jobs.saturating_sub(1);
+                k.ready = k.ready.saturating_sub(ready as u32);
                 self.remove_if_idle(key);
             }
-            None if add => self.entry(key).ready = 1,
+            None if add => {
+                let k = self.entry(key);
+                k.jobs = 1;
+                k.ready = ready as u32;
+            }
             None => {}
+        }
+    }
+
+    /// Count `job` as ready (`add`), or stop counting it, as its state
+    /// changes. The job itself is counted already.
+    pub fn count_ready(&mut self, job: &Job, add: bool) {
+        if let Some(k) = job.rate_key().and_then(|key| self.keys.get_mut(key)) {
+            k.ready = match add {
+                true => k.ready + 1,
+                false => k.ready.saturating_sub(1),
+            };
         }
     }
 
@@ -242,13 +271,11 @@ impl RateKeys {
         })
     }
 
-    /// Drop `key`'s entry if it holds nothing. The only place that drops one.
+    /// Drop `key`'s entry if it holds nothing and has no jobs. The only place
+    /// that drops one.
     fn remove_if_idle(&mut self, key: &str) {
-        if self
-            .keys
-            .get(key)
-            .is_some_and(|k| k.ready == 0 && k.interval.is_none())
-        {
+        let unused = |k: &RateKey| k.jobs == 0 && k.is_idle();
+        if self.keys.get(key).is_some_and(unused) {
             self.keys.remove(key);
             self.memory -= key_memory(key);
         }

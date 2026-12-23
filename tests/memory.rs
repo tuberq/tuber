@@ -163,6 +163,27 @@ fn jobs_with_keys_of_their_own() {
     });
 }
 
+/// They're charged as much while they can't run as once they can, when there
+/// may be no room left for more.
+#[test]
+fn delayed_jobs_with_keys_of_their_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::start(dir.path());
+    let before = server.memory();
+    let jobs = JUST_GROWN[0];
+    let puts = (0..jobs)
+        .map(|i| format!("put 1 3600 120 1 idp:w-{i:08} con:w-{i:08} rate:w-{i:08}\r\nx\r\n"));
+    server.run(puts, "INSERTED");
+    let (allocated, charged) = server.memory();
+    assert!(allocated - before.0 <= charged - before.1 + BUFFERS);
+
+    server.run([format!("kick {jobs}\r\n")].into_iter(), "KICKED");
+    assert_eq!(server.memory().1, charged);
+    // The delay queue gives its room back in the tick, once a second.
+    std::thread::sleep(Duration::from_millis(2500));
+    compare(&mut server, "delayed, then ready", jobs, before);
+}
+
 #[test]
 fn jobs_in_groups() {
     check("a shared group", 1, |_, _| (1, " grp:batch-1".into()));

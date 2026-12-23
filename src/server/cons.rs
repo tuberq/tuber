@@ -31,7 +31,7 @@ impl ServerState {
     }
 
     pub(super) fn cmd_stats_con(&self, key: &str) -> Response {
-        let Some(k) = self.cons.get(key) else {
+        let Some(k) = self.cons.get(key).filter(|k| !k.is_idle()) else {
             return Response::NotFound;
         };
         let yaml = format!(
