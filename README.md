@@ -1335,14 +1335,14 @@ See [Recurring Schedules](#recurring-schedules) and [docs/protocol.md](docs/prot
 
 ## Performance
 
-These are jobs a second on a 4-vCPU AMD EPYC (Genoa) cloud VM running Debian 12, with tuber 0.37.0 built there from its tag. The server had its default one thread, pinned to two of the cores, `-b` with the default 100 ms sync, and 64-byte bodies. The clients ran on the other two cores, over loopback, and each waited for its reply before sending its next command. Medians of ten rounds, all in one run with the beanstalkd numbers below, every case shuffled in each round:
+These are jobs a second on a 4-vCPU AMD EPYC (Genoa) cloud VM running Debian 12, with tuber 0.38.0 built there. The server had its default one thread, pinned to two of the cores, `-b` with the default 100 ms sync, and 64-byte bodies. The clients ran on the other two cores, over loopback, and each waited for its reply before sending its next command. Medians of ten rounds, all in one run with the beanstalkd numbers below, every case shuffled in each round:
 
 | | 1 connection | 4 connections |
 |---|---|---|
-| `put` | ~26,000 | ~67,000 |
-| `put-batch`, 1,000 jobs each | ~700,000 | ~790,000 |
-| `reserve` and `delete` | ~12,500 | ~32,000 |
-| `reserve-batch` and `delete-batch`, 1,000 jobs each | ~400,000 | ~420,000 |
+| `put` | ~24,000 | ~65,000 |
+| `put-batch`, 1,000 jobs each | ~750,000 | ~830,000 |
+| `reserve` and `delete` | ~12,000 | ~33,000 |
+| `reserve-batch` and `delete-batch`, 1,000 jobs each | ~400,000 | ~460,000 |
 
 A client that waits for each reply sends one command a round trip, so more connections take more, until the server's thread is busy. The batch commands carry up to 1,000 jobs in one command and one reply, so the socket work, most of the cost, is shared among them. [Performance](docs/performance.md) has where a job's time goes, and when to give the server another thread with `--threads`.
 
@@ -1350,19 +1350,19 @@ Here it is against beanstalkd 1.13 in the same run, pinned the same way. beansta
 
 | | tuber | beanstalkd |
 |---|---|---|
-| `put`, 4 connections, WAL on | ~67,000 | ~44,000 |
-| `reserve` and `delete`, 4 connections, WAL on | ~32,000 | ~26,000 |
-| `put`, 4 connections, in memory | ~68,000 | ~65,000 |
-| `reserve` and `delete`, 4 connections, in memory | ~32,000 | ~29,000 |
-| `put` with an fsync before every reply, 1 producer | ~1,100 | ~2,000 |
-| `put` with an fsync before every reply, 8 producers | ~5,700 | ~2,600 |
-| `put` with an fsync before every reply, 64 producers | ~29,000 | ~2,500 |
+| `put`, 4 connections, WAL on | ~65,000 | ~45,000 |
+| `reserve` and `delete`, 4 connections, WAL on | ~33,000 | ~26,000 |
+| `put`, 4 connections, in memory | ~67,000 | ~66,000 |
+| `reserve` and `delete`, 4 connections, in memory | ~33,000 | ~31,000 |
+| `put` with an fsync before every reply, 1 producer | ~2,200 | ~2,000 |
+| `put` with an fsync before every reply, 8 producers | ~12,000 | ~2,400 |
+| `put` with an fsync before every reply, 64 producers | ~45,000 | ~2,500 |
 
-With one connection, tuber's puts with the WAL on were ~26,000 to beanstalkd's ~21,000, and the rest were level, as each mostly waits on the round trip.
+With one connection, tuber's puts with the WAL on were ~24,000 to beanstalkd's ~21,000, and the rest were level, as each mostly waits on the round trip.
 
-With an fsync before every reply (`--sync-interval 0`, beanstalkd's `-f 0`), the puts of producers waiting together share one fsync in tuber, so more producers put more: 64 of them put about eleven times as many as on beanstalkd, whose rate barely changes with more producers. One producer has nobody to share with, and there beanstalkd is ahead. It writes its log into files it has already filled with zeros, so a sync doesn't also record the file growing; on this VM's disk that made each sync about half the cost. From the release after 0.37.0, [tuber does the same](docs/future/preallocated-segments.md#what-it-gained), and is ahead with one producer too.
+With an fsync before every reply (`--sync-interval 0`, beanstalkd's `-f 0`), the puts of producers waiting together share one fsync in tuber, so more producers put more: 64 of them put about eighteen times as many as on beanstalkd, whose rate barely changes with more producers. One producer has nobody to share with, so it waits for the disk each time, and there the two are about level. Both write their log over zeros written ahead, so a sync doesn't also record the file growing. tuber does that from 0.38.0, and on this VM's disk it [halved what each sync costs](docs/future/preallocated-segments.md#what-it-gained).
 
-`put-batch` matters most with `--sync-interval 0`, where a producer waiting for each `put` waits for an fsync each time, so one producer can't go faster than the disk syncs. On the VM above, one producer put ~1,050 jobs a second one at a time, and ~370,000 in batches of 1,000. On an Apple M-series Mac, whose fsync is slower (one producer, 64-byte bodies, WAL on):
+`put-batch` matters most with `--sync-interval 0`, where a producer waiting for each `put` waits for an fsync each time, so one producer can't go faster than the disk syncs. On the VM above, one producer put ~2,200 jobs a second one at a time, and ~460,000 in batches of 1,000. On an Apple M-series Mac, whose fsync is slower (one producer, 64-byte bodies, WAL on):
 
 | Scenario | PUT/s, `--sync-interval 0` | PUT/s, default 100 ms sync |
 |---|---|---|
@@ -1373,7 +1373,7 @@ With an fsync before every reply (`--sync-interval 0`, beanstalkd's `-f 0`), the
 
 `tuber put` reading stdin sends lines in batches.
 
-Results will vary by hardware, network, and workload. Run your own benchmarks for production sizing.
+Results will vary by hardware, network, and workload. To measure your own machine, `benches/compare/run.sh` runs the cases in the tables from the VM, with beanstalkd if you have it: [how to run it](benches/compare/README.md).
 
 ## Limitations
 
