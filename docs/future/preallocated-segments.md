@@ -1,7 +1,7 @@
 # Preallocated segments
 
-> **Status: the WAL's part is built (2026-12-23)**, for the release after
-> 0.37.0. TOAST's isn't. What was decided, and what changed in the building,
+> **Status: the WAL's part is built (2026-12-23)**, and in 0.38.0. TOAST's
+> isn't. What was decided, and what changed in the building,
 > is at the end.
 
 With `--sync-interval 0`, fill the WAL segment with zeros a little ahead of

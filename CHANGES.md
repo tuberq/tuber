@@ -1,6 +1,8 @@
 # Changes
 
-## Unreleased
+## v0.38.0
+
+**Upgrading from 0.37.0:** nothing to change. The WAL and TOAST formats are the same. Only servers with `--sync-interval 0` work differently, and going back from one loses nothing (below).
 
 **With `--sync-interval 0`, each fsync of the WAL costs less.** An fsync of a file that has grown waits for the filesystem's journal as well as the data. In strict mode tuber now fills its newest WAL segment with zeros ahead of the records, 1 MiB at a time, and writes over them, as beanstalkd and PostgreSQL do. On a 4-vCPU VM with ext4, one producer went from about 1,100 puts a second to 2,300, 8 from 6,100 to 12,600, and 64 from 29,000 to 46,000. One worker's reserves and deletes doubled too. Bodies over 256 bytes gain less, as TOAST is synced as before: with 1,000-byte ones, one producer went from about 590 to 760. On macOS nothing changes, as each fsync there flushes the whole drive. The default mode is as it was: with 10 fsyncs a second there's little to save. `tuber wal dump` shows zeros not used yet as `unused`, and `binlog-total-bytes` counts them. **Going back:** nothing changes after a clean stop. After a crash or a `kill -9`, 0.37.0 and earlier start with every job, but take the zeros for a torn record: they log an ERROR and keep a `.corrupt` copy, which you can delete. [More](docs/wal-format.md#zeros-ahead-of-the-records).
 
