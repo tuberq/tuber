@@ -6103,41 +6103,16 @@ pub async fn run(config: ServerConfig) -> io::Result<()> {
     }
     status.starting();
     let metrics_addr = open_metrics(&config, &status).await;
-    let ServerConfig {
-        addr,
-        port,
-        max_job_size,
-        max_job_bytes,
-        max_storage_bytes,
-        wal_dir,
-        sync_interval,
-        migrate_wal,
-        wal_skip_corrupt,
-        wal_format,
-        loss_policy,
-        metrics_port: _,
-        metrics_listen: _,
-        http_port,
-        http_listen,
-        name,
-        max_connections,
-        conn_idle_timeout,
-        tcp_keepalive,
-        mirror,
-        status: _,
-        stop,
-    } = config;
-    let on_unix_socket = net::unix_path(&addr).is_some();
-    let http_front = http_front_addr(http_port, http_listen.as_deref())?;
+    let http_front = http_front_addr(config.http_port, config.http_listen.as_deref())?;
     // Keepalive is for TCP connections, which either listener can take.
-    let takes_tcp = !on_unix_socket
+    let takes_tcp = net::unix_path(&config.addr).is_none()
         || http_front
             .as_ref()
             .is_some_and(|(http_addr, _)| net::unix_path(http_addr).is_none());
     let fd_budget = Arc::new(
-        FdBudget::new(max_connections)
-            .with_idle_timeout(conn_idle_timeout)
-            .with_tcp_keepalive(tcp_keepalive.filter(|_| takes_tcp)),
+        FdBudget::new(config.max_connections)
+            .with_idle_timeout(config.conn_idle_timeout)
+            .with_tcp_keepalive(config.tcp_keepalive.filter(|_| takes_tcp)),
     );
     // Before the WAL is read too, so its `/status` can say that's what's
     // happening; `/tuber` is refused until the server serves. Unlike the
@@ -6154,10 +6129,70 @@ pub async fn run(config: ServerConfig) -> io::Result<()> {
         let front = HttpFront {
             status: Arc::clone(&status),
             fd_budget: Arc::clone(&fd_budget),
-            max_job_size,
+            max_job_size: config.max_job_size,
         };
         http_front_task = Some(tokio::spawn(serve_http_front(listener, Arc::new(front))));
     }
+    let opened = Opened {
+        metrics_addr,
+        http_front_at,
+        fd_budget,
+        takes_tcp,
+    };
+    let served = start_and_serve(config, opened).await;
+    // Answering `stopping` until here. Closed and awaited, so a Unix socket's
+    // file is removed before the process exits. After a start that failed too:
+    // the process may go on, as a standby that couldn't be promoted, and open it
+    // again.
+    if let Some(task) = http_front_task {
+        task.abort();
+        let _ = task.await;
+    }
+    served
+}
+
+/// What [`run`] opens before the start.
+struct Opened {
+    metrics_addr: Option<std::net::SocketAddr>,
+    http_front_at: Option<String>,
+    fd_budget: Arc<FdBudget>,
+    /// Whether any client can come over TCP.
+    takes_tcp: bool,
+}
+
+/// Read the WAL, open the queue's port, and serve until told to stop.
+async fn start_and_serve(config: ServerConfig, opened: Opened) -> io::Result<()> {
+    let Opened {
+        metrics_addr,
+        http_front_at,
+        fd_budget,
+        takes_tcp,
+    } = opened;
+    let ServerConfig {
+        addr,
+        port,
+        max_job_size,
+        max_job_bytes,
+        max_storage_bytes,
+        wal_dir,
+        sync_interval,
+        migrate_wal,
+        wal_skip_corrupt,
+        wal_format,
+        loss_policy,
+        metrics_port: _,
+        metrics_listen: _,
+        http_port: _,
+        http_listen: _,
+        name,
+        max_connections: _,
+        conn_idle_timeout: _,
+        tcp_keepalive: _,
+        mirror,
+        status,
+        stop,
+    } = config;
+    let on_unix_socket = net::unix_path(&addr).is_some();
 
     let mut state = build_state(StateConfig {
         max_job_size,
@@ -6262,12 +6297,6 @@ pub async fn run(config: ServerConfig) -> io::Result<()> {
             "stopping before the standby had everything: promoted, it would lack the last \
              of what this server answered"
         );
-    }
-    // Answering `stopping` until here. Closed and awaited, so a Unix socket's
-    // file is removed before the process exits.
-    if let Some(task) = http_front_task {
-        task.abort();
-        let _ = task.await;
     }
     served
 }
