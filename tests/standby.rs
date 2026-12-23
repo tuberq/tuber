@@ -14,7 +14,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use tuber::mirror::{Durable, Store};
-use tuber::standby::{CHECK_FOLDER, FILE, Held, MirrorFile, REQUEST_FILE, State};
+use tuber::standby::{Ask, CHECK_FOLDER, FILE, Held, MirrorFile, REQUEST_FILE, Request, State};
 
 const PATIENCE: Duration = Duration::from_secs(10);
 
@@ -359,6 +359,66 @@ fn tuber_check_says_which_kind_of_directory_it_is() {
     assert!(report.contains("finishing a promotion"), "{report}");
     let (_server, mut client) = serve(dir.path(), &[]);
     assert_eq!(client.stat("binlog-generation"), 7);
+}
+
+/// One that failed isn't finished unasked, `--peer` or not: the other server may
+/// have come back since. Nor is one that a resync was asked for in place of.
+#[test]
+fn a_promotion_that_failed_has_to_be_asked_for_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let wal = dir.path().join("wal");
+    standby(dir.path());
+    let file = MirrorFile {
+        from: PRIMARY.into(),
+        state: State::Promoting { generation: 7 },
+    };
+    file.write(&wal).unwrap();
+    let request = Request::new(Ask::Promote {
+        skip_corrupt: false,
+    });
+    request.write(&wal).unwrap();
+    request.fail(&wal, "the disk was full").unwrap();
+    let left = Request::read(&wal).unwrap();
+
+    let said = refused(dir.path(), &[]);
+    for text in ["wasn't: the disk was full", "tuber promote -b", "--peer"] {
+        assert!(said.contains(text), "no {text:?} in {said}");
+    }
+    let (code, report) = check(dir.path(), &[]);
+    assert_eq!(code, 1, "{report}");
+    assert!(
+        report.contains("refuses: needs tuber promote (promoting it failed)"),
+        "{report}"
+    );
+    assert_eq!(Request::read(&wal).unwrap(), left, "the refusal changed it");
+    Request::new(Ask::Resync).write(&wal).unwrap();
+    let said = refused(dir.path(), &[]);
+    assert!(said.contains("a resync was asked for since"), "{said}");
+
+    // Asked again, it's as the first time: not while the other is back.
+    let back = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let file = MirrorFile {
+        from: back.local_addr().unwrap().to_string(),
+        ..file
+    };
+    file.write(&wal).unwrap();
+    let answering = std::thread::spawn(move || {
+        let (mut stream, _) = back.accept().unwrap();
+        let _ = stream.read(&mut [0; 1024]);
+        let body = "{\"state\":\"primary\"}\n";
+        write!(stream, "HTTP/1.1 200 OK\r\n\r\n{body}").unwrap();
+    });
+    let (code, said) = ask(dir.path(), &["promote"]);
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains("it's `primary`: stop it first"), "{said}");
+    answering.join().unwrap();
+
+    let (code, said) = ask(dir.path(), &["promote"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("doesn't prove"), "{said}");
+    let (_server, mut client) = serve(dir.path(), &[]);
+    assert_eq!(client.stat("binlog-generation"), 7);
+    assert_eq!(client.stat("current-jobs-reserved"), 1);
 }
 
 /// A segment file of a WAL version, with no records.

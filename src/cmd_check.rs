@@ -247,7 +247,7 @@ fn check(args: &CheckArgs, report: &mut Report) -> Result<i32, String> {
         all_was_durable = matches!(state, State::Following(_));
         let (why, does) = match state {
             State::Following(_) => ("it's a standby's copy", "promoting a standby's copy"),
-            State::Promoting { .. } => ("", "finishing a promotion"),
+            State::Promoting { .. } => ("promoting it failed", "finishing a promotion"),
             State::Replaced { .. } => (
                 "another server has replaced it",
                 "going back to a server that was replaced",
@@ -255,7 +255,8 @@ fn check(args: &CheckArgs, report: &mut Report) -> Result<i32, String> {
         };
         let given = args.promote
             || matches!(asked, Some(Ask::Promote { .. }))
-            || matches!(state, State::Promoting { .. });
+            || matches!(state, State::Promoting { .. })
+                && (Request::goes_on_promoting(copy).map_err(|e| e.to_string())?).is_ok();
         promoted = Some((why, does, given));
     }
 

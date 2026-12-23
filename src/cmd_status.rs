@@ -62,26 +62,92 @@ pub struct Answer {
 }
 
 /// What `/status` at `addr` says. An error if nothing answers in [`TIMEOUT`], or
-/// something that isn't tuber does.
+/// something does as tuber's wouldn't ([`NotStatus`]).
 pub async fn ask(addr: &HttpAddr) -> io::Result<Answer> {
     let asking = async {
         let (reader, mut writer) = addr.connect().await?.into_split();
         let mut reader = BufReader::new(reader);
         crate::http::get(&mut reader, &mut writer, &addr.host, &addr.path)
             .await
-            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", url(addr))))
+            .map_err(|e| match e.kind() {
+                io::ErrorKind::InvalidData => NotStatus::error(addr, "but not in HTTP"),
+                kind => io::Error::new(kind, format!("{}: {e}", url(addr))),
+            })
     };
     let (status, body) = tokio::time::timeout(TIMEOUT, asking).await.map_err(|_| {
         let secs = TIMEOUT.as_secs();
         let why = format!("{} didn't answer in {secs} seconds", url(addr));
         io::Error::new(io::ErrorKind::TimedOut, why)
     })??;
-    Answer::read(&body).ok_or_else(|| {
-        io::Error::other(format!(
-            "{} answered {status}, and not as tuber's /status does",
-            url(addr)
-        ))
-    })
+    Answer::read(&body).ok_or_else(|| NotStatus::error(addr, &status))
+}
+
+/// The error inside the `io::Error` that [`ask`] gives when something answers,
+/// but not as tuber's `/status` does: not a tuber, or one before 0.37.0, whose
+/// replication port has no `/status`.
+#[derive(Debug)]
+pub struct NotStatus {
+    /// Its status, as `404 Not Found`, or that it has none.
+    answered: String,
+    message: String,
+}
+
+impl NotStatus {
+    fn error(addr: &HttpAddr, answered: &str) -> io::Error {
+        io::Error::other(NotStatus {
+            answered: answered.to_string(),
+            message: format!(
+                "{} answered {answered}, and not as tuber's /status does",
+                url(addr)
+            ),
+        })
+    }
+
+    /// The one in `e`, if it is one.
+    pub fn of(e: &io::Error) -> Option<&NotStatus> {
+        e.get_ref()?.downcast_ref()
+    }
+
+    /// Whether it's a proxy's word that nothing answers behind it: these are
+    /// the codes they have for that, and tuber's own 503 is a `/status`.
+    fn is_for_want_of_an_answer(&self) -> bool {
+        let code = self.answered.split(' ').next();
+        matches!(code, Some("502" | "503" | "504"))
+    }
+}
+
+impl std::fmt::Display for NotStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for NotStatus {}
+
+/// Whether the server `peer` leaves another free to be promoted, by what
+/// [`ask`]ing it came to: not while anything answers there, unless its directory
+/// is empty and it's waiting for a primary itself. Whatever else it says it is,
+/// it could be serving in a moment, and one that doesn't say may be a tuber
+/// that never finds out it's been replaced. If it doesn't, why.
+pub fn lets_another_be_promoted(asked: &io::Result<Answer>, peer: &str) -> Result<(), String> {
+    let says = match asked {
+        Ok(answer) if answer.state == "waiting" => return Ok(()),
+        Ok(answer) => format!("and says it's `{}`", answer.state),
+        Err(e) => match NotStatus::of(e) {
+            Some(other) if !other.is_for_want_of_an_answer() => {
+                let old = match other.answered.starts_with("404") {
+                    true => ", as a tuber before 0.37.0 does while it serves",
+                    false => "",
+                };
+                let answered = &other.answered;
+                format!("though not as tuber's /status does ({answered}){old}")
+            }
+            _ => return Ok(()),
+        },
+    };
+    Err(format!(
+        "{peer} still answers, {says}: stop it first, and keep it stopped"
+    ))
 }
 
 fn url(addr: &HttpAddr) -> String {
@@ -107,20 +173,6 @@ impl Answer {
             }
         }
         (!answer.state.is_empty()).then_some(answer)
-    }
-
-    /// Whether the server `peer`, which gave this answer, leaves another free to
-    /// be promoted: not while it's there, unless its directory is empty and it's
-    /// waiting for a primary itself. Whatever else it says it is, it could be
-    /// serving in a moment. If it doesn't, why.
-    pub fn lets_another_be_promoted(&self, peer: &str) -> Result<(), String> {
-        match self.state.as_str() {
-            "waiting" => Ok(()),
-            state => Err(format!(
-                "{peer} still answers, and says it's `{state}`: stop it first, and keep it \
-                 stopped"
-            )),
-        }
     }
 }
 
@@ -272,6 +324,48 @@ mod tests {
         ] {
             assert!(!well(&format!(r#"{{"state":"{state}"}}"#)), "{state}");
         }
+    }
+
+    /// What's there is taken for stopped only if nothing answers.
+    #[tokio::test]
+    async fn only_a_peer_that_does_not_answer_lets_another_be_promoted() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = listener.local_addr().unwrap().to_string();
+        let addr = net::peer_addr(&peer, PATH).unwrap();
+        let waiting = "HTTP/1.1 503 Service Unavailable\r\n\r\n{\"state\":\"waiting\"}\n";
+        let starting = "HTTP/1.1 503 Service Unavailable\r\n\r\n{\"state\":\"starting\"}\n";
+        for (answer, refused) in [
+            (waiting, None),
+            (starting, Some("`starting`")),
+            ("HTTP/1.1 404 Not Found\r\n\r\n", Some("404 Not Found")),
+            ("HTTP/1.1 200 OK\r\n\r\nhello", Some("200 OK")),
+            ("HTTP/1.1 401 Unauthorized\r\n\r\n", Some("401")),
+            ("UNKNOWN_COMMAND\r\n", Some("not in HTTP")),
+            // A proxy's, for a server it can't reach.
+            ("HTTP/1.1 502 Bad Gateway\r\n\r\nsorry", None),
+            ("HTTP/1.1 503 Service Unavailable\r\n\r\n", None),
+            ("HTTP/1.1 504 Gateway Timeout\r\n\r\n", None),
+            // One that forwards TCP does this.
+            ("", None),
+        ] {
+            let serving = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let _ = stream.read(&mut [0; 1024]).await;
+                stream.write_all(answer.as_bytes()).await.unwrap();
+            };
+            let (asked, ()) = tokio::join!(ask(&addr), serving);
+            let why = lets_another_be_promoted(&asked, &peer).err();
+            match (refused, why) {
+                (None, None) => {}
+                (Some(says), Some(why)) if why.contains(says) => {}
+                (_, why) => panic!("{answer:?}: {why:?}"),
+            }
+        }
+        drop(listener);
+        let asked = ask(&addr).await;
+        assert!(asked.is_err());
+        assert_eq!(lets_another_be_promoted(&asked, &peer), Ok(()));
     }
 
     /// Only from its own fields: not from another object's, nor out of a string
