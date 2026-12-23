@@ -6,8 +6,10 @@
 //! after parsing: ignored (with a warning) in-memory, while the genuine
 //! "persistence needs a disk budget" constraint is still enforced.
 
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::time::Duration;
 
 fn bin() -> &'static str {
@@ -26,6 +28,16 @@ const PERSIST_ENVS: &[&str] = &[
     "TUBER_TCP_KEEPALIVE",
 ];
 
+/// The ports `free_port` has given out.
+static GIVEN: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
+
+/// Start `cmd`, but not while `free_port` has its listener. Every process here
+/// is started with this.
+fn spawn(cmd: &mut Command) -> Child {
+    let _given = GIVEN.lock().unwrap();
+    cmd.spawn().expect("spawn tuber binary")
+}
+
 /// Spawn `tuber server <extra_args>` with a hermetic env plus `envs`, piping
 /// stdout (tracing's writer) and discarding stderr.
 fn spawn_server(envs: &[(&str, &str)], extra_args: &[&str]) -> Child {
@@ -40,7 +52,7 @@ fn spawn_server(envs: &[(&str, &str)], extra_args: &[&str]) -> Child {
     for (k, v) in envs {
         cmd.env(k, v);
     }
-    cmd.spawn().expect("spawn tuber binary")
+    spawn(&mut cmd)
 }
 
 /// Let the process run briefly, then capture whether it had already exited and
@@ -139,13 +151,22 @@ fn binlog_without_storage_budget_is_rejected() {
     );
 }
 
-/// Reserve a free loopback port. The server logs the port it was *given*, not
-/// the one it bound, so `-p 0` leaves a test nothing to connect to.
+/// A loopback port nothing is listening on, as of now. The server logs the port
+/// it was *given*, not the one it bound, so `-p 0` leaves a test nothing to
+/// connect to. Not one the system gives out itself (from 32768 on Linux, 49152
+/// on macOS), to the servers here with `-p 0` among others, nor one another test
+/// here was given.
+///
+/// And not while a process is started (`spawn`). On macOS a socket is made
+/// before it's closed to children, so one started just then keeps the listener,
+/// and the port, for as long as it runs.
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .expect("bind ephemeral port")
-        .port()
+    use std::hash::{BuildHasher, RandomState};
+    let mut given = GIVEN.lock().unwrap();
+    std::iter::repeat_with(|| 10_000 + (RandomState::new().hash_one(0) % 22_000) as u16)
+        .filter(|&port| given.insert(port))
+        .find(|&port| std::net::TcpListener::bind(("127.0.0.1", port)).is_ok())
+        .unwrap()
 }
 
 /// Send one protocol line and read the one-line reply.
@@ -172,7 +193,7 @@ fn server_survives_log_output_losing_its_reader() {
     for e in PERSIST_ENVS {
         cmd.env_remove(e);
     }
-    let mut child = cmd.spawn().expect("spawn tuber binary");
+    let mut child = spawn(&mut cmd);
 
     // Wait for the startup line to begin, so logging is known to work before
     // we break it.
@@ -260,7 +281,7 @@ fn a_zone_the_host_database_lacks_comes_from_the_bundled_copy() {
     for e in PERSIST_ENVS {
         cmd.env_remove(e);
     }
-    let mut child = cmd.spawn().expect("spawn tuber binary");
+    let mut child = spawn(&mut cmd);
     let mut conn = (0..50)
         .find_map(|_| {
             std::net::TcpStream::connect(("127.0.0.1", port.parse::<u16>().unwrap()))
@@ -301,7 +322,7 @@ fn metrics_answer_on(listen: &str, mport: u16, args: &[&str], probes: &[&str]) -
     }
     cmd.env_remove("TUBER_METRICS_PORT");
     cmd.env_remove("TUBER_METRICS_LISTEN");
-    let mut child = cmd.spawn().expect("spawn tuber binary");
+    let mut child = spawn(&mut cmd);
     let scrape = |addr: &str| -> bool {
         use std::io::{BufRead, Write};
         let Ok(mut s) = std::net::TcpStream::connect((addr, mport)) else {
@@ -359,7 +380,7 @@ fn check_usage_errors_exit_3_not_would_lose_data() {
         for e in PERSIST_ENVS {
             cmd.env_remove(e);
         }
-        cmd.status().unwrap().code()
+        spawn(&mut cmd).wait().unwrap().code()
     };
     assert_eq!(
         run(&["check", "-b", "/nonexistent"]),
@@ -380,13 +401,13 @@ fn wal_dump_exits_by_what_it_found() {
         "/tests/fixtures/wal-v10/binlog.000002"
     );
     let dump = |args: &[&str]| {
-        let out = Command::new(bin())
-            .arg("wal")
-            .arg("dump")
+        let mut cmd = Command::new(bin());
+        cmd.args(["wal", "dump"])
             .args(args)
-            .stderr(Stdio::null())
-            .output()
-            .unwrap();
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let out = spawn(&mut cmd).wait_with_output().unwrap();
         (out.status.code(), String::from_utf8(out.stdout).unwrap())
     };
     let (code, text) = dump(&[fixture]);
