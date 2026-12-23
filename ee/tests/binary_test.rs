@@ -623,7 +623,10 @@ fn an_empty_directory_waits_to_be_told_or_for_a_primary() {
 #[test]
 fn a_damaged_copy_is_promoted_only_without_what_it_lacks() {
     let (a, b) = hosts();
-    let strict = ["--sync-interval", "0"];
+    // Only the one that's serving has the HTTP port open.
+    let [http] = free_ports();
+    let http_port = format!("--http-port={http}");
+    let strict = ["--sync-interval", "0", &http_port];
     let (in_a, in_b) = started(&a, &b, &strict);
     let mut client = a.client();
     client.put(&"x".repeat(5000)).unwrap();
@@ -646,12 +649,14 @@ fn a_damaged_copy_is_promoted_only_without_what_it_lacks() {
     assert!(said.contains("--wal-skip-corrupt"), "{said}");
     in_b.says(r#""state":"standby""#);
     assert!(!b.is_open());
+    assert!(TcpStream::connect(("127.0.0.1", http)).is_err());
 
     b.ask("promote --wal-skip-corrupt", 0);
     in_b.says(r#""state":"primary","generation":1"#);
     let mut client = b.client();
     assert_eq!(client.body(1), Some("x".repeat(5000)));
     assert_eq!(client.body(2), None);
+    assert!(TcpStream::connect(("127.0.0.1", http)).is_ok());
 }
 
 /// A standby says whether it could be promoted, from a start on a copy of its
