@@ -6,6 +6,7 @@
 //! link that breaks or goes silent `ee/tests/link_test.rs`'s.
 #![cfg(unix)]
 
+use std::collections::BTreeSet;
 use std::fs::Permissions;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -20,13 +21,28 @@ use std::time::{Duration, Instant};
 
 const PATIENCE: Duration = Duration::from_secs(20);
 
+static GIVEN: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
+
+/// Start `cmd`, but not while `free_ports` has its listeners.
+fn spawn(cmd: &mut Command) -> Child {
+    let _given = GIVEN.lock().unwrap();
+    cmd.spawn().unwrap()
+}
+
 /// Loopback ports nothing is listening on, as of now, all different. Not ones the
 /// system gives to outgoing connections (from 32768 on Linux, 49152 on macOS):
-/// another test's could then have one for as long as it lasts.
+/// another test's could then have one for as long as it lasts. Nor one another
+/// test here was given, as its server may not have it yet.
+///
+/// And not while a process is started (`spawn`). On macOS a socket is made
+/// before it's closed to children, so one started just then keeps the listener,
+/// and the port, for as long as it runs.
 fn free_ports<const N: usize>() -> [u16; N] {
     use std::hash::{BuildHasher, RandomState};
+    let mut given = GIVEN.lock().unwrap();
     let listeners = [(); N].map(|()| {
         std::iter::repeat_with(|| 10_000 + (RandomState::new().hash_one(0) % 22_000) as u16)
+            .filter(|&port| given.insert(port))
             .find_map(|port| TcpListener::bind(("127.0.0.1", port)).ok())
             .unwrap()
     });
@@ -131,7 +147,7 @@ impl Host {
         // Something else may have a port for a moment, such as a connection
         // another test makes.
         for _ in 0..5 {
-            let child = self.command(&args).spawn().unwrap();
+            let child = spawn(&mut self.command(&args));
             let mut tuber = Tuber {
                 child,
                 metrics: self.metrics,
@@ -155,7 +171,7 @@ impl Host {
 
     /// Start it where it should refuse; what it said.
     fn refused(&self, args: &[&str]) -> String {
-        let mut child = self.command(args).spawn().unwrap();
+        let mut child = spawn(&mut self.command(args));
         let status = exited(&mut child);
         assert!(!status.success(), "{}", self.log());
         self.log()
