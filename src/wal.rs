@@ -3304,12 +3304,13 @@ impl Wal {
         while let Ok((record, consumed)) = deserialize_record(&data[offset..], version) {
             match record {
                 WalRecord::ToastMark(_) => lost = None,
-                WalRecord::FullJob(job)
+                WalRecord::FullJob(job) => {
                     if lost.is_none()
                         && let BodyRef::External(body_id, _) = job.body
-                        && bs.body_crc(body_id).is_none() =>
-                {
-                    lost = Some((offset, job.id));
+                        && bs.body_crc(body_id).is_none()
+                    {
+                        lost = Some((offset, job.id));
+                    }
                 }
                 _ => {}
             }

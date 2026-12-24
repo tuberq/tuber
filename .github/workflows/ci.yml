@@ -51,3 +51,27 @@ jobs:
       # `cargo fmt` isn't checked: main isn't rustfmt-clean, and reformatting
       # it is a change of its own.
       - run: cargo clippy --locked --all-targets -- -D warnings
+
+  # The Docker image is built with the Rust its Dockerfile names, older than the
+  # stable one used everywhere else. v0.39.0's image failed on code that only
+  # the newer one takes.
+  docker-rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Find the Dockerfile's Rust
+        id: rust
+        run: |
+          version=$(sed -n 's/^FROM rust:\([0-9.]*\).*/\1/p' Dockerfile)
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: cargo check --locked
