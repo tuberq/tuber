@@ -52,9 +52,9 @@ jobs:
       # it is a change of its own.
       - run: cargo clippy --locked --all-targets -- -D warnings
 
-  # The Docker image is built with the Rust its Dockerfile names, older than the
-  # stable one used everywhere else. v0.39.0's image failed on code that only
-  # the newer one takes.
+  # The Docker image is built with the Rust its Dockerfile names, which falls
+  # behind the stable one used everywhere else. v0.39.0's image failed on code
+  # that only the newer one takes.
   docker-rust:
     runs-on: ubuntu-latest
     timeout-minutes: 15
