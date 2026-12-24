@@ -482,6 +482,8 @@ Responses:
   **There can be some the worker never saw**, if the old connection dropped as
   tuber handed it a job, or a batch. `release` those, with the `pri` listed, or
   `touch-all` would keep them from everyone else for as long as the worker runs.
+  The jobs' TTRs carry on from where they were: resuming doesn't start them
+  again, so then `touch-all` if the work needs longer.
 - `BAD_FORMAT\r\n` — a bad ID, a second `session`, or one after a reserve.
 - `UNKNOWN_COMMAND\r\n` — from beanstalkd or a tuber without the command. Carry
   on without a session.
@@ -512,12 +514,14 @@ unfinished schedule sync end with the connection, so a client that reconnects
 sends those again.
 
 A worker that's killed looks the same as one whose connection dropped, so in a
-session its jobs wait out their TTR rather than going back at once. With a fixed
-ID, one started again under it finds them, and can `quit` and reconnect to give
-them back. Don't `release` them instead: that starts the job's count of losses
-again, so a job that kills its worker every time would never be buried. A fixed
-ID is only safe where two workers never run under it at once, as they can during
-a deploy.
+session its jobs wait out their TTR rather than going back at once. A short TTR,
+with a `touch` every half of it, keeps that wait short.
+
+With a fixed ID, a worker started again under it finds them, and can `quit` and
+reconnect to give them back. Don't `release` them instead: that starts the job's
+count of losses again, so a job that kills its worker every time would never be
+buried. A fixed ID is only safe where two workers never run under it at once, as
+they can during a deploy.
 
 ### reserve-meta \<on|off\>\r\n
 
