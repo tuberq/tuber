@@ -167,17 +167,16 @@ impl Staging {
         }
     }
 
-    /// Stage one entry, returning its memory cost. `in_use` is everything
-    /// already counted against `limit` (`--max-jobs-size`), this sync's
-    /// staging included. The sync is credited with the owner's current
+    /// Stage one entry, returning its memory cost. `room` is how much more
+    /// memory can be taken, if there's a limit, beside this sync's staging
+    /// so far. The sync is credited with the owner's current
     /// entries, since its commit replaces them: resyncing an unchanged set
     /// needs no room beyond what the set already has.
     pub fn stage(
         &mut self,
         line: Result<Box<Line>, Response>,
         body: Option<Vec<u8>>,
-        limit: Option<u64>,
-        in_use: u64,
+        room: Option<u64>,
     ) -> Result<u64, Response> {
         let line = *line?;
         let body = body.ok_or(Response::InternalError)?;
@@ -186,8 +185,7 @@ impl Staging {
         }
         let cost = memory_cost(&self.owner, &line, &body);
         let growth = (self.bytes + cost).saturating_sub(self.held_bytes);
-        let over_budget =
-            limit.is_some_and(|limit| in_use.saturating_sub(self.bytes) + growth > limit);
+        let over_budget = room.is_some_and(|room| growth > self.bytes.saturating_add(room));
         let stored = store::stored_size(&line, body.len());
         if self.entries.len() >= MAX_ENTRIES || over_budget || self.stored + stored > MAX_SET_BYTES
         {

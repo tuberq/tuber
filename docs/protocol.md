@@ -44,7 +44,7 @@ Responses:
 - `INSERTED <id>\r\n` — new job created
 - `INSERTED <id> <STATE>\r\n` — idempotency dedup hit (STATE is `READY`, `RESERVED`, `DELAYED`, `KICKED` or `DELETED`, or from older tubers `BURIED`)
 - `INSERTED <id> <STATE> <pri>\r\n` — a dedup hit that raised the existing job's priority to `<pri>` (a put can raise it, never lower it)
-- `OUT_OF_MEMORY\r\n` — the in-memory job budget (`--max-jobs-size`) is full. Nothing is stored.
+- `OUT_OF_MEMORY\r\n` — the in-memory job budget (`--max-jobs-size`) is full, or the server is near its [container's memory limit](../README.md#in-a-container). Nothing is stored.
 - `OUT_OF_STORAGE\r\n` — the disk budget (`--max-storage-bytes`, with `-b`) is full. Nothing is stored.
 - `EXPECTED_CRLF\r\n` (body not terminated correctly — **closes the connection**, see below)
 - `JOB_TOO_BIG\r\n`

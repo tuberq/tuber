@@ -171,6 +171,19 @@ pub struct ServerArgs {
     )]
     pub max_jobs_size: u64,
 
+    /// The memory this container may use, in place of what its cgroup says:
+    /// puts are refused with OUT_OF_MEMORY once tuber has filled 85% of
+    /// it. 0 for no limit. Accepts suffixes: k, m, g, t.
+    // Hidden, as tuber finds the cgroup's itself: for tests, and a way out if
+    // what it finds is wrong.
+    #[arg(
+        long,
+        env = "TUBER_MEMORY_LIMIT",
+        hide = true,
+        value_parser = crate::server::parse_bytes
+    )]
+    pub memory_limit: Option<u64>,
+
     /// Maximum concurrent client connections.
     ///
     /// Defaults to a value derived from the file-descriptor soft limit
@@ -579,6 +592,7 @@ fn server_config(args: ServerArgs, server: &ArgMatches) -> ServerConfig {
         sync_interval,
         max_job_size,
         max_jobs_size,
+        memory_limit,
         max_connections,
         conn_idle_timeout,
         tcp_keepalive,
@@ -659,6 +673,10 @@ fn server_config(args: ServerArgs, server: &ArgMatches) -> ServerConfig {
         // 0 means unlimited, matching the `max-jobs-size: 0` sentinel
         // that `stats` has always reported for an unset budget.
         max_job_bytes: (max_jobs_size != 0).then_some(max_jobs_size),
+        memory_limit: match memory_limit {
+            Some(limit) => (limit != 0).then_some(limit),
+            None => crate::container::memory_limit(),
+        },
         max_storage_bytes,
         wal_dir: binlog_dir.map(std::path::PathBuf::from),
         sync_interval,

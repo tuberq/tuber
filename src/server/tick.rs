@@ -296,6 +296,9 @@ impl ServerState {
             self.shrink_check_at = now + SHRINK_CHECK_INTERVAL;
             self.shrink_sparse_collections();
         }
+
+        // Last, so it sees what this tick freed.
+        self.look_at_memory();
     }
 
     /// Once a second, add the time since the last look to the count of each

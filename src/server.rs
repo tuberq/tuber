@@ -674,6 +674,8 @@ struct ServerState {
     /// `insert_job` / `take_job` / `delete_job` / `insert_tombstone` / `remove_tombstone`
     /// helpers — the raw HashMap must not be mutated directly.
     total_job_bytes: u64,
+    /// `None` outside a container, or in one with no memory limit.
+    backstop: Option<backstop::Backstop>,
     drain_mode: bool,
     /// What `GET /status` answers from.
     status: Arc<Status>,
@@ -864,6 +866,7 @@ impl ServerState {
             max_job_bytes,
             max_storage_bytes,
             total_job_bytes: 0,
+            backstop: None,
             drain_mode: false,
             status: Arc::default(),
             ready_ct: 0,
@@ -1022,11 +1025,19 @@ impl ServerState {
             .saturating_add(self.staged_schedule_bytes)
     }
 
-    /// True iff adding `additional` bytes would exceed the configured budget.
-    /// Returns false (allow) when `max_job_bytes` is `None`.
+    /// How many more bytes can be taken: what's left of `--max-jobs-size`, or
+    /// of the container's memory ([`backstop`]) if that's less. `None` when
+    /// there's no limit.
+    fn memory_room(&self) -> Option<u64> {
+        let in_use = self.memory_in_use();
+        let budget = self.max_job_bytes.map(|max| max.saturating_sub(in_use));
+        let container = self.backstop.as_ref().map(|b| b.room(in_use));
+        budget.into_iter().chain(container).min()
+    }
+
+    /// True iff there's no room for `additional` bytes more.
     fn memory_limit_exceeded(&self, additional: u64) -> bool {
-        self.max_job_bytes
-            .is_some_and(|limit| self.memory_in_use().saturating_add(additional) > limit)
+        self.memory_room().is_some_and(|room| additional > room)
     }
 
     /// The bytes WAL and TOAST use on disk, and the most a put may take them
@@ -1080,11 +1091,12 @@ impl ServerState {
     }
 
     fn health(&self) -> Health {
+        let in_use = self.memory_in_use();
+        let budget = self.max_job_bytes.map(|max| status::percent(in_use, max));
+        let container = self.backstop.as_ref().map(|b| b.percent(in_use));
         Health {
             draining: self.drain_mode,
-            memory_percent: self
-                .max_job_bytes
-                .map(|limit| status::percent(self.memory_in_use(), limit)),
+            memory_percent: budget.into_iter().chain(container).reduce(f64::max),
             storage_percent: self
                 .storage_in_use()
                 .map(|(used, limit)| status::percent(used, limit)),
@@ -2115,8 +2127,7 @@ impl ServerState {
             return Some(Response::OutOfMemory);
         }
         if self.memory_limit_exceeded(memory::joining(group) + GroupState::MEMORY) {
-            self.stats.refused_memory_ct += 1;
-            self.recent_refusals.add(self.uptime_minutes());
+            self.refused_for_memory();
             return Some(Response::OutOfMemory);
         }
         if self.storage_limit_exceeded(0) {
@@ -2472,8 +2483,7 @@ impl ServerState {
             memory::job_cost(body_cost, Some(&ext).filter(|ext| !ext.is_empty()))
                 + Self::new_keys_memory(&ext);
         if self.memory_limit_exceeded(job_cost + tombstone_cost) {
-            self.stats.refused_memory_ct += 1;
-            self.recent_refusals.add(self.uptime_minutes());
+            self.refused_for_memory();
             return Response::OutOfMemory;
         }
 
@@ -4309,18 +4319,17 @@ impl ServerState {
             (utime, stime, maxrss)
         };
 
-        // jemalloc allocator stats. Advancing the epoch refreshes jemalloc's
-        // cached counters; without it every read returns the values from the
-        // last advance. `allocated` is live bytes in use (what the job set
+        // jemalloc allocator stats. `allocated` is live bytes in use (what the job set
         // actually costs), `resident` is physical pages jemalloc holds
         // (≈ its share of RSS), and `retained` is address space held back from
         // the OS but unused — freed-then-kept pages plus fragmentation, i.e.
         // the memory a delete run frees on paper but doesn't return. A ctl
         // error reports 0 for that field rather than failing the whole command.
         let (mem_allocated, mem_active, mem_resident, mem_retained) = {
-            let _ = tikv_jemalloc_ctl::epoch::advance();
+            // Refreshes the others too.
+            let allocated = backstop::allocated_bytes();
             (
-                tikv_jemalloc_ctl::stats::allocated::read().unwrap_or(0),
+                allocated,
                 tikv_jemalloc_ctl::stats::active::read().unwrap_or(0),
                 tikv_jemalloc_ctl::stats::resident::read().unwrap_or(0),
                 tikv_jemalloc_ctl::stats::retained::read().unwrap_or(0),
@@ -4418,6 +4427,7 @@ impl ServerState {
              mem-active-bytes: {}\n\
              mem-resident-bytes: {}\n\
              mem-retained-bytes: {}\n\
+             mem-limit-bytes: {}\n\
              uptime: {}\n\
              binlog-oldest-index: {}\n\
              binlog-current-index: {}\n\
@@ -4507,6 +4517,7 @@ impl ServerState {
             mem_active,
             mem_resident,
             mem_retained,
+            self.backstop.as_ref().map_or(0, |b| b.limit),
             uptime,
             binlog_oldest,
             binlog_current,
@@ -5964,6 +5975,9 @@ pub struct ServerConfig {
     pub max_job_size: u32,
     /// In-memory budget for the live job set; `None` = unlimited.
     pub max_job_bytes: Option<u64>,
+    /// The memory limit of the container, which puts are refused before
+    /// tuber reaches, whatever `max_job_bytes` is; `None` = none.
+    pub memory_limit: Option<u64>,
     /// On-disk budget for WAL + TOAST; required when `wal_dir` is set.
     pub max_storage_bytes: Option<u64>,
     /// WAL directory; `None` runs in-memory.
@@ -6016,6 +6030,7 @@ impl Default for ServerConfig {
             port: DEFAULT_PORT,
             max_job_size: crate::job::JOB_DATA_SIZE_LIMIT_DEFAULT,
             max_job_bytes: Some(crate::job::JOBS_SIZE_LIMIT_DEFAULT),
+            memory_limit: None,
             max_storage_bytes: None,
             wal_dir: None,
             sync_interval: crate::wal::DEFAULT_SYNC_INTERVAL,
@@ -6171,6 +6186,7 @@ async fn start_and_serve(config: ServerConfig, opened: Opened) -> io::Result<()>
         port,
         max_job_size,
         max_job_bytes,
+        memory_limit,
         max_storage_bytes,
         wal_dir,
         sync_interval,
@@ -6215,6 +6231,9 @@ async fn start_and_serve(config: ServerConfig, opened: Opened) -> io::Result<()>
         return Err(io::Error::other("the WAL failed during startup"));
     }
     state.exit_on_wal_failure = Some(exit_after_wal_failure);
+    if let Some(limit) = memory_limit {
+        state.keep_within(limit);
+    }
 
     let listener = Listener::bind(&addr, port).await?;
     let mut opts = format!(" max-job-size={max_job_size}");
@@ -6223,6 +6242,9 @@ async fn start_and_serve(config: ServerConfig, opened: Opened) -> io::Result<()>
         // Always log it. Unlimited is now a deliberate opt-out rather than
         // the default, so its absence from the line would be ambiguous.
         None => opts.push_str(" max-jobs-size=unlimited"),
+    }
+    if let Some(b) = memory_limit {
+        opts.push_str(&format!(" memory-limit={b}"));
     }
     if let Some(b) = max_storage_bytes {
         opts.push_str(&format!(" max-storage-bytes={b}"));
@@ -7999,6 +8021,7 @@ async fn handle_connection<R, W>(
         .await;
 }
 
+mod backstop;
 mod busy;
 mod cons;
 mod lists;

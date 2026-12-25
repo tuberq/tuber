@@ -18,6 +18,7 @@ pub mod con;
 #[cfg(test)]
 mod crash_sim;
 pub mod conn;
+pub mod container;
 // BUSL-1.1, not MIT: see ee/LICENSE.
 #[path = "../ee/mod.rs"]
 pub mod ee;

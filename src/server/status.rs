@@ -51,8 +51,9 @@ enum Phase {
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct Health {
     pub(super) draining: bool,
-    /// How much of `--max-jobs-size` is used, as [`percent`]. `None` when
-    /// there's no limit.
+    /// How much of `--max-jobs-size` is used, as [`percent`], or of what the
+    /// container's memory limit allows ([`backstop`]) if that's higher. `None`
+    /// when there's neither.
     pub(super) memory_percent: Option<f64>,
     /// As `memory_percent`, for `--max-storage-bytes`.
     pub(super) storage_percent: Option<f64>,

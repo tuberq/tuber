@@ -454,6 +454,13 @@ async fn gather_metrics(beanstalk_addr: &str) -> io::Result<String> {
         &stats,
         "mem-retained-bytes",
     );
+    prom_gauge(
+        &mut out,
+        "tuber_mem_limit_bytes",
+        "The container's memory limit (0 if none); puts are refused once 85% of it is full",
+        &stats,
+        "mem-limit-bytes",
+    );
     // `stats` reports this as true/false; Prometheus needs a number.
     prom_bool_gauge(
         &mut out,
@@ -566,7 +573,7 @@ async fn gather_metrics(beanstalk_addr: &str) -> io::Result<String> {
         &stats,
         "job-loss-buries",
     );
-    out.push_str("# HELP tuber_puts_refused_total Jobs refused for being out of memory (--max-jobs-size) or storage (--max-storage-bytes)\n");
+    out.push_str("# HELP tuber_puts_refused_total Jobs refused for being out of memory (--max-jobs-size, or the container's) or storage (--max-storage-bytes)\n");
     out.push_str("# TYPE tuber_puts_refused_total counter\n");
     for limit in ["memory", "storage"] {
         if let Some(val) = stats.get(format!("puts-refused-{limit}").as_str()) {

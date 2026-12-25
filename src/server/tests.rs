@@ -9906,3 +9906,97 @@ fn a_held_jobs_session_outlasts_compaction_and_a_priority_upgrade() {
         assert!(in_session(&mut s, "worker").1, "{way}");
     }
 }
+
+// --- The container's memory limit ---
+
+/// A server in a container whose memory limit puts the ceiling at
+/// `allocated + room`, `allocated` being what the last tick saw.
+fn contained(allocated: u64, room: u64) -> ServerState {
+    let mut s = make_state();
+    s.max_job_bytes = None;
+    s.keep_within((allocated + room) * 100 / 85 + 100);
+    s.backstop.as_mut().unwrap().allocated = allocated;
+    s
+}
+
+fn put_one(s: &mut ServerState, c: u64) -> Response {
+    let put = Command::Put {
+        pri: 0,
+        delay: 0,
+        ttr: 60,
+        bytes: 1,
+        tube: None,
+        ext: JobExt::default(),
+    };
+    s.handle_command(c, put, Some(b"x".to_vec()))
+}
+
+/// However much of `--max-jobs-size` is left.
+#[test]
+fn a_put_is_refused_near_the_containers_limit() {
+    let mut s = contained(100 << 20, 0);
+    s.max_job_bytes = Some(1 << 30);
+    let c = register(&mut s);
+    assert_eq!(put_one(&mut s, c), Response::OutOfMemory);
+    assert_eq!((s.stats.refused_memory_ct, s.health().refused), (1, 1));
+    let percent = s.health().memory_percent.unwrap();
+    assert!((99.9..=100.0).contains(&percent), "{percent}");
+
+    // The next tick sees that it's been freed.
+    s.backstop.as_mut().unwrap().allocated = 10 << 20;
+    assert!(matches!(put_one(&mut s, c), Response::Inserted(_)));
+    let percent = s.health().memory_percent.unwrap();
+    assert!((9.9..10.1).contains(&percent), "{percent}");
+}
+
+/// A tick is long enough to put many jobs in, and the last look is all
+/// there is to go by.
+#[test]
+fn puts_between_looks_count_toward_the_containers_limit() {
+    let mut s = contained(100 << 20, 10 * memory::JOB + 200);
+    let c = register(&mut s);
+    let fit = (0..100)
+        .take_while(|_| put_one(&mut s, c) != Response::OutOfMemory)
+        .count();
+    assert_eq!(fit, 10);
+}
+
+/// What's allocated doesn't show that the tables are about to double. The
+/// charge does.
+#[test]
+fn the_charge_counts_toward_the_containers_limit() {
+    let mut s = contained(0, 10 * memory::JOB + 200);
+    let c = register(&mut s);
+    for _ in 0..10 {
+        assert!(matches!(put_one(&mut s, c), Response::Inserted(_)));
+        // A look that finds next to nothing.
+        s.keep_within(s.backstop.as_ref().unwrap().limit);
+        s.backstop.as_mut().unwrap().allocated = 0;
+    }
+    assert_eq!(put_one(&mut s, c), Response::OutOfMemory);
+}
+
+/// The smaller limit is the one that refuses, and the one reported.
+#[test]
+fn max_jobs_size_still_counts_in_a_container() {
+    let mut s = contained(10 << 20, 90 << 20);
+    s.max_job_bytes = Some(memory::JOB);
+    let c = register(&mut s);
+    assert!(matches!(put_one(&mut s, c), Response::Inserted(_)));
+    assert_eq!(s.health().memory_percent, Some(100.0));
+    assert_eq!(put_one(&mut s, c), Response::OutOfMemory);
+}
+
+/// An app that syncs its schedules as it starts can go on doing so while the
+/// server is full, as long as they take no more room.
+#[test]
+fn an_unchanged_schedule_set_syncs_over_the_containers_limit() {
+    let mut s = contained(10 << 20, 90 << 20);
+    let c = register(&mut s);
+    sync_schedules(&mut s, c, &[("a", "every 60s"), ("b", "every 60s")]);
+    s.backstop.as_mut().unwrap().allocated = 200 << 20;
+    assert_eq!(put_one(&mut s, c), Response::OutOfMemory);
+    sync_schedules(&mut s, c, &[("a", "every 60s"), ("b", "every 60s")]);
+    sync_schedules(&mut s, c, &[("a", "every 60s")]);
+    assert_eq!(s.schedules.len(), 1);
+}
