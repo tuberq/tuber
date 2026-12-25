@@ -124,7 +124,7 @@ The cost is that tuber can't tell a killed worker from one that's reconnecting, 
 
 Tuber has two independent budgets — RAM and disk — and both gate **only `put`**. Workers can always reserve, release, bury, kick, touch, and delete, even at capacity. The queue keeps draining when it's full; producers get an explicit `OUT_OF_*` rather than a silent crash, and there's no consumer-blocking deadlock of the kind RabbitMQ's memory alarm can produce.
 
-- **Memory budget** — `--max-jobs-size` caps in-memory job footprint (metadata + idempotency tombstones with persistence on; full job bytes without). Defaults to 1 GiB, so backpressure is on out of the box; pass `0` to opt out. PUT returns `OUT_OF_MEMORY` when exhausted — explicit backpressure instead of a silent OOM kill. Workers can always reserve, release, bury, kick, and delete; state transitions never fail due to the budget. A start that finds more than the cap on disk serves it, and refuses puts until there's room.
+- **Memory budget** — `--max-jobs-size` caps in-memory job footprint (metadata + idempotency tombstones with persistence on; full job bytes without). Defaults to 1 GiB, so backpressure is on out of the box; pass `0` to opt out. PUT returns `OUT_OF_MEMORY` when exhausted — explicit backpressure instead of a silent OOM kill. Workers can always reserve, release, bury, kick, and delete; state transitions never fail due to the budget. A start that finds more than the cap on disk serves it, and refuses puts until there's room. In a container with a memory limit, puts are refused near that too, [whatever has taken the memory](#in-a-container).
 - **Storage budget** — `--max-storage-bytes` (mandatory with `-b`) caps WAL + body-store disk usage. PUT returns `OUT_OF_STORAGE` once exceeded; state changes always succeed because tuber reserves one WAL segment's headroom for delete/release/bury/kick records. No silent disk-fill outages.
 - **Per-tube statistics** — histograms and percentiles of waits, run times and put-to-done times, bury rate. See [Statistics](#statistics) below.
 - **Prometheus metrics** — `/metrics` endpoint with gauges for queue depth, memory/storage budgets, and per-tube counters.
@@ -158,7 +158,7 @@ A queue that's full (`OUT_OF_MEMORY`, `OUT_OF_STORAGE`) is still `primary`: its 
 | Field | What it is | Alert when |
 |---|---|---|
 | `percent_full` | How full tuber is. At 100, it refuses jobs | It's over 80, say, or at this rate will soon be 100 |
-| `memory_percent`, `storage_percent` | The same, for `--max-jobs-size` and `--max-storage-bytes`. `percent_full` is the higher. One with no limit is left out | |
+| `memory_percent`, `storage_percent` | The same, for `--max-jobs-size` and `--max-storage-bytes`. `percent_full` is the higher. One with no limit is left out. [In a container](#in-a-container) with a memory limit, `memory_percent` goes by that if it's closer | |
 | `refused_15m` | Jobs refused in the last 15 minutes for being full. Clients that didn't try again have lost them | It's over 0 |
 | `generation` | The WAL's generation, which promoting a standby raises ([replication](ee/docs/replication.md), experimental). Left out without `-b`. Also `binlog-generation` in `stats`, `tuber_binlog_generation` in `/metrics` | Two servers both answer `primary` |
 
@@ -733,7 +733,7 @@ tuber server [OPTIONS]
 | `--wal-skip-corrupt` | `TUBER_WAL_SKIP_CORRUPT` | off | Start even when an older WAL or TOAST segment is damaged or a WAL segment can't be read, using what remains and keeping the segment as `<segment>.corrupt`, and the TOAST bodies of the jobs past the damage as `<segment>.corrupt.bodies`. Once those are written the damage is cut away, so a later start doesn't need this again; if they can't be written (a full disk, say), the server still refuses, leaving the segment whole. Without this the server refuses to start, since replaying past a lost delete brings its job back. See [WAL format: corruption handling](docs/wal-format.md#corruption-handling). |
 | `--migrate-wal` | `TUBER_MIGRATE_WAL` | off | Opt in to upgrading a WAL written by an older tuber on startup. Without it the server refuses to start on one, since older versions can't read the files this one writes. Needed once: later starts find a current segment and don't ask again. |
 | `-z`, `--max-job-size` | `TUBER_MAX_JOB_SIZE` | `1m` | Max size of a single job body. **Bodies pass through RAM in full on both `put` and `reserve`** — see [Sizing `--max-job-size`](#sizing---max-job-size) before raising it. Accepts suffixes: `k`, `m`, `g`, `t` (e.g. `64k`). |
-| `--max-jobs-size` | `TUBER_MAX_JOBS_SIZE` | `1g` | Max total in-memory footprint of jobs. With persistence enabled, bodies over 256 bytes live on disk and don't count — this caps smaller bodies, job *metadata* (~400 bytes a job, [more with tags](#sizing---max-jobs-size)) and `idp:` cooldowns, so 1 GiB is 0.8 to 2.7 million jobs. Without persistence, all bodies are in RAM and counted. PUT returns `OUT_OF_MEMORY` when exceeded; reserve/release/bury/kick/delete always succeed. A start that finds more than this on disk serves it, and refuses puts until there's room. Pass `0` for unlimited. Accepts suffixes: `k`, `m`, `g`, `t` (e.g. `2g`, `500M`). |
+| `--max-jobs-size` | `TUBER_MAX_JOBS_SIZE` | `1g` | Max total in-memory footprint of jobs. With persistence enabled, bodies over 256 bytes live on disk and don't count — this caps smaller bodies, job *metadata* (~400 bytes a job, [more with tags](#sizing---max-jobs-size)) and `idp:` cooldowns, so 1 GiB is 0.8 to 2.7 million jobs. Without persistence, all bodies are in RAM and counted. PUT returns `OUT_OF_MEMORY` when exceeded; reserve/release/bury/kick/delete always succeed. A start that finds more than this on disk serves it, and refuses puts until there's room. Pass `0` for unlimited; a container's memory limit [still counts](#in-a-container). Accepts suffixes: `k`, `m`, `g`, `t` (e.g. `2g`, `500M`). |
 | `--threads` | `TUBER_THREADS` | `1` | Threads that serve connections and run the queue. One costs the least CPU a job; more let a busy server use more cores. [When to add one](docs/statistics.md#threads) |
 | `-V` | `TUBER_VERBOSE` | warn | Verbosity (`-V` info, `-VV` debug) |
 | `--max-connections` | `TUBER_MAX_CONNECTIONS` | derived | Max concurrent client connections. Defaults to the fd soft limit (`ulimit -n`) minus the descriptors TOAST and the WAL currently hold, minus slack — so storage always keeps the descriptors it needs and the ceiling shrinks as the body store grows. Pass `0` for unlimited. See [Connection & file-descriptor lifecycle](docs/connection-lifecycle.md). |
@@ -907,9 +907,24 @@ that's full can't refuse that.
 
 The charge is what a job takes at worst, so tuber's jobs take no more than the
 limit, and up to a quarter less. It doesn't cover connections, the replies
-being written to them, or tubes (about 2.6 KB each). So in a container, set the
-limit to no more than about 80% of the container's memory, and less if workers
-reserve large bodies in batches.
+being written to them, or tubes (about 2.6 KB each).
+
+##### In a container
+
+Tuber reads its container's memory limit as it starts (the cgroup's, v1 or v2,
+so systemd's `MemoryMax=` too), and refuses puts with `OUT_OF_MEMORY` once 85%
+of it is full, whatever `--max-jobs-size` is. At least ten times a second it looks
+at what its whole process has allocated, connections and replies included, and it
+counts jobs at no less than they're charged. `mem-limit-bytes` in `stats` is the
+limit it found, or 0 if there's none, and then nothing changes. A limit changed
+while tuber runs counts from its next start.
+
+The other 15% is for what tuber doesn't refuse: reserves, their replies and
+state changes. Large bodies reserved in batches can take more than that, and the
+kernel then kills tuber. So still set `--max-jobs-size`, to no more than about
+80% of the container's memory, and less if workers reserve large bodies in
+batches. Tuber warns as it starts if it's more than the container has, as the
+default of 1 GiB may be.
 
 #### Sizing `--max-job-size`
 

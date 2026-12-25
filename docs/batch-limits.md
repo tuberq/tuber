@@ -34,7 +34,9 @@ With the default 1 MiB max job size (`--max-job-size`), worst case is
 | 10 000 | 10 GiB              | 20 GiB            |
 
 That is per batch in flight, and `--max-jobs-size` doesn't count it: the
-budget covers what jobs hold, not what a reply materialises.
+budget covers what jobs hold, not what a reply materialises. In a container with a
+memory limit, puts are refused while replies take it [near that](../README.md#in-a-container),
+but a reserve isn't.
 
 With persistence on, every body over `HEAP_INLINE_MAX` (256 bytes) lives in
 TOAST and is read back synchronously in the engine (`fetch_body`), so a

@@ -28,7 +28,7 @@ impl ServerState {
         line: Result<Box<Line>, Response>,
         body: Option<Vec<u8>>,
     ) -> Response {
-        let (limit, in_use) = (self.max_job_bytes, self.memory_in_use());
+        let room = self.memory_room();
         let Some(sync) = self
             .conns
             .get_mut(&conn_id)
@@ -36,7 +36,7 @@ impl ServerState {
         else {
             return Response::NotSyncing;
         };
-        match sync.stage(line, body, limit, in_use) {
+        match sync.stage(line, body, room) {
             Ok(cost) => {
                 self.staged_schedule_bytes += cost;
                 Response::Staged

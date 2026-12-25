@@ -14,7 +14,8 @@
 //!
 //! Not charged: connections, replies being written, a tube's own size (some
 //! 2.6 KB), and room a drained queue hasn't given back yet
-//! ([`crate::shrink`]).
+//! ([`crate::shrink`]). In a container with a memory limit,
+//! `server/backstop.rs` covers those.
 
 use std::collections::HashMap;
 use std::mem::size_of;

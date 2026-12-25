@@ -50,6 +50,7 @@ Returns server-wide statistics in YAML format.
 | `current-jobs-detached` | Reserved jobs held for a [session](protocol.md#session-idrn) with no connection, until its worker is back or their TTR runs out. Also in `current-jobs-reserved`. It jumps when a proxy or tuber restarts and falls as workers reconnect; jobs that stay in it are those of workers that died |
 | `current-jobs-size` | Memory that jobs, their keys and groups, and `idp:` cooldowns are charged against `--max-jobs-size`: [what each costs](../README.md#sizing---max-jobs-size) |
 | `max-jobs-size` | `--max-jobs-size`, or 0 for no limit |
+| `mem-limit-bytes` | The memory limit of tuber's container, or 0 if there's none. Puts are refused once 85% of it is full: [in a container](../README.md#in-a-container). Also `tuber_mem_limit_bytes`. After 0.39.0 |
 | `total-jobs` | Jobs put since the server started, and the jobs it replayed from the WAL at the start |
 | `total-jobs-created` | Jobs ever created: the newest job's id, as ids go up by one and aren't reused. With `-b` the WAL keeps it, so a restart doesn't reset it, and a crash that loses the last puts forgets them too (a start that cuts a damaged WAL segment can count a few that weren't, [why](wal-format.md#corruption-handling)); without `-b` it counts from the start. A duplicate `idp:` put, and a put refused before its job got an id (`DRAINING`, `OUT_OF_MEMORY`, `OUT_OF_STORAGE`, `BAD_FORMAT CYCLE`), adds none. A put whose body couldn't be stored, answered `INTERNAL_ERROR`, still uses one up. After 0.34.0 |
 
@@ -119,7 +120,7 @@ give the size of a batch: `cmd-put` counts single puts as well as batched ones.
 | `max-reserve-batch` | Most jobs one `reserve-batch` can ask for |
 | `max-delete-batch` | Most ids one `delete-batch` can name |
 | `max-list-jobs` | Most jobs one `list-jobs` can list |
-| `puts-refused-memory` | Cumulative jobs refused with `OUT_OF_MEMORY` for being over `--max-jobs-size`, schedules' included. A `put-batch` stops at its first. Alert on this and the next: clients that didn't try again have lost them |
+| `puts-refused-memory` | Cumulative jobs refused with `OUT_OF_MEMORY` for being over `--max-jobs-size`, or [near the container's memory limit](../README.md#in-a-container), schedules' included. A `put-batch` stops at its first. Alert on this and the next: clients that didn't try again have lost them |
 | `puts-refused-storage` | The same, with `OUT_OF_STORAGE`, for `--max-storage-bytes` |
 | `job-timeouts` | Cumulative TTR expirations |
 | `job-disconnects` | Cumulative jobs put back because the connection holding them closed (including `quit`), or, in a [session](protocol.md#session-idrn), because it closed and no other came back for them in time |
@@ -553,7 +554,7 @@ how the server is, and `/live` whether to restart it.
 |---|---|
 | `tuber_jobs_total` | Jobs put since the server started, and those it replayed (`total-jobs`) |
 | `tuber_jobs_created_total` | Jobs ever created (`total-jobs-created`); with `-b` a restart keeps the count |
-| `tuber_puts_refused_total{limit="..."}` | Jobs refused for being out of `memory` (`--max-jobs-size`) or `storage` (`--max-storage-bytes`). Alert when it rises |
+| `tuber_puts_refused_total{limit="..."}` | Jobs refused for being out of `memory` (`--max-jobs-size`, or the container's) or `storage` (`--max-storage-bytes`). Alert when it rises |
 | `tuber_job_timeouts_total` | Total TTR timeouts |
 | `tuber_job_disconnects_total` | Total jobs put back because the connection holding them closed |
 | `tuber_job_loss_buries_total` | Total jobs buried for being lost `--max-losses` times in a row |
