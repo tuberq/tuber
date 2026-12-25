@@ -1,5 +1,9 @@
 # Changes
 
+## Unreleased
+
+**Building tuber needs Rust 1.100**, where 1.94 was enough. The Docker image is built with it now, as the binaries on the releases page already were.
+
 ## v0.39.0
 
 **Upgrading from 0.38.0: if many delayed or buried jobs have a `con:` or `rate:` key each, compare `current-jobs-size` and `max-jobs-size` in `stats` first.** Those jobs count for more than they did (below), so a server near its limit refuses puts sooner. Nothing else needs changing. If you're trying out replication, upgrade both servers, and see that the standby's disk has room for the hourly check (below). The WAL and TOAST formats are the same, and going back to 0.38.0 loses nothing.

@@ -3,7 +3,7 @@ name = "tuber"
 version = "0.39.0"
 edition = "2024"
 # The Dockerfile's. Clippy suggests nothing newer, and CI builds with it.
-rust-version = "1.94"
+rust-version = "1.100"
 # ee/ is BUSL-1.1 (ee/LICENSE); everything else is MIT (LICENSE).
 license = "MIT AND BUSL-1.1"
 
