@@ -146,14 +146,32 @@ fn records(segment: &Path) -> (Vec<u64>, Option<u64>) {
     (records, unused)
 }
 
+/// Where the bodies of a TOAST segment end: at its end, or at the zeros a
+/// strict-mode server hadn't used when it was killed.
+fn bodies_end(segment: &[u8]) -> u64 {
+    let mut at = 16;
+    while let Some(header) = segment.get(at..at + 20)
+        && header.iter().any(|&b| b != 0)
+    {
+        at += 20 + u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
+    }
+    at as u64
+}
+
 /// Write the `mirror` file a standby holding all that's in `wal` would have.
 fn make_a_standbys(wal: &Path, whole: bool) {
-    // A primary sends only as far as its records go.
+    // A primary sends only as far as its records and its bodies go.
     let newest = Store::Wal.segments(wal).unwrap().pop().unwrap();
     let newest = Store::Wal.path(wal, newest);
     if let Some(at) = records(&newest).1 {
         let file = std::fs::File::options().write(true).open(&newest).unwrap();
         file.set_len(at).unwrap();
+    }
+    if let Some(newest) = Store::Toast.segments(wal).unwrap().pop() {
+        let newest = Store::Toast.path(wal, newest);
+        let end = bodies_end(&std::fs::read(&newest).unwrap());
+        let file = std::fs::File::options().write(true).open(&newest).unwrap();
+        file.set_len(end).unwrap();
     }
     let segments = |store: Store| {
         (store.segments(wal).unwrap().into_iter())

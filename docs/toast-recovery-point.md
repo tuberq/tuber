@@ -65,6 +65,11 @@ is opened. Then:
   damage anywhere in it is handled like damage in an older segment.
 - No mark (a WAL from before v9, or an empty one): the old rule, truncate.
 
+Since strict mode writes zeros ahead of the bodies, a crash can also leave a
+whole header with part of its body missing. So bodies after the mark have their
+CRCs checked at startup, and the segment is truncated at the first that fails
+(`docs/wal-format.md`, TOAST Crash Safety).
+
 A mark can lag safely. A stale one only widens the stretch treated as
 possibly torn; it can never call a torn byte durable. So marks need no
 fsync of their own, and losing the newest ones in a WAL torn tail is fine.

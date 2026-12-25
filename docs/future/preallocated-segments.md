@@ -1,8 +1,8 @@
 # Preallocated segments
 
-> **Status: the WAL's part is built (2026-12-23)**, and in 0.38.0. TOAST's
-> isn't. What was decided, and what changed in the building,
-> is at the end.
+> **Status: built.** The WAL's part (2026-12-23) is in 0.38.0, and TOAST's
+> (2026-12-25) after 0.39.0. What was decided, and what changed in the
+> building, is at the end.
 
 With `--sync-interval 0`, fill the WAL segment with zeros a little ahead of
 the records, and sync with `fdatasync`. A sync then costs about a third of
@@ -206,3 +206,41 @@ unreadable-record arm), `src/wal/scan.rs`, `src/cmd_wal.rs`,
   which is a bad header.
 - **Only a promotion or a clean stop has zeros to cut.** They never go past
   the segment's size, so size-based rotation has used them up.
+
+## TOAST, as built
+
+It works as the WAL's does, but for three things:
+
+- **The startup scan had to check bodies.** The WAL's replay checks every
+  record's CRC, so a hole stops it. TOAST's scan read only headers, and went by
+  the file's length to tell that a body was cut short. With zeros ahead the
+  length is there already, so a header could be whole and its body not, and a
+  job whose put was never answered came back with a body that couldn't be read.
+  The scan now checks bodies past the recovery point. With that check off, the
+  crash tests fail.
+- **The fsync writes the zeros, not the append.** By then it's known how much
+  there is to sync. Bodies can be far bigger than WAL records, and each byte
+  over zeros is written twice, so above 128 KiB a sync it goes without.
+- **The zeros aren't within a reserve**, as the WAL's are, so the files can go
+  1 MiB over `--max-storage-bytes`.
+
+Jobs a second with `--sync-interval 0`: 0.39.0, 0.39.0 again (what differs
+between those two is noise), and this. Medians of seven rounds, every case
+shuffled in each, the server on two cores and the clients on the other two of a
+4-vCPU cloud VM (ext4, Linux 6.18):
+
+| | 0.39.0 | 0.39.0 again | With zeros in TOAST |
+|---|---|---|---|
+| `put`, 1 producer, 1,000-byte bodies | 3,664 | 3,453 | 5,049 |
+| `put`, 1 producer, 16,000 bytes | 2,635 | 2,444 | 4,276 |
+| `put`, 1 producer, 100,000 bytes | 1,592 | 1,629 | 1,682 |
+| `put`, 1 producer, 500,000 bytes | 770 | 807 | 737 |
+| `put`, 8 producers, 1,000 bytes | 15,195 | 13,000 | 24,060 |
+| `put`, 64 producers, 1,000 bytes | 43,609 | 41,853 | 47,268 |
+| `put-batch` of 1,000, 1 producer, 1,000 bytes | 160,645 | 167,086 | 159,803 |
+| `put`, 1 producer, 64 bytes (no TOAST) | 9,189 | 10,108 | 9,371 |
+
+This isn't buildhost, and its disk syncs several times faster (it's mounted
+`nobarrier`), so compare the columns and not these with the table above. The
+first, second and fifth rows are gains: the ranges hardly overlap, or don't. The
+rest are within the noise.

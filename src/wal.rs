@@ -95,7 +95,7 @@ const RECORD_TYPE_SETTING: u8 = 0x08; // v10
 /// First version with tombstone and id-mark records.
 const WAL_VERSION_TOMBSTONES: u32 = 8;
 /// First version with TOAST marks and body CRCs.
-const WAL_VERSION_TOAST_MARKS: u32 = 9;
+pub(crate) const WAL_VERSION_TOAST_MARKS: u32 = 9;
 /// First version with schedule records.
 const WAL_VERSION_SCHEDULES: u32 = 9;
 /// First version with extension fields.
@@ -4204,7 +4204,8 @@ impl Wal {
         }
     }
 
-    /// Last-gasp sync on shutdown, which leaves no zeros past the records.
+    /// Last-gasp sync on shutdown, which leaves no zeros past the records, nor
+    /// past TOAST's bodies.
     /// The engine's shutdown path has nowhere to take a `Result`.
     pub fn flush_and_sync(&mut self) {
         let unused = self.unused_bytes() > 0;
@@ -4213,6 +4214,11 @@ impl Wal {
             _ => Ok(()),
         }) {
             tracing::warn!("WAL flush_and_sync: {}", e);
+        }
+        if let Some(bs) = &self.body_store
+            && let Err(e) = bs.cut_unused()
+        {
+            tracing::warn!("TOAST: cutting off unused zeros: {}", e);
         }
     }
 

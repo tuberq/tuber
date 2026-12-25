@@ -54,6 +54,12 @@ const SIZES: SegmentSizes = SegmentSizes {
     toast: 2048,
     // Not a multiple of a sector, and small enough to be passed often.
     wal_fill: 700,
+    // Under a segment and over most bodies, and `most` is less than a few of
+    // the bigger ones together, so that some fsyncs go without.
+    toast_fill: crate::body_store::Fill {
+        zeros: 900,
+        most: 1000,
+    },
 };
 
 /// What a restart should bring back, item by item.
@@ -723,22 +729,27 @@ fn recover(image: &Image, mode: Mode) -> Result<Recovered, Failure> {
     Ok(recovered)
 }
 
-/// A WAL segment that isn't the newest and ends in zeros. This version calls
-/// that damage and so does 0.36, which would refuse to start.
+/// A WAL or TOAST segment that isn't the newest of its kind and ends in zeros.
+/// This version calls that damage and so do older ones, which would refuse to
+/// start.
 fn older_segment_ending_in_zeros(dir: &Path) -> Option<String> {
-    let mut segments: Vec<PathBuf> = (fs::read_dir(dir).unwrap())
-        .map(|e| e.unwrap().path())
-        .filter(|p| {
-            p.extension()
-                .is_some_and(|n| n.to_str().unwrap().parse::<u64>().is_ok())
-        })
-        .collect();
-    segments.sort();
-    segments.pop();
-    segments
-        .into_iter()
-        .find(|p| crate::wal::unused_zeros(&fs::read(p).unwrap()).is_some())
-        .map(|p| p.display().to_string())
+    let older = |dir: &Path, unused: fn(&[u8]) -> Option<usize>| {
+        // TOAST's folder may not have survived.
+        let mut segments: Vec<PathBuf> = (fs::read_dir(dir).into_iter().flatten())
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.extension()
+                    .is_some_and(|n| n.to_str().unwrap().parse::<u64>().is_ok())
+            })
+            .collect();
+        segments.sort();
+        segments.pop();
+        (segments.into_iter())
+            .find(|p| unused(&fs::read(p).unwrap()).is_some())
+            .map(|p| p.display().to_string())
+    };
+    older(dir, crate::wal::unused_zeros)
+        .or_else(|| older(&dir.join("toast"), crate::body_store::unused_zeros))
 }
 
 pub(super) fn diff(a: &View, b: &View) -> String {
@@ -1132,4 +1143,51 @@ fn failing_toast_fsyncs_in_strict_mode_lose_no_answered_write() {
 #[test]
 fn failing_toast_fsyncs_in_relaxed_mode_lose_no_synced_write() {
     crash_test(Mode::RELAXED, Faults::Fsyncs);
+}
+
+/// Whether TOAST's newest segment in `dir` ends in unused zeros.
+fn toast_ends_in_zeros(dir: &Path) -> bool {
+    let toast = dir.join("toast");
+    let seq = *(crate::body_store::list_segment_seqs(&toast).unwrap())
+        .last()
+        .unwrap();
+    let bytes = fs::read(crate::body_store::segment_path(&toast, seq)).unwrap();
+    crate::body_store::unused_zeros(&bytes).is_some()
+}
+
+#[test]
+fn toast_has_zeros_ahead_in_strict_mode_until_a_clean_stop() {
+    for mode in [Mode::STRICT, Mode::RELAXED] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = open(dir.path(), mode).unwrap();
+        put_synced(&mut s);
+        assert_eq!(toast_ends_in_zeros(dir.path()), mode.strict, "{mode}");
+        s.wal.as_mut().unwrap().flush_and_sync();
+        assert!(!toast_ends_in_zeros(dir.path()), "{mode}");
+    }
+}
+
+#[test]
+fn a_first_body_with_a_hole_no_sync_covered_is_not_a_job() {
+    // The WAL's buffer can reach the file before the first sync, so before
+    // there's a recovery point, with a record naming a body only partly there.
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open(dir.path(), Mode::STRICT).unwrap();
+    let conn = register(&mut s, 1);
+    let put = protocol::parse_line(b"put 0 0 600 700").unwrap();
+    s.handle_command(conn, put, Some(vec![b'z'; 700]));
+    s.wal.as_mut().unwrap().maintain();
+    let image = tempfile::tempdir().unwrap();
+    fs::create_dir(image.path().join("toast")).unwrap();
+    for name in ["binlog.000001", "toast/body.000000"] {
+        fs::copy(dir.path().join(name), image.path().join(name)).unwrap();
+    }
+    let segment = image.path().join("toast/body.000000");
+    let mut bytes = fs::read(&segment).unwrap();
+    bytes[512..700].fill(0);
+    fs::write(&segment, bytes).unwrap();
+
+    let s = open(image.path(), Mode::STRICT).unwrap();
+    assert!(s.jobs.is_empty());
+    assert_eq!(s.stats.recovered_missing_bodies, 0);
 }
