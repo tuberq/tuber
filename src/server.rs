@@ -4356,7 +4356,7 @@ impl ServerState {
             toast_bodies_dropped_corrupted,
         ) = match &self.body_store {
             Some(bs) => (
-                bs.total_bytes(),
+                bs.total_bytes() + bs.unused_bytes(),
                 bs.live_bytes(),
                 bs.segment_count() as u64,
                 bs.compactions_total(),
@@ -5448,6 +5448,8 @@ struct SegmentSizes {
     toast: u64,
     /// [`crate::wal::WalConfig::fill`].
     wal_fill: usize,
+    /// Strict mode's zeros ahead of the bodies in TOAST.
+    toast_fill: crate::body_store::Fill,
 }
 
 impl Default for SegmentSizes {
@@ -5456,6 +5458,7 @@ impl Default for SegmentSizes {
             wal: crate::wal::DEFAULT_MAX_FILE_SIZE,
             toast: crate::body_store::DEFAULT_SEGMENT_SIZE,
             wal_fill: crate::wal::DEFAULT_FILL,
+            toast_fill: crate::body_store::DEFAULT_FILL,
         }
     }
 }
@@ -5705,13 +5708,27 @@ fn build_state(cfg: StateConfig<'_>) -> io::Result<ServerState> {
         // point the new WAL segment opens with, superseding the old mark.
         let toast_dir = dir.join("toast");
         tracing::info!("TOAST: scanning body store at {:?}", toast_dir);
-        let body_store = Arc::new(BodyStore::open_with_progress(
+        //
+        // A WAL that would have a mark had TOAST ever been fsynced, and has
+        // none, says that too: nothing in TOAST is known to be on disk.
+        let mut recovery_point = wal.read_toast_mark();
+        if recovery_point.is_none()
+            && let Some(versions) = wal.format_versions()?
+            && versions.min() >= crate::wal::WAL_VERSION_TOAST_MARKS
+        {
+            recovery_point = Some(crate::body_store::DurablePoint::START);
+        }
+        let mut body_store = BodyStore::open_with_progress(
             &toast_dir,
             segment_sizes.toast,
             wal_skip_corrupt,
-            wal.read_toast_mark(),
+            recovery_point,
             &progress,
-        )?);
+        )?;
+        if sync_interval.is_zero() {
+            body_store = body_store.with_fill(segment_sizes.toast_fill);
+        }
+        let body_store = Arc::new(body_store);
         wal.set_toast_mark(body_store.synced_point());
         // Before replay, which checks the newest segment's jobs have their
         // bodies, and so that every WAL fsync from here is preceded by a

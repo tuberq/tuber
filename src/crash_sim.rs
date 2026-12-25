@@ -13,8 +13,8 @@
 //!   written after it: the kernel writes pages back in any order, so the tail
 //!   can end anywhere, mid-record included. A file cut short since its last
 //!   fsync may still have its old bytes.
-//! - A WAL segment's records can go over zeros written ahead of them, in
-//!   bytes the file already had. Each 512-byte sector of those is, by itself,
+//! - A WAL or TOAST segment's records can go over zeros written ahead of
+//!   them, in bytes the file already had. Each 512-byte sector of those is, by itself,
 //!   as it was at the last fsync or as it is now, so a good record can follow
 //!   a hole ([`overwritten`]).
 //! - A file or directory created since its directory's last fsync may be
@@ -24,7 +24,7 @@
 //!
 //! Not modelled: a tail of garbage, pages of one file written back out of
 //! order past what an fsync made durable (every cut there is a prefix, or in
-//! the WAL one with zeros after it), and a rename seen half done (its two names
+//! a segment one with zeros after it), and a rename seen half done (its two names
 //! are taken as independent entries).
 //!
 //! A hook costs other tests one thread-local lookup.
@@ -623,11 +623,11 @@ fn contents(path: &Path, durable: &Bytes, now: &Bytes) -> Vec<Left> {
     }
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let mut from = shared;
-    if is_segment(name, "binlog.") {
+    if is_segment(name, "binlog.") || is_segment(name, "body.") {
         // What the file already had can't be missing, only old.
         from = shared.max(durable.len().min(now.len()));
         out.extend(
-            overwritten(durable, now, shared)
+            overwritten(name, durable, now, shared)
                 .into_iter()
                 .map(|b| Left::File(b.into())),
         );
@@ -641,7 +641,7 @@ fn contents(path: &Path, durable: &Bytes, now: &Bytes) -> Vec<Left> {
 /// What a disk writes whole or not at all.
 const SECTOR: usize = 512;
 
-/// What a crash could leave of a WAL segment whose bytes from `shared` on
+/// What a crash could leave of a WAL or TOAST segment whose bytes from `shared` on
 /// were written over since its last fsync: with the old bytes past each point
 /// a prefix could end, with one sector lost and the rest there, and with
 /// sectors lost at random. Each at the length it was and, if it's been cut
@@ -650,12 +650,17 @@ const SECTOR: usize = 512;
 /// The bytes written over are those it had at its last fsync, or if it ends
 /// in unused zeros now, those too: they reached the file before the records
 /// that went over them, and may have reached the disk without them.
-fn overwritten(durable: &[u8], now: &[u8], shared: usize) -> Vec<Vec<u8>> {
+fn overwritten(name: &str, durable: &[u8], now: &[u8], shared: usize) -> Vec<Vec<u8>> {
     let mut bases = Vec::new();
     if shared < durable.len() {
         bases.push(durable.to_vec());
     }
-    if now.len() > durable.len() && crate::wal::unused_zeros(now).is_some() {
+    let zeros = if is_segment(name, "body.") {
+        crate::body_store::unused_zeros(now)
+    } else {
+        crate::wal::unused_zeros(now)
+    };
+    if now.len() > durable.len() && zeros.is_some() {
         let mut filled = durable.to_vec();
         filled.resize(now.len(), 0);
         bases.push(filled);
@@ -671,7 +676,7 @@ fn overwritten(durable: &[u8], now: &[u8], shared: usize) -> Vec<Vec<u8>> {
             }
             bytes
         };
-        let mut mixes: Vec<Vec<u8>> = cut_points("binlog.1", now, shared)
+        let mut mixes: Vec<Vec<u8>> = cut_points(name, now, shared)
             .into_iter()
             .map(|cut| mix(&|at| at < cut))
             .collect();
@@ -758,6 +763,9 @@ fn toast_record_starts(bytes: &[u8]) -> Vec<usize> {
         let Some(header) = bytes.get(offset..offset + BODY_HEADER_SIZE) else {
             break;
         };
+        if crate::wal::all_zeros(header) {
+            break; // Not used yet.
+        }
         let len = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
         offset += BODY_HEADER_SIZE + len;
     }

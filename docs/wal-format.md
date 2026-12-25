@@ -933,8 +933,9 @@ cap entirely so an operator can always drain a wedged queue.
 
 The WAL reserve guarantees there's always room to journal the deletes
 that would free TOAST space — without it, a TOAST-full state would
-deadlock. It also covers the zeros a strict-mode server writes ahead, which
-are within that segment, so they aren't counted.
+deadlock. It also covers the zeros a strict-mode server writes ahead in the
+WAL, which are within that segment, so they aren't counted. Nor are TOAST's,
+so in strict mode the files can take up to 1 MiB more than the budget says.
 
 ### Directory Locking
 
@@ -983,7 +984,8 @@ and writes v10 after them. 0.36 writes v11 only with `--wal-format 11`.
 
 0.37 and earlier take the zeros a killed strict-mode server leaves for a torn
 record: they start with every job, but log an ERROR and keep a `.corrupt`
-copy. After a clean stop there are none.
+copy. After a clean stop there are none. 0.39 and earlier cut TOAST's off
+with a WARN, as a torn tail.
 
 ---
 
@@ -1063,6 +1065,26 @@ loudly rather than silently propagating. The header CRC is verified by
 the startup scan, so a damaged id or length is caught there instead of
 being misread (see Crash Safety).
 
+## Zeros ahead of the bodies
+
+With `--sync-interval 0`, the newest segment is filled with zeros ahead of its
+bodies, 1 MiB at a time and up to the segment's size, for the reason the WAL is
+([Zeros ahead of the records](#zeros-ahead-of-the-records)). A header of zeros
+fails its `header_crc32`, so they can't be read as bodies.
+
+- **An fsync writes them, for the fsyncs after it**, when the bodies have used
+  up the last ones. It has a file that has grown to sync anyway. So a segment
+  has none until its first fsync, by when its header is durable.
+- **Not if it has more than 128 KiB of bodies to sync.** What goes over zeros
+  is written twice, and past about that size it's no faster than growing the
+  file. That covers large bodies, large batches, and compaction's copies.
+- **Only the newest segment can end in them, and only until a clean stop.** A
+  rotation and a clean stop cut the segment to its bodies and fsync it, before
+  the next segment is created.
+- **If they can't be written** (a full disk), what was is cut off again, and
+  the segment grows with its bodies.
+- **A standby is never sent them**, as a manifest's lengths count bodies.
+
 ## In-RAM Index
 
 The store maintains:
@@ -1080,7 +1102,7 @@ HashMap<BodyId, BodyLocation { seq, offset, len }>
 The index is reconstructed on startup by `BodyStore::open`: each segment
 is opened, its file header is validated, and its body record headers are
 walked sequentially. Body bytes are skipped during scan; only header
-bytes are read.
+bytes are read, except past the recovery point (see Crash Safety).
 
 ## Compaction
 
@@ -1126,6 +1148,18 @@ synchronisation point.
   since deleted). There, `BodyStore::open` stops at the first partial
   record, failed header CRC or length running past the end of the file,
   and truncates the segment at it. The next write resumes at that point.
+
+  It reads each body there too, and checks its CRC. Where bodies went over
+  zeros, the disk can have written a body's header and not all of the
+  body, or a later body and not an earlier one. The segment is cut at the
+  first that fails. A WAL from before v9 can't say where the recovery
+  point is, so with one no body is checked. A v9 WAL with no mark says
+  that nothing in TOAST was ever synced, and all of the segment is.
+
+  If nothing but zeros is left there, that's space a strict-mode server
+  hadn't used. It's cut off with an INFO, and `tuber check` doesn't list
+  it. If it can't be, the start fails, since zeros in an older segment
+  are damage.
 
   The newest segment is not just recent writes: compaction appends the
   live bodies of older segments to it, then unlinks them. Without the

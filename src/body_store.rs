@@ -62,6 +62,12 @@ pub const DEFAULT_SEGMENT_SIZE: u64 = 64 * 1024 * 1024;
 /// stays in check.
 pub const COMPACTION_LIVE_RATIO_THRESHOLD: f64 = 0.5;
 
+/// How much is written ahead of the bodies in strict mode ([`Fill`]).
+pub const DEFAULT_FILL: Fill = Fill {
+    zeros: 1024 * 1024,
+    most: 128 * 1024,
+};
+
 // --- Errors ---
 
 #[derive(Debug)]
@@ -154,14 +160,101 @@ pub struct DurablePoint {
     pub offset: u64,
 }
 
+impl DurablePoint {
+    /// Before the first segment: nothing is known durable.
+    pub const START: DurablePoint = DurablePoint { seq: 0, offset: 0 };
+}
+
+/// Zeros written ahead of the bodies in the current segment, for strict mode:
+/// an fsync of blocks the file already has needn't wait for the filesystem's
+/// journal (`docs/future/preallocated-segments.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fill {
+    /// How many at a time. 0 for none.
+    pub zeros: u64,
+    /// The most bytes an fsync can have to write and still be followed by
+    /// zeros for the next. Every byte that goes over zeros is written twice,
+    /// so past some size growing the file costs less.
+    pub most: u64,
+}
+
+impl Fill {
+    pub const NONE: Fill = Fill { zeros: 0, most: 0 };
+}
+
 struct Segment {
     file: Arc<File>,
     /// Total bytes used in the file (including file header and all body
     /// headers). Equal to the next-write offset for the current segment.
     total_bytes: u64,
+    /// Where the zeros written ahead of its bodies end ([`Segment::fill`]).
+    /// It has none if this isn't past `total_bytes`.
+    filled: u64,
+    /// Zeros couldn't be written (a full disk): not to try again until the
+    /// bodies get this far.
+    no_fill_before: u64,
     /// Bytes still referenced by live `BodyId`s. Counts body bytes only,
     /// not headers — drives the eventual compaction trigger.
     live_bytes: u64,
+}
+
+impl Segment {
+    /// How many bytes of the file hold no body yet.
+    fn unused(&self) -> u64 {
+        self.filled.saturating_sub(self.total_bytes)
+    }
+
+    /// Write `zeros` zeros after the bodies, up to `max`, the segment's size,
+    /// if there are none left from last time. The next fsync covers them, and
+    /// is one the journal has to be waited for anyway, as the file has grown.
+    ///
+    /// Zeros that can't be written are gone without: the file then grows with
+    /// its bodies. `fails` is for tests ([`Inner::failing_write`]).
+    fn fill(&mut self, zeros: u64, max: u64, path: &Path, fails: Option<usize>) {
+        let from = self.total_bytes;
+        let to = (from + zeros).min(max);
+        if self.unused() > 0 || from < self.no_fill_before || from >= to {
+            return;
+        }
+        let written = match fails {
+            Some(cut) => {
+                write_zeros(&self.file, from, from + cut as u64).and(Err(injected()))
+            }
+            None => write_zeros(&self.file, from, to),
+        };
+        self.filled = to;
+        if let Err(e) = written {
+            tracing::warn!("TOAST: couldn't write zeros ahead in {path:?}: {e}");
+            self.no_fill_before = to;
+            // Give back what they took of a full disk. If that fails too,
+            // they're cut off with the rest.
+            if self.file.set_len(from).is_ok() {
+                self.filled = from;
+            }
+        }
+    }
+
+    /// Cut the file to its bodies, dropping unused zeros and whatever a write
+    /// that failed left. For the caller to fsync.
+    fn cut_to_bodies(&mut self, _path: &Path) -> io::Result<()> {
+        #[cfg(test)]
+        crate::crash_sim::before("cut", _path);
+        self.file.set_len(self.total_bytes)?;
+        self.filled = self.total_bytes;
+        Ok(())
+    }
+}
+
+/// Write zeros over bytes `from` to `to` of `file`.
+fn write_zeros(file: &File, from: u64, to: u64) -> io::Result<()> {
+    static ZEROS: [u8; 64 * 1024] = [0; 64 * 1024];
+    let mut at = from;
+    while at < to {
+        let n = (ZEROS.len() as u64).min(to - at);
+        file.write_all_at(&ZEROS[..n as usize], at)?;
+        at += n;
+    }
+    Ok(())
 }
 
 struct Inner {
@@ -260,6 +353,8 @@ pub struct BodyStore {
     /// What opening did to segments beyond reading them.
     startup_changes: Vec<StartupChange>,
     segment_size: u64,
+    /// [`Fill::NONE`] unless [`BodyStore::with_fill`] says otherwise.
+    fill: Fill,
     next_body_id: AtomicU64,
     /// Sum of `Segment.total_bytes` across all segments. Mirrors per-segment
     /// state but is read lock-free from the put hot path's storage-budget
@@ -433,7 +528,8 @@ impl BodyStore {
                 _ => Some(0),
             };
             let mut file = OpenOptions::new().read(true).write(true).open(&path)?;
-            let scan = scan_segment(&mut file, &path, torn_from)?;
+            let check_from = recovery_point.and(torn_from);
+            let scan = scan_segment(&mut file, &path, torn_from, check_from)?;
             if let Some((found, action)) = &scan.repaired {
                 startup_changes.push(StartupChange {
                     path: path.clone(),
@@ -584,7 +680,13 @@ impl BodyStore {
             live_bytes_acc += live_bytes;
             segments.insert(
                 *seq,
-                Segment { file: Arc::new(file), total_bytes: scan.consumed, live_bytes },
+                Segment {
+                    file: Arc::new(file),
+                    total_bytes: scan.consumed,
+                    filled: 0,
+                    no_fill_before: 0,
+                    live_bytes,
+                },
             );
 
             let segments_done = idx + 1;
@@ -624,6 +726,7 @@ impl BodyStore {
             dir: dir.to_path_buf(),
             startup_changes,
             segment_size,
+            fill: Fill::NONE,
             next_body_id: AtomicU64::new(max_body_id),
             total_bytes: AtomicU64::new(total_bytes_acc),
             live_bytes: AtomicU64::new(live_bytes_acc),
@@ -647,6 +750,14 @@ impl BodyStore {
         // limit before serving a single request.
         warn_if_fd_pressure(segment_count, &store.fd_warning_emitted);
         Ok(store)
+    }
+
+    /// Write zeros ahead of the bodies as `fill` says, which a strict-mode
+    /// server wants, as it fsyncs for every few puts. With few fsyncs there's
+    /// little to save.
+    pub fn with_fill(mut self, fill: Fill) -> Self {
+        self.fill = fill;
+        self
     }
 
     /// Append `bytes` to the current segment (rotating first if it would
@@ -729,7 +840,9 @@ impl BodyStore {
             // shorter, the rest would stay, and a start finds it as damage
             // once the segment is sealed. Rotation cuts it too, should this
             // fail.
-            let _ = seg.file.set_len(header_offset);
+            if seg.file.set_len(header_offset).is_ok() {
+                seg.filled = header_offset;
+            }
             return Err(e.into());
         }
 
@@ -879,6 +992,10 @@ impl BodyStore {
     /// `fsync` the current segment file. Sealed segments are synced before
     /// rotation, so they don't need re-syncing here. Returns the point now
     /// known durable ([`BodyStore::synced_point`]), for the WAL to record.
+    ///
+    /// With a [`Fill`], zeros go in here for the fsyncs after this one, and
+    /// not as a body is appended: how much there was to fsync says whether
+    /// they'd be worth it. So a segment has none until a first fsync of it.
     pub fn fsync(&self) -> Result<Option<DurablePoint>, BodyStoreError> {
         // Take the point before the fsync: bytes appended after it may or
         // may not make this one, so only what was written before counts.
@@ -903,6 +1020,17 @@ impl BodyStore {
                 return Ok(inner.synced);
             }
             let file = Arc::clone(&seg.file);
+            let synced = match inner.synced {
+                Some(p) if p.seq == seq => p.offset,
+                _ => FILE_HEADER_SIZE as u64,
+            };
+            let full = seg.total_bytes >= seg.filled;
+            if self.fill.zeros > 0 && full && point.offset - synced <= self.fill.most {
+                let fails = inner.failing_write(self.fill.zeros as usize);
+                let path = segment_path(&self.dir, seq);
+                let seg = inner.segments.get_mut(&seq).expect("current segment present");
+                seg.fill(self.fill.zeros, self.segment_size, &path, fails);
+            }
             if inner.fails(Op::Fsync) {
                 inner.fail(&injected());
                 return Err(injected().into());
@@ -916,6 +1044,36 @@ impl BodyStore {
         let mut inner = self.inner.lock().unwrap();
         inner.synced = inner.synced.max(Some(point));
         Ok(inner.synced)
+    }
+
+    /// Cut the unused zeros off the current segment and fsync it, at a clean
+    /// stop. A rotation cuts them itself.
+    pub fn cut_unused(&self) -> Result<(), BodyStoreError> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.failed {
+            return Err(stopped());
+        }
+        let Some(seq) = inner.current_seq else {
+            return Ok(());
+        };
+        let seg = inner.segments.get_mut(&seq).expect("current segment present");
+        if seg.unused() == 0 {
+            return Ok(());
+        }
+        let path = segment_path(&self.dir, seq);
+        seg.cut_to_bodies(&path)?;
+        let file = Arc::clone(&seg.file);
+        inner.sync(|| fsync_file(&path, || file.sync_all()))?;
+        Ok(())
+    }
+
+    /// Bytes on disk that hold no body yet: the zeros written ahead in the
+    /// current segment ([`Fill`]). Not in [`BodyStore::total_bytes`].
+    pub fn unused_bytes(&self) -> u64 {
+        let inner = self.inner.lock().unwrap();
+        (inner.current_seq)
+            .and_then(|seq| inner.segments.get(&seq))
+            .map_or(0, Segment::unused)
     }
 
     /// Test-only: make TOAST's I/O fail as `faults` says, from now on.
@@ -1461,17 +1619,14 @@ impl Inner {
         // Seal the previous segment durably before flipping current_seq —
         // otherwise its tail bytes may not survive a crash.
         if let Some(prev_seq) = self.current_seq
-            && self.segments.contains_key(&prev_seq)
+            && let Some(prev) = self.segments.get_mut(&prev_seq)
         {
             let path = segment_path(dir, prev_seq);
-            let prev = &self.segments[&prev_seq];
-            // A write that failed may have left part of a record past the
-            // segment's end. Sealed, a start would find it as damage.
-            #[cfg(test)]
-            crate::crash_sim::before("cut", &path);
-            prev.file.set_len(prev.total_bytes)?;
+            // It may end in zeros no body used, or in part of a record whose
+            // write failed. Sealed, a start would find either as damage.
+            prev.cut_to_bodies(&path)?;
             let file = Arc::clone(&prev.file);
-            self.sync(|| fsync_file(&path, || file.sync_data()))?;
+            self.sync(|| fsync_file(&path, || file.sync_all()))?;
             // Sealed: nothing more goes in it, even if the rest of this
             // fails. A start takes every segment but the newest as fsynced,
             // so writing on in it while a newer file is there would have its
@@ -1509,6 +1664,8 @@ impl Inner {
             Segment {
                 file: Arc::new(file),
                 total_bytes: FILE_HEADER_SIZE as u64,
+                filled: 0,
+                no_fill_before: 0,
                 live_bytes: 0,
             },
         );
@@ -1735,7 +1892,7 @@ pub(crate) fn damage_in(path: &Path) -> Result<Option<String>, BodyStoreError> {
     refuse_newer(path)?;
     let mut file = File::open(path)?;
     let _ = crate::page_cache::forget(&file);
-    let scan = scan_segment(&mut file, path, None)?;
+    let scan = scan_segment(&mut file, path, None, None)?;
     Ok(scan.damage.map(|damage| damage.what))
 }
 
@@ -1824,10 +1981,16 @@ fn short_segment_error(path: &Path, len: u64, recovery_point: u64) -> BodyStoreE
 /// the WAL's recovery point (0 without one). Damage from there on is a
 /// write cut short and is truncated here. Damage anywhere else is reported
 /// in `damage`, with the file left untouched.
+///
+/// `check_from` is where bodies are read and their CRCs checked from: the
+/// same, but nowhere if the WAL can't say (one from before v9), as then all
+/// of the newest segment might have been fsynced, and cutting it at a body
+/// that has gone bad since would take the good ones after it.
 fn scan_segment(
     file: &mut File,
     path: &Path,
     torn_from: Option<u64>,
+    check_from: Option<u64>,
 ) -> Result<SegmentScan, BodyStoreError> {
     file.seek(SeekFrom::Start(0))?;
     let file_len = file.metadata()?.len();
@@ -1892,6 +2055,7 @@ fn scan_segment(
     let mut offset = FILE_HEADER_SIZE as u64;
     let mut damage = None;
     let mut repaired = None;
+    let mut body = Vec::new();
 
     while offset < file_len {
         if offset + BODY_HEADER_SIZE as u64 > file_len {
@@ -1908,19 +2072,46 @@ fn scan_segment(
         let body_offset = offset + BODY_HEADER_SIZE as u64;
         let next_offset = body_offset + len as u64;
         if next_offset > file_len {
-            // (CRC verification of the body happens at read time, not scan
-            // time, so we don't read body bytes here.)
             damage = Some(format!(
                 "has a body at offset {offset} running {} bytes past the end of the file",
                 next_offset - file_len
             ));
             break;
         }
+        // A body's CRC is checked when it's read, not here, as reading every
+        // body would make a start slow. But past the recovery point no fsync
+        // is known to have covered it, and if it went over zeros the file
+        // already had, a crash can have kept its header and lost some of it.
+        if check_from.is_some_and(|c| offset >= c) {
+            body.resize(len as usize, 0);
+            file.read_exact_at(&mut body, body_offset)?;
+            if crc32fast::hash(&body) != crc {
+                damage = Some(format!(
+                    "has a body at offset {offset}, past the TOAST recovery point, that fails \
+                     its CRC"
+                ));
+                break;
+            }
+        }
         entries.push(ScanEntry { body_id, body_offset, len, crc });
         offset = next_offset;
     }
 
-    if damage.is_some() && tearable(offset) {
+    if damage.is_some() && tearable(offset) && all_zeros_from(file, offset)? {
+        // What a strict-mode server hadn't used when it was killed ([`Fill`]).
+        // A header of zeros fails its CRC, so they can't be bodies. They have
+        // to be cut, or the start fails: the segment may stop being the
+        // newest, and in an older one they're damage.
+        tracing::info!(
+            "TOAST: {path:?} ends in {} it hadn't used when its server stopped; cutting them off",
+            format_bytes(file_len - offset),
+        );
+        #[cfg(test)]
+        crate::crash_sim::before("cut", path);
+        file.set_len(offset)?;
+        fsync_file(path, || file.sync_all())?;
+        damage = None;
+    } else if damage.is_some() && tearable(offset) {
         // A torn tail: a partial record after the last complete one. Drop
         // it now. If left in place, a later append writes at `offset` but the
         // older stray bytes beyond the new record survive, where a subsequent
@@ -1959,12 +2150,231 @@ fn scan_segment(
     })
 }
 
+/// Whether `file` holds nothing but zeros from `offset` on.
+fn all_zeros_from(file: &File, offset: u64) -> io::Result<bool> {
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut at = offset;
+    loop {
+        match file.read_at(&mut buf, at)? {
+            0 => return Ok(true),
+            n if !crate::wal::all_zeros(&buf[..n]) => return Ok(false),
+            n => at += n as u64,
+        }
+    }
+}
+
+/// Where the unused zeros at the end of the segment `data` start, if it ends
+/// in some, for the crash tests.
+#[cfg(test)]
+pub(crate) fn unused_zeros(data: &[u8]) -> Option<usize> {
+    let mut at = FILE_HEADER_SIZE;
+    while let Some(h) = data.get(at..at + BODY_HEADER_SIZE) {
+        let h: &[u8; BODY_HEADER_SIZE] = h.try_into().unwrap();
+        let next = at + BODY_HEADER_SIZE + decode_body_header(h).1 as usize;
+        if !body_header_crc_ok(h) || next > data.len() {
+            break;
+        }
+        at = next;
+    }
+    let rest = data.get(at..)?;
+    (!rest.is_empty() && crate::wal::all_zeros(rest)).then_some(at)
+}
+
 // --- Tests ---
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    const FILL: Fill = Fill {
+        zeros: 4096,
+        most: 1024,
+    };
+
+    fn strict(dir: &Path, segment_size: u64) -> BodyStore {
+        BodyStore::open(dir, segment_size).unwrap().with_fill(FILL)
+    }
+
+    fn file_len(dir: &Path, seq: u64) -> u64 {
+        fs::metadata(segment_path(dir, seq)).unwrap().len()
+    }
+
+    #[test]
+    fn an_fsync_writes_zeros_ahead_and_the_bodies_go_over_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let bs = strict(dir.path(), 1024 * 1024);
+        let mut ids = vec![bs.write_body(&[1; 500]).unwrap()];
+        assert_eq!(bs.unused_bytes(), 0, "none before the first fsync");
+        let point = bs.fsync().unwrap().unwrap();
+        assert_eq!(point.offset, bs.total_bytes(), "zeros aren't bodies");
+        assert_eq!(bs.unused_bytes(), FILL.zeros);
+        let len = file_len(dir.path(), 0);
+        assert_eq!(len, bs.total_bytes() + FILL.zeros);
+        for n in 2..9 {
+            ids.push(bs.write_body(&[n; 500]).unwrap());
+            bs.fsync().unwrap();
+            assert_eq!(file_len(dir.path(), 0), len, "body {n} grew the file");
+        }
+        // The next goes past them, and its fsync writes more.
+        ids.push(bs.write_body(&[9; 500]).unwrap());
+        bs.fsync().unwrap();
+        assert_eq!(bs.unused_bytes(), FILL.zeros);
+        assert_eq!(bs.durable_segments()[0].len, bs.total_bytes());
+        for (i, &id) in ids.iter().enumerate() {
+            assert_eq!(bs.read_body(id).unwrap(), [i as u8 + 1; 500]);
+        }
+    }
+
+    #[test]
+    fn an_fsync_with_a_lot_to_write_adds_no_zeros() {
+        let dir = tempfile::tempdir().unwrap();
+        let bs = strict(dir.path(), 1024 * 1024);
+        bs.write_body(&[1; 2000]).unwrap();
+        bs.fsync().unwrap();
+        assert_eq!(bs.unused_bytes(), 0);
+        for _ in 0..4 {
+            bs.write_body(&[1; 500]).unwrap();
+        }
+        bs.fsync().unwrap();
+        assert_eq!(bs.unused_bytes(), 0, "four bodies, more than `most` together");
+    }
+
+    #[test]
+    fn a_store_with_no_fill_adds_no_zeros() {
+        let dir = tempfile::tempdir().unwrap();
+        let bs = open(dir.path());
+        bs.write_body(&[1; 500]).unwrap();
+        bs.fsync().unwrap();
+        assert_eq!(bs.unused_bytes(), 0);
+        assert_eq!(file_len(dir.path(), 0), bs.total_bytes());
+    }
+
+    #[test]
+    fn a_kill_leaves_zeros_and_a_start_cuts_them_quietly() {
+        let dir = tempfile::tempdir().unwrap();
+        let bs = strict(dir.path(), 1024 * 1024);
+        // One that ends in zeros itself keeps them.
+        let id = bs.write_body(&[0; 500]).unwrap();
+        let point = bs.fsync().unwrap();
+        let used = bs.total_bytes();
+        drop(bs);
+        assert!(file_len(dir.path(), 0) > used);
+        let bs =
+            BodyStore::open_with_recovery_point(dir.path(), 1024 * 1024, false, point).unwrap();
+        assert!(bs.startup_changes().is_empty(), "{:?}", bs.startup_changes());
+        assert_eq!(file_len(dir.path(), 0), used);
+        assert_eq!(bs.synced_point(), point);
+        assert_eq!(bs.read_body(id).unwrap(), [0; 500]);
+    }
+
+    #[test]
+    fn a_rotation_and_a_clean_stop_leave_no_zeros() {
+        let dir = tempfile::tempdir().unwrap();
+        let bs = strict(dir.path(), 4096);
+        while bs.segment_count() < 3 {
+            bs.write_body(&[1; 500]).unwrap();
+            bs.fsync().unwrap();
+        }
+        assert!(bs.unused_bytes() > 0);
+        assert!(file_len(dir.path(), 2) <= 4096, "zeros past a segment's size");
+        bs.cut_unused().unwrap();
+        assert_eq!(bs.unused_bytes(), 0);
+        let lens: u64 = (0..3).map(|seq| file_len(dir.path(), seq)).sum();
+        assert_eq!(lens, bs.total_bytes());
+        // And it goes on from there, should anything more be written.
+        let id = bs.write_body(&[7; 500]).unwrap();
+        bs.fsync().unwrap();
+        assert_eq!(bs.read_body(id).unwrap(), [7; 500]);
+    }
+
+    #[test]
+    fn zeros_at_the_end_of_an_older_segment_are_damage() {
+        let dir = tempfile::tempdir().unwrap();
+        let bs = strict(dir.path(), 1024);
+        while bs.segment_count() < 2 {
+            bs.write_body(&[1; 500]).unwrap();
+        }
+        drop(bs);
+        let f = OpenOptions::new().write(true).open(segment_path(dir.path(), 0)).unwrap();
+        f.set_len(f.metadata().unwrap().len() + 100).unwrap();
+        let err = BodyStore::open(dir.path(), 1024).err().expect("refused");
+        assert!(matches!(err, BodyStoreError::Damaged(_)), "{err}");
+    }
+
+    /// Three 500-byte bodies, the first fsynced, with some bytes of the second
+    /// zeros still, as a power cut can leave them.
+    fn with_a_hole(dir: &Path) -> (Option<DurablePoint>, [BodyId; 3]) {
+        let bs = strict(dir, 1024 * 1024);
+        let a = bs.write_body(&[1; 500]).unwrap();
+        let point = bs.fsync().unwrap();
+        let b = bs.write_body(&[2; 500]).unwrap();
+        let c = bs.write_body(&[3; 500]).unwrap();
+        let at = point.unwrap().offset + BODY_HEADER_SIZE as u64 + 200;
+        let f = OpenOptions::new().write(true).open(segment_path(dir, 0)).unwrap();
+        f.write_all_at(&[0; 100], at).unwrap();
+        (point, [a, b, c])
+    }
+
+    #[test]
+    fn a_body_a_crash_left_a_hole_in_is_cut_past_the_recovery_point() {
+        let dir = tempfile::tempdir().unwrap();
+        let (point, [a, b, c]) = with_a_hole(dir.path());
+        let bs =
+            BodyStore::open_with_recovery_point(dir.path(), 1024 * 1024, false, point).unwrap();
+        assert_eq!(bs.read_body(a).unwrap(), [1; 500]);
+        assert!(!bs.contains_body(b) && !bs.contains_body(c));
+        assert_eq!(file_len(dir.path(), 0), point.unwrap().offset);
+        assert!(matches!(
+            bs.startup_changes(),
+            [StartupChange { lost: false, action: ChangeAction::Cut { .. }, .. }]
+        ));
+    }
+
+    #[test]
+    fn a_bad_body_no_crash_explains_does_not_take_the_ones_after_it() {
+        // Fsynced, or for all the WAL says it was: it's refused when it's
+        // read, as ever.
+        for know in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (point, [_, b, c]) = with_a_hole(dir.path());
+            let end = DurablePoint {
+                seq: 0,
+                offset: point.unwrap().offset + 2 * (BODY_HEADER_SIZE as u64 + 500),
+            };
+            let bs = BodyStore::open_with_recovery_point(
+                dir.path(),
+                1024 * 1024,
+                false,
+                know.then_some(end),
+            )
+            .unwrap();
+            assert!(matches!(bs.read_body(b), Err(BodyStoreError::BadCrc { .. })));
+            assert_eq!(bs.read_body(c).unwrap(), [3; 500]);
+        }
+    }
+
+    #[test]
+    fn zeros_that_do_not_fit_on_the_disk_are_gone_without() {
+        let dir = tempfile::tempdir().unwrap();
+        let bs = strict(dir.path(), 1024 * 1024);
+        let a = bs.write_body(&[1; 500]).unwrap();
+        bs.inject_faults(Faults {
+            writes: true,
+            failures: Some(1),
+            ..Faults::default()
+        });
+        bs.fsync().expect("the bodies are synced all the same");
+        assert_eq!(bs.faults_injected(), 1);
+        assert_eq!(bs.unused_bytes(), 0);
+        assert_eq!(file_len(dir.path(), 0), bs.total_bytes(), "gives the room back");
+        // Not tried again at every fsync.
+        let b = bs.write_body(&[2; 500]).unwrap();
+        bs.fsync().unwrap();
+        assert_eq!(bs.unused_bytes(), 0);
+        assert_eq!(bs.read_body(a).unwrap(), [1; 500]);
+        assert_eq!(bs.read_body(b).unwrap(), [2; 500]);
+    }
 
     fn open(dir: &Path) -> BodyStore {
         BodyStore::open(dir, 1024 * 1024).expect("open body store")
