@@ -9,8 +9,9 @@ on:
       tag:
         description: >-
           A tag already pushed, like v0.18.0, to build its release files again
-          and create its GitHub release, when a build of it failed. Its image
-          isn't built again. Leave empty to build the branch.
+          and add those its GitHub release is missing, creating the release if
+          there is none. Its image isn't built again. Leave empty to build the
+          branch.
         required: false
         default: ""
 
@@ -36,26 +37,17 @@ jobs:
 
       - run: cargo test --locked --no-fail-fast
 
-  build:
+  build-linux:
     needs: test
     strategy:
       matrix:
         include:
           - name: linux-x86_64
-            targets: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
           - name: linux-aarch64
-            targets: aarch64-unknown-linux-gnu
-            os: ubuntu-latest
-          # Both macOS targets build on one runner. With a job each, the
-          # x86_64 one went without a hosted runner until it was cancelled,
-          # four times running, while the aarch64 one got one at once; any
-          # build failing skips the release.
-          - name: macos
-            targets: aarch64-apple-darwin,x86_64-apple-darwin
-            os: macos-latest
+            target: aarch64-unknown-linux-gnu
 
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
 
     steps:
       - uses: actions/checkout@v5
@@ -64,33 +56,24 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.targets }}
+          targets: ${{ matrix.target }}
 
       - name: Install cross-compilation tools
-        if: matrix.targets == 'aarch64-unknown-linux-gnu'
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
         run: |
           sudo apt-get update
           sudo apt-get install -y gcc-aarch64-linux-gnu
           echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> $GITHUB_ENV
 
       - name: Build
-        shell: bash
-        env:
-          TARGETS: ${{ matrix.targets }}
-        run: |
-          for target in ${TARGETS//,/ }; do
-            cargo build --release --target "$target"
-          done
+        run: cargo build --release --target ${{ matrix.target }}
 
       - name: Package
-        shell: bash
         env:
-          TARGETS: ${{ matrix.targets }}
+          TARGET: ${{ matrix.target }}
         run: |
-          for target in ${TARGETS//,/ }; do
-            tar czf "tuber-$target.tar.gz" -C "target/$target/release" tuber
-            sha256sum "tuber-$target.tar.gz" > "tuber-$target.tar.gz.sha256"
-          done
+          tar czf "tuber-$TARGET.tar.gz" -C "target/$TARGET/release" tuber
+          sha256sum "tuber-$TARGET.tar.gz" > "tuber-$TARGET.tar.gz.sha256"
 
       - uses: actions/upload-artifact@v6
         with:
@@ -99,29 +82,90 @@ jobs:
             tuber-*.tar.gz
             tuber-*.tar.gz.sha256
 
+  # Apart from the Linux builds, so that a release doesn't wait for it. GitHub
+  # cancels a job that has had no runner for 15 minutes, which happened to this
+  # one in v0.37.0's and v0.39.0's runs. "Re-run failed jobs" on the run tries
+  # it again, and release-macos then adds its files to the release. The
+  # Homebrew formula names them, so it can't be made before then.
+  build-macos:
+    needs: test
+    # Both targets build on one runner. With a job each, the x86_64 one went
+    # without a hosted runner until it was cancelled, four times running, while
+    # the aarch64 one got one at once.
+    runs-on: macos-latest
+
+    env:
+      TARGETS: aarch64-apple-darwin x86_64-apple-darwin
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Build
+        run: |
+          for target in $TARGETS; do
+            cargo build --release --target "$target"
+          done
+
+      - name: Package
+        run: |
+          for target in $TARGETS; do
+            tar czf "tuber-$target.tar.gz" -C "target/$target/release" tuber
+            sha256sum "tuber-$target.tar.gz" > "tuber-$target.tar.gz.sha256"
+          done
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: tuber-macos
+          path: |
+            tuber-*.tar.gz
+            tuber-*.tar.gz.sha256
+
   release:
-    needs: build
+    needs: build-linux
     if: startsWith(github.ref, 'refs/tags/') || inputs.tag != ''
     runs-on: ubuntu-latest
     steps:
+      # For the script, so it's the workflow's own commit and not inputs.tag's,
+      # which may be from before there was one.
+      - uses: actions/checkout@v5
+
       # Only the builds' files. Docker's job leaves its build record as an
       # artifact too, and if it finishes first, downloading that one fails.
       - uses: actions/download-artifact@v6
         with:
-          pattern: tuber-*
+          pattern: tuber-linux-*
           merge-multiple: true
+          path: release-files
 
-      - name: Create release
-        uses: softprops/action-gh-release@v2
+      - name: Publish the release with the Linux files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: .github/release-files.sh "$TAG" release-files
+
+  # After release, which makes the release these go on.
+  release-macos:
+    needs: [release, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v6
         with:
-          tag_name: ${{ inputs.tag || github.ref_name }}
-          generate_release_notes: true
-          # A tag with a pre-release part, like v0.17.0-dev.1, isn't the
-          # latest release.
-          prerelease: ${{ contains(inputs.tag || github.ref_name, '-') }}
-          files: |
-            tuber-*.tar.gz
-            tuber-*.tar.gz.sha256
+          name: tuber-macos
+          path: release-files
+
+      - name: Add the macOS files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: .github/release-files.sh "$TAG" release-files
 
   docker:
     needs: test
