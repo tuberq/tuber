@@ -1156,6 +1156,13 @@ synchronisation point.
   point is, so with one no body is checked. A v9 WAL with no mark says
   that nothing in TOAST was ever synced, and all of the segment is.
 
+  A body the disk gives a read error for isn't one a crash cut short, so
+  nothing is cut: it's logged as an ERROR and kept, and so are the ones
+  after it, which compaction may have left the only copies of. A reserve
+  that can't read it buries its job as `unreadable-body`. A header that
+  can't be read stops the start, naming the file and offset, as there's no
+  telling where the next body is.
+
   If nothing but zeros is left there, that's space a strict-mode server
   hadn't used. It's cut off with an INFO, and `tuber check` doesn't list
   it. If it can't be, the start fails, since zeros in an older segment

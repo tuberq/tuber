@@ -2063,7 +2063,10 @@ fn scan_segment(
             break;
         }
         let mut bh = [0u8; BODY_HEADER_SIZE];
-        file.read_exact_at(&mut bh, offset)?;
+        read_scanned(file, &mut bh, offset).map_err(|e| {
+            let what = format!("{path:?}: can't read the body header at offset {offset}: {e}");
+            io::Error::new(e.kind(), what)
+        })?;
         if check_header_crc && !body_header_crc_ok(&bh) {
             damage = Some(format!("has a corrupt body header at offset {offset}"));
             break;
@@ -2084,8 +2087,18 @@ fn scan_segment(
         // already had, a crash can have kept its header and lost some of it.
         if check_from.is_some_and(|c| offset >= c) {
             body.resize(len as usize, 0);
-            file.read_exact_at(&mut body, body_offset)?;
-            if crc32fast::hash(&body) != crc {
+            if let Err(e) = read_scanned(file, &mut body, body_offset) {
+                // A bad sector, not a write cut short. Cutting here would
+                // take the good bodies after it, and compaction may have left
+                // the only copy of an old one there. So it stays, as one
+                // before the recovery point does, whose bytes aren't read
+                // here: a reserve that can't read it buries its job.
+                tracing::error!(
+                    "TOAST: {path:?}: can't read body {} at offset {offset}: {e}; keeping it and \
+                     going on. Its job is buried if it still can't be read when it's reserved",
+                    body_id.0,
+                );
+            } else if crc32fast::hash(&body) != crc {
                 damage = Some(format!(
                     "has a body at offset {offset}, past the TOAST recovery point, that fails \
                      its CRC"
@@ -2097,7 +2110,11 @@ fn scan_segment(
         offset = next_offset;
     }
 
-    if damage.is_some() && tearable(offset) && all_zeros_from(file, offset)? {
+    // What can't be read isn't known to be zeros, so it's cut as a torn tail is,
+    // with a warning: the damage at `offset` ends the bodies either way.
+    let unused =
+        damage.is_some() && tearable(offset) && all_zeros_from(file, offset).unwrap_or(false);
+    if unused {
         // What a strict-mode server hadn't used when it was killed ([`Fill`]).
         // A header of zeros fails its CRC, so they can't be bodies. They have
         // to be cut, or the start fails: the segment may stop being the
@@ -2150,11 +2167,42 @@ fn scan_segment(
     })
 }
 
+/// Fill `buf` from `offset` of a segment being scanned.
+fn read_scanned(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    #[cfg(test)]
+    bad_sector::check(offset, buf.len())?;
+    file.read_exact_at(buf, offset)
+}
+
+/// A byte the scan can't read, for tests.
+#[cfg(test)]
+mod bad_sector {
+    use std::cell::Cell;
+    use std::io;
+
+    thread_local!(static AT: Cell<Option<u64>> = const { Cell::new(None) });
+
+    pub fn set(at: Option<u64>) {
+        AT.set(at);
+    }
+
+    pub fn check(from: u64, len: usize) -> io::Result<()> {
+        match AT.get() {
+            Some(at) if (from..from + len as u64).contains(&at) => {
+                Err(io::Error::from_raw_os_error(libc::EIO))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 /// Whether `file` holds nothing but zeros from `offset` on.
 fn all_zeros_from(file: &File, offset: u64) -> io::Result<bool> {
     let mut buf = vec![0u8; 64 * 1024];
     let mut at = offset;
     loop {
+        #[cfg(test)]
+        bad_sector::check(at, buf.len())?;
         match file.read_at(&mut buf, at)? {
             0 => return Ok(true),
             n if !crate::wal::all_zeros(&buf[..n]) => return Ok(false),
@@ -2352,6 +2400,51 @@ mod tests {
             assert!(matches!(bs.read_body(b), Err(BodyStoreError::BadCrc { .. })));
             assert_eq!(bs.read_body(c).unwrap(), [3; 500]);
         }
+    }
+
+    #[test]
+    fn a_body_the_disk_cannot_read_takes_no_others_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let bs = strict(dir.path(), 1024 * 1024);
+        let ids: Vec<BodyId> = (1..=5).map(|n| bs.write_body(&[n; 500]).unwrap()).collect();
+        let len = bs.total_bytes();
+        drop(bs);
+        let record = BODY_HEADER_SIZE as u64 + 500;
+        let third = FILE_HEADER_SIZE as u64 + 2 * record;
+        let open = |bad| {
+            bad_sector::set(Some(bad));
+            let start = Some(DurablePoint::START);
+            let bs = BodyStore::open_with_recovery_point(dir.path(), 1024 * 1024, false, start);
+            bad_sector::set(None);
+            bs
+        };
+        let bs = open(third + 200).unwrap();
+        assert!(bs.startup_changes().is_empty(), "{:?}", bs.startup_changes());
+        assert_eq!(file_len(dir.path(), 0), len);
+        for (n, &id) in (1..).zip(&ids) {
+            assert_eq!(bs.read_body(id).unwrap(), [n; 500]);
+        }
+        drop(bs);
+        // Without a header there's no telling where the next body is.
+        let err = open(third + 4).err().expect("refused").to_string();
+        assert!(err.contains("body.000000") && err.contains(&third.to_string()), "{err}");
+        assert_eq!(file_len(dir.path(), 0), len, "left as it was");
+    }
+
+    #[test]
+    fn zeros_the_disk_cannot_read_are_cut_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let bs = strict(dir.path(), 1024 * 1024);
+        let id = bs.write_body(&[1; 500]).unwrap();
+        let point = bs.fsync().unwrap();
+        let used = bs.total_bytes();
+        drop(bs);
+        bad_sector::set(Some(used + 1000));
+        let bs = BodyStore::open_with_recovery_point(dir.path(), 1024 * 1024, false, point);
+        bad_sector::set(None);
+        let bs = bs.unwrap();
+        assert_eq!(file_len(dir.path(), 0), used);
+        assert_eq!(bs.read_body(id).unwrap(), [1; 500]);
     }
 
     #[test]
