@@ -1196,6 +1196,11 @@ impl BodyStore {
         self.inner.lock().unwrap().index.get(&id).map(|loc| loc.crc)
     }
 
+    /// How long a body is, from the index: nothing is read from disk.
+    pub fn body_len(&self, id: BodyId) -> Option<u32> {
+        self.inner.lock().unwrap().index.get(&id).map(|loc| loc.len)
+    }
+
     /// Drop every TOAST body whose `BodyId` is not in `live_ids`, then
     /// compact the segments that lost enough bytes to be worth
     /// rewriting. Returns the number of bodies dropped by *this* call.

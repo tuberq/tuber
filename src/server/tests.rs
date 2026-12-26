@@ -5232,16 +5232,130 @@ fn test_reserve_batch_counts_one_batch_and_its_jobs() {
 
     let resp = s.handle_command(c, reserve_batch(), None);
     assert!(
-        matches!(&resp, Response::ReservedBatch(jobs) if jobs.len() == 3),
+        matches!(&resp, Response::ReservedBatch { jobs, .. } if jobs.len() == 3),
         "{resp:?}"
     );
     assert_eq!(s.stats.op_ct[OP_RESERVE], 3);
     assert_eq!(s.stats.op_ct[OP_RESERVE_BATCH], 1);
 
     let resp = s.handle_command(c, reserve_batch(), None);
-    assert_eq!(resp, Response::ReservedBatch(Vec::new()));
+    assert_eq!(resp, Response::ReservedBatch { jobs: Vec::new(), more: false });
     assert_eq!(s.stats.op_ct[OP_RESERVE], 3);
     assert_eq!(s.stats.op_ct[OP_RESERVE_BATCH], 2);
+}
+
+const MIB: usize = 1024 * 1024;
+
+/// The ids of a `reserve-batch 1000`, sent now.
+fn reserve_batch_ids(s: &mut ServerState, conn: u64) -> Vec<u64> {
+    let cmd = Command::ReserveBatch {
+        count: 1000,
+        timeout: None,
+    };
+    match s.handle_command(conn, cmd, None) {
+        // `more` is for a connection with `reserve-meta on`.
+        Response::ReservedBatch { jobs, more: false } => jobs.iter().map(|job| job.id).collect(),
+        other => panic!("expected RESERVED_BATCH, got {other:?}"),
+    }
+}
+
+/// A `reserve-batch` stops before its bodies come to more than 16 MiB, and
+/// the jobs it leaves are ready for the next, wherever the bodies are kept.
+#[test]
+fn a_reserve_batch_stops_at_its_byte_limit() {
+    let toast = tempfile::tempdir().unwrap();
+    for in_toast in [false, true] {
+        let mut s = make_state();
+        s.max_job_size = MIB as u32;
+        if in_toast {
+            s.body_store = Some(Arc::new(
+                BodyStore::open(toast.path(), crate::body_store::DEFAULT_SEGMENT_SIZE).unwrap(),
+            ));
+        }
+        let c = register(&mut s);
+        for _ in 0..20 {
+            s.handle_command(c, put_cmd(0, 0, 10, MIB as u32), Some(vec![b'x'; MIB]));
+        }
+        // One that would fit in what's left, but isn't next.
+        s.handle_command(c, put_cmd(1, 0, 10, 1), Some(b"x".to_vec()));
+        let external = matches!(s.jobs[&1].body, BodyRef::External(..));
+        assert_eq!(external, in_toast);
+
+        // 16 of 1 MiB are the limit exactly.
+        assert_eq!(reserve_batch_ids(&mut s, c), (1..=16).collect::<Vec<_>>());
+        assert_eq!(s.jobs[&17].state, JobState::Ready);
+        assert_eq!(ready_in(&s, "default"), 5);
+        assert_eq!(reserve_batch_ids(&mut s, c), (17..=21).collect::<Vec<_>>());
+        assert_eq!(s.stats.op_ct[OP_RESERVE], 21);
+    }
+}
+
+/// With `reserve-meta on`, a batch cut short by its size says so. One that's
+/// short because no more jobs are ready, or full, doesn't.
+#[test]
+fn reserve_meta_says_when_a_reserve_batch_left_jobs_for_its_size() {
+    let mut s = make_state();
+    s.max_job_size = MIB as u32;
+    let c = meta_on(&mut s);
+    for _ in 0..20 {
+        s.handle_command(c, put_cmd(0, 0, 10, MIB as u32), Some(vec![b'x'; MIB]));
+    }
+    let mut first_line = |count| {
+        let cmd = Command::ReserveBatch {
+            count,
+            timeout: None,
+        };
+        let reply = s.handle_command(c, cmd, None).serialize();
+        let end = reply.iter().position(|&b| b == b'\r').unwrap();
+        String::from_utf8(reply[..end].to_vec()).unwrap()
+    };
+    assert_eq!(first_line(2), "RESERVED_BATCH 2");
+    assert_eq!(first_line(17), "RESERVED_BATCH 16 more=1");
+    assert_eq!(first_line(17), "RESERVED_BATCH 2");
+    assert_eq!(first_line(17), "RESERVED_BATCH 0");
+}
+
+/// A job over the limit by itself, put before `--max-job-size` was lowered,
+/// still goes out, alone.
+#[test]
+fn a_reserve_batch_hands_over_a_job_that_is_over_its_byte_limit() {
+    let mut s = make_state();
+    s.max_job_size = 20 * MIB as u32;
+    let c = register(&mut s);
+    for _ in 0..2 {
+        let body = vec![b'x'; 17 * MIB];
+        s.handle_command(c, put_cmd(0, 0, 10, body.len() as u32), Some(body));
+    }
+    s.max_job_size = MIB as u32;
+    assert_eq!(reserve_batch_ids(&mut s, c), [1]);
+    assert_eq!(reserve_batch_ids(&mut s, c), [2]);
+}
+
+/// What a parked `reserve-batch` leaves at the limit goes to the next one
+/// parked, rather than waiting for another put.
+#[test]
+fn the_jobs_a_parked_reserve_batch_leaves_go_to_the_next() {
+    let mut s = make_state();
+    s.max_job_size = MIB as u32;
+    let producer = register(&mut s);
+    let mut parked: Vec<_> = (0..2)
+        .map(|_| {
+            let worker = register(&mut s);
+            let (tx, rx) = oneshot::channel();
+            s.add_waiter(worker, tx, None, Some(1000));
+            rx
+        })
+        .collect();
+    let body = vec![b'x'; MIB];
+    let jobs = (0..20)
+        .map(|_| batch_job(0, &body, JobExt::default()))
+        .collect();
+    s.handle_command(producer, put_batch(jobs), None);
+    let got = parked.iter_mut().map(|rx| match rx.try_recv() {
+        Ok(Response::ReservedBatch { jobs, .. }) => jobs.len(),
+        other => panic!("expected RESERVED_BATCH, got {other:?}"),
+    });
+    assert_eq!(got.collect::<Vec<_>>(), [16, 4]);
 }
 
 #[test]
@@ -5297,7 +5411,7 @@ fn test_reserve_batch_partial_wins_over_body_store_error() {
         None,
     );
     match resp {
-        Response::ReservedBatch(jobs) => {
+        Response::ReservedBatch { jobs, .. } => {
             assert_eq!(jobs.len(), 1, "only the healthy job should be returned");
             assert_eq!(jobs[0].id, 1);
         }
@@ -7202,11 +7316,11 @@ fn a_large_response_does_not_leave_its_buffer_behind() {
     let mut buf = Vec::with_capacity(256);
     let mut wire = Vec::new();
     let body = vec![b'x'; 1024 * 1024];
-    let resp = Response::ReservedBatch(vec![ReservedJob {
+    let resp = Response::ReservedBatch { jobs: vec![ReservedJob {
         id: 1,
         body: body.clone(),
         meta: None,
-    }]);
+    }], more: false };
     rt.block_on(send_response(&mut wire, &mut buf, &resp)).unwrap();
 
     assert_eq!(&wire[wire.len() - body.len() - 2..wire.len() - 2], &body[..]);
@@ -8131,7 +8245,7 @@ fn put_batch_fills_a_waiting_reserve_batch() {
         .collect();
     s.handle_command(producer, put_batch(jobs), None);
     match rx.try_recv() {
-        Ok(Response::ReservedBatch(got)) => {
+        Ok(Response::ReservedBatch { jobs: got, .. }) => {
             assert_eq!(
                 got.iter().map(|job| job.id).collect::<Vec<_>>(),
                 [1, 2, 3]
@@ -8454,7 +8568,7 @@ fn reserve_meta_goes_on_every_job_of_a_reserve_batch() {
         },
         None,
     ) {
-        Response::ReservedBatch(jobs) => {
+        Response::ReservedBatch { jobs, .. } => {
             assert_eq!(jobs.len(), 2);
             for job in &jobs {
                 assert!(
@@ -8487,7 +8601,7 @@ fn reserve_meta_goes_on_a_parked_reserve_s_job() {
     s.add_waiter(worker, tx, None, Some(10));
     s.handle_command(producer, put_cmd(0, 0, 10, 1), Some(b"x".to_vec()));
     match rx.try_recv() {
-        Ok(Response::ReservedBatch(jobs)) => {
+        Ok(Response::ReservedBatch { jobs, .. }) => {
             assert_eq!(jobs.len(), 1);
             assert!(
                 jobs[0]

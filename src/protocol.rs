@@ -254,7 +254,10 @@ pub enum Response {
     NotFound,
     Watching(usize),
     NotIgnored,
-    ReservedBatch(Vec<ReservedJob>),
+    /// `more` puts `more=1` after the count: another job was ready, but its
+    /// body didn't fit (`put_batch_bytes_limit`). Only for a connection that
+    /// sent `reserve-meta on`, as others may read the line's end as a number.
+    ReservedBatch { jobs: Vec<ReservedJob>, more: bool },
     /// Reply to `reserve-mode`: `RESERVE_MODE <mode>`.
     ReserveMode(String),
     /// Reply to `reserve-meta`: `RESERVE_META on` or `RESERVE_META off`.
@@ -350,8 +353,9 @@ impl Response {
             Response::NotFound => buf.extend_from_slice(b"NOT_FOUND\r\n"),
             Response::Watching(n) => { let _ = write!(buf, "WATCHING {n}\r\n"); }
             Response::NotIgnored => buf.extend_from_slice(b"NOT_IGNORED\r\n"),
-            Response::ReservedBatch(jobs) => {
-                let _ = write!(buf, "RESERVED_BATCH {}\r\n", jobs.len());
+            Response::ReservedBatch { jobs, more } => {
+                let more = if *more { " more=1" } else { "" };
+                let _ = write!(buf, "RESERVED_BATCH {}{more}\r\n", jobs.len());
                 for job in jobs {
                     write_job_line(buf, "RESERVED", job.id, job.body.len(), job.meta.as_deref());
                     buf.extend_from_slice(&job.body);
@@ -829,7 +833,9 @@ const PUT_BATCH_LINE_ROOM: u32 = 1536;
 
 /// The frame limit in force: [`MAX_PUT_BATCH_BYTES`], or enough for one job
 /// of `max_job_size` if that's more, so any job `put` takes fits in a batch.
-/// `stats` reports it as `max-put-batch-bytes`.
+/// `stats` reports it as `max-put-batch-bytes`, and as
+/// `max-reserve-batch-bytes`: the bodies of one `reserve-batch` reply stop at
+/// the same number.
 pub fn put_batch_bytes_limit(max_job_size: u32) -> u32 {
     MAX_PUT_BATCH_BYTES.max(max_job_size.saturating_add(PUT_BATCH_LINE_ROOM))
 }
@@ -1096,9 +1102,9 @@ fn parse_peek(rest: &str) -> Result<Command, Response> {
     parse_uint(rest).map(|id| Command::Peek { id })
 }
 
-/// Before raising, read docs/batch-limits.md — this cap bounds the worst-case
-/// in-memory response (count × max job size), a different failure mode than
-/// `MAX_DELETE_BATCH`'s.
+/// Most jobs one `reserve-batch` can ask for. Its reply stops sooner if the
+/// bodies would come to more than [`put_batch_bytes_limit`]. Before raising,
+/// read docs/batch-limits.md.
 pub const MAX_RESERVE_BATCH: u32 = 1000;
 
 fn parse_reserve_batch(rest: &str) -> Result<Command, Response> {
@@ -2330,10 +2336,10 @@ mod tests {
 
     #[test]
     fn test_response_reserved_batch_serialize() {
-        let resp = Response::ReservedBatch(vec![
+        let resp = Response::ReservedBatch { jobs: vec![
             reserved(1, b"hello", None),
             reserved(2, b"world", None),
-        ]);
+        ], more: false };
         let out = resp.serialize();
         let expected = b"RESERVED_BATCH 2\r\nRESERVED 1 5\r\nhello\r\nRESERVED 2 5\r\nworld\r\n";
         assert_eq!(out, expected);
@@ -2348,10 +2354,10 @@ mod tests {
             meta: Some("tube=a pri=0".into()),
         };
         assert_eq!(resp.serialize(), b"RESERVED 1 5 tube=a pri=0\r\nhello\r\n");
-        let resp = Response::ReservedBatch(vec![
+        let resp = Response::ReservedBatch { jobs: vec![
             reserved(1, b"hello", Some("tube=a")),
             reserved(2, b"world", Some("tube=b")),
-        ]);
+        ], more: false };
         assert_eq!(
             resp.serialize(),
             b"RESERVED_BATCH 2\r\nRESERVED 1 5 tube=a\r\nhello\r\nRESERVED 2 5 tube=b\r\nworld\r\n"
@@ -2372,7 +2378,7 @@ mod tests {
 
     #[test]
     fn test_response_reserved_batch_empty_serialize() {
-        let resp = Response::ReservedBatch(vec![]);
+        let resp = Response::ReservedBatch { jobs: vec![], more: false };
         assert_eq!(resp.serialize(), b"RESERVED_BATCH 0\r\n");
     }
 

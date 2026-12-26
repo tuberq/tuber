@@ -574,7 +574,7 @@ rest.
 
 #### reserve-batch
 
-Reserve up to N jobs in a single call (1–1000). Returns immediately with whatever is available — if fewer jobs are ready than requested, you get fewer:
+Reserve up to N jobs in a single call (1–1000). Returns immediately with whatever is available — if fewer jobs are ready than requested, you get fewer. You also get fewer once their bodies come to 16 MiB (or one job of `--max-job-size`, if that's larger), and the rest stay ready, so a short batch doesn't mean the queue is empty. Only `RESERVED_BATCH 0` does:
 
 ```text
 reserve-batch 5
