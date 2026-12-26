@@ -1,16 +1,16 @@
 # Batch command limits
 
 `put-batch`, `reserve-batch` and `delete-batch` are bounded by
-`MAX_PUT_BATCH` (and `MAX_PUT_BATCH_BYTES`), `MAX_RESERVE_BATCH` and
-`MAX_DELETE_BATCH` in `src/protocol.rs` — the constants there are
+`MAX_PUT_BATCH`, `MAX_RESERVE_BATCH` and `MAX_DELETE_BATCH`, and the first two
+by `MAX_PUT_BATCH_BYTES` as well, in `src/protocol.rs` — the constants there are
 authoritative; the numbers below assume their value at the time of writing,
 1000 (and 16 MiB). The limits guard different failure modes and don't have to
 move together.
 
 `stats` reports each limit in force (`max-put-batch`, `max-put-batch-bytes`,
-`max-reserve-batch`, `max-delete-batch`), so a client can size its batches
-from the server rather than from a constant of its own, and keeps working if
-one changes.
+`max-reserve-batch`, `max-reserve-batch-bytes`, `max-delete-batch`), so a
+client can size its batches from the server rather than from a constant of its
+own, and keeps working if one changes.
 
 ## Why limits exist
 
@@ -21,26 +21,37 @@ head-of-line stall for every other connection.
 
 ## `reserve-batch` — bounded by response size
 
-The handler builds `Response::ReservedBatch(Vec<(u64, Vec<u8>)>)` fully in
-memory before sending (src/server.rs cmd_reserve_batch), and the connection
+The handler builds `Response::ReservedBatch` with every body in memory before
+sending (`ServerState::collect_batch`), and the connection
 task then serialises it into its write buffer, a second copy of every body
 (a single `reserve` is written without that copy: `Response::split_body`).
-With the default 1 MiB max job size (`--max-job-size`), worst case is
-`count × 1 MiB` per copy:
+So the bodies in one reply are limited to what a `put-batch` frame is, 16 MiB,
+or one job of `--max-job-size` if that's larger (`put_batch_bytes_limit`): a
+batch in flight takes about 32 MiB, both copies, and somewhat more while the
+second grows. With 300 ready jobs of 1 MiB, a `reserve-batch 1000` took tuber's
+peak from 17 MiB to 57 MiB. Before the limit it took it to 895 MiB, and 1 000
+such jobs would have needed 2 GiB or more.
 
-| count  | worst-case response | peak, both copies |
-| ------ | ------------------- | ----------------- |
-| 1 000  | 1 GiB               | 2 GiB             |
-| 10 000 | 10 GiB              | 20 GiB            |
+`collect_batch` stops before the job that would go over, and leaves it ready.
+It takes that job's length from the TOAST index, so it doesn't read a body
+only to put it back, and it doesn't look for a smaller job behind it, which
+would hand jobs out of order. The first job always goes, whatever its size: one
+put before `--max-job-size` was lowered can be over the limit by itself.
 
-That is per batch in flight, and `--max-jobs-size` doesn't count it: the
-budget covers what jobs hold, not what a reply materialises.
+So a short batch doesn't mean the queue is empty: only `RESERVED_BATCH 0`
+means nothing was ready. A connection that sent `reserve-meta on` is told when
+a batch stopped for its size (`RESERVED_BATCH <n> more=1`). Others aren't, as a
+client may read all that follows `RESERVED_BATCH ` as the count.
+
+The limit is per batch in flight, so many workers reserving large bodies at
+once still add up, and `--max-jobs-size` doesn't count it: the budget covers
+what jobs hold, not what a reply materialises.
 
 With persistence on, every body over `HEAP_INLINE_MAX` (256 bytes) lives in
 TOAST and is read back synchronously in the engine (`fetch_body`), so a
 batch of large bodies also stalls every other connection while it reads
-them. The engine isn't blocked on the socket write (reply goes via
-channel). Raising this limit is risky in proportion to your max job size.
+them, up to 16 MiB of them. The engine isn't blocked on the socket write
+(reply goes via channel).
 
 ## `delete-batch` — bounded by engine-loop time
 
@@ -108,9 +119,8 @@ line a client can force, and a longer engine-loop stall per command.
 
 ## Before raising either limit
 
-1. Confirm your max job size. Workloads with job-size limits above the
-   1 MiB default should keep `reserve-batch` lower than the default, not
-   higher.
+1. Confirm your max job size. `reserve-batch` stops at 16 MiB of bodies
+   however many jobs it may take, so a higher count only helps small ones.
 2. Benchmark on the target disk with persistence on: TOAST reads for
    `reserve-batch` and WAL appends for `delete-batch` both run in the
    engine.

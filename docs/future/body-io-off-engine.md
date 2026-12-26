@@ -21,7 +21,8 @@ in TOAST, and both copies between RAM and TOAST happen on the engine:
 - **Reserve and peek:** `fetch_body` reads the whole body and checks its CRC
   before the job is dequeued (`do_reserve`, `cmd_reserve_job`,
   `found_or_error`).
-  - `reserve-batch` reads up to 1,000 bodies in one engine step.
+  - `reserve-batch` reads up to 1,000 bodies, or 16 MiB of them, in one
+    engine step.
   - A put that wakes a parked reserve reads its body back the same way
     (`serve_waiters`).
 

@@ -7889,6 +7889,7 @@ async fn test_stats_reports_the_batch_limits() {
         "max-put-batch: 1000\n",
         "max-put-batch-bytes: 16777216\n",
         "max-reserve-batch: 1000\n",
+        "max-reserve-batch-bytes: 16777216\n",
         "max-delete-batch: 1000\n",
     ] {
         assert!(body.contains(field), "{field:?} not in {body}");
@@ -7954,18 +7955,15 @@ async fn test_stats_counts_batches_and_their_jobs() {
     }
 }
 
-/// With a job size over 16 MiB, the frame limit rises to fit one such job.
+/// With a job size over 16 MiB, the byte limits rise to fit one such job.
 #[tokio::test]
-async fn test_put_batch_limit_follows_a_large_max_job_size() {
+async fn test_batch_byte_limits_follow_a_large_max_job_size() {
     let srv = TestServer::start_with_max_job_size(32 * 1024 * 1024).await;
     let mut c = srv.connect().await;
     c.mustsend("stats\r\n").await;
     let body = c.read_ok_body().await;
-    assert!(
-        body.contains(&format!(
-            "max-put-batch-bytes: {}\n",
-            32 * 1024 * 1024 + 1536
-        )),
-        "{body}"
-    );
+    for field in ["max-put-batch-bytes", "max-reserve-batch-bytes"] {
+        let line = format!("\n{field}: {}\n", 32 * 1024 * 1024 + 1536);
+        assert!(body.contains(&line), "{line:?} not in {body}");
+    }
 }

@@ -934,6 +934,19 @@ impl ServerState {
         }
     }
 
+    /// How long a job's body is, without reading it. 0 for one the body store
+    /// doesn't have, which can't be read either.
+    fn body_len(&self, job: &Job) -> u64 {
+        match &job.body {
+            BodyRef::External(id, _) => self
+                .body_store
+                .as_ref()
+                .and_then(|bs| bs.body_len(*id))
+                .map_or(0, u64::from),
+            inline => inline.len() as u64,
+        }
+    }
+
     /// Wrap a `peek*` lookup in a `Response`. Returns `Found` when the
     /// body materialises, `InternalError` when an external body cannot be
     /// read.
@@ -2939,27 +2952,17 @@ impl ServerState {
             conn.set_worker();
         }
 
-        let (collected, err) = self.collect_batch(conn_id, count);
-
-        // Drain-what's-ready: any jobs in hand are returned immediately.
-        if !collected.is_empty() {
-            return Response::ReservedBatch(collected);
-        }
-
-        // Nothing collected. If draining aborted on a body-store read failure,
-        // surface it instead of masking it as an empty batch — matching the
-        // single-reserve path. (Parking would only retry the same fault.)
-        if let Some(err) = err {
-            return err;
-        }
-
-        // Nothing available. With a positive timeout, park onto the waiter
-        // list by returning the TimedOut sentinel (intercepted by
-        // dispatch_command, never reaches the client). Otherwise reply with an
-        // empty batch immediately (non-blocking / `timeout 0` poll).
-        match timeout {
-            Some(t) if t > 0 => Response::TimedOut,
-            _ => Response::ReservedBatch(Vec::new()),
+        match self.collect_batch(conn_id, count) {
+            // Nothing available. With a positive timeout, park onto the waiter
+            // list by returning the TimedOut sentinel (intercepted by
+            // dispatch_command, never reaches the client). Otherwise reply with
+            // an empty batch immediately (non-blocking / `timeout 0` poll).
+            Response::ReservedBatch { jobs, .. }
+                if jobs.is_empty() && timeout.is_some_and(|t| t > 0) =>
+            {
+                Response::TimedOut
+            }
+            resp => resp,
         }
     }
 
@@ -4393,6 +4396,7 @@ impl ServerState {
              max-put-batch: {}\n\
              max-put-batch-bytes: {}\n\
              max-reserve-batch: {}\n\
+             max-reserve-batch-bytes: {}\n\
              max-delete-batch: {}\n\
              max-list-jobs: {}\n\
              accounting-drift-events: {}\n\
@@ -4482,6 +4486,7 @@ impl ServerState {
             protocol::MAX_PUT_BATCH,
             protocol::put_batch_bytes_limit(self.max_job_size),
             protocol::MAX_RESERVE_BATCH,
+            protocol::put_batch_bytes_limit(self.max_job_size),
             MAX_DELETE_BATCH,
             MAX_LIST_JOBS,
             self.stats.accounting_drift_events,
@@ -4914,12 +4919,7 @@ impl ServerState {
             // the only way back to empty is a body-store read failure, which
             // surfaces as INTERNAL_ERROR (mirroring the single-waiter path).
             Some(count) => {
-                let (jobs, err) = self.collect_batch(conn_id, count);
-                let resp = if jobs.is_empty() {
-                    err.unwrap_or(Response::ReservedBatch(Vec::new()))
-                } else {
-                    Response::ReservedBatch(jobs)
-                };
+                let resp = self.collect_batch(conn_id, count);
                 self.reply_to_waiter(waiter.reply_tx, resp);
             }
             None => {
@@ -5006,7 +5006,7 @@ impl ServerState {
         let resp = if self.conn_deadline_soon(waiter.conn_id, now) {
             Response::DeadlineSoon
         } else if waiter.batch_count.is_some() {
-            Response::ReservedBatch(Vec::new())
+            Response::ReservedBatch { jobs: Vec::new(), more: false }
         } else {
             Response::TimedOut
         };
@@ -5014,34 +5014,47 @@ impl ServerState {
     }
 
     /// Reserve up to `count` ready jobs for `conn_id`, respecting watched tubes
-    /// and reserve mode. Returns whatever is immediately available (may be
-    /// fewer than `count`, possibly empty), plus a terminal `INTERNAL_ERROR`
-    /// when draining stopped because a body-store read failed rather than
-    /// because the queue ran dry. The error is only meaningful when no jobs
-    /// were collected: with a non-empty batch the failed job is buried
-    /// (do_reserve does that, as for single `reserve`) and the batch returns
-    /// what it has. Shared by the non-blocking `reserve-batch` path and
-    /// blocking batch-waiter fulfilment.
-    fn collect_batch(&mut self, conn_id: u64, count: u32) -> (Vec<ReservedJob>, Option<Response>) {
-        let mut collected: Vec<ReservedJob> = Vec::new();
+    /// and reserve mode. Replies `ReservedBatch` with whatever is immediately
+    /// available (may be fewer than `count`, possibly none), or
+    /// `INTERNAL_ERROR` if the first job's body can't be read, so that batch
+    /// clients don't mistake a fault for an empty queue. (Parking would only
+    /// retry it.) A later job that can't be read ends the batch. Either way
+    /// do_reserve buries it, as for a single `reserve`.
+    ///
+    /// Stops too at the job whose body would take the reply past
+    /// `put_batch_bytes_limit`, leaving it ready: the reply is built in
+    /// memory, where nothing else bounds it. The first job always goes, since
+    /// one from before `--max-job-size` was lowered can be over the limit by
+    /// itself. A connection with `reserve-meta on` is told (`more`).
+    ///
+    /// Shared by the non-blocking `reserve-batch` path and blocking
+    /// batch-waiter fulfilment.
+    fn collect_batch(&mut self, conn_id: u64, count: u32) -> Response {
+        let limit = u64::from(protocol::put_batch_bytes_limit(self.max_job_size));
+        let mut bytes = 0;
+        let mut jobs: Vec<ReservedJob> = Vec::new();
+        let mut more = false;
         for _ in 0..count {
             let Some(jid) = self.find_next_ready_job(conn_id) else {
                 break;
             };
+            bytes += self.jobs.get(&jid).map_or(0, |job| self.body_len(job));
+            if bytes > limit && !jobs.is_empty() {
+                more = self.conns.get(&conn_id).is_some_and(|c| c.reserve_meta);
+                break;
+            }
             match self.do_reserve(conn_id, jid) {
                 Response::Reserved { id, body, meta } => {
                     self.stats.op_ct[OP_RESERVE] += 1;
-                    collected.push(ReservedJob { id, body, meta });
+                    jobs.push(ReservedJob { id, body, meta });
                 }
-                // A body-store read failure is a real fault worth surfacing so
-                // batch clients don't mistake it for an empty queue. Any other
-                // non-Reserved result means the job is no longer reservable, so
-                // just stop draining and return what we have.
-                Response::InternalError => return (collected, Some(Response::InternalError)),
+                Response::InternalError if jobs.is_empty() => return Response::InternalError,
+                // Any other non-Reserved result means the job is no longer
+                // reservable, so just stop draining and return what we have.
                 _ => break,
             }
         }
-        (collected, None)
+        Response::ReservedBatch { jobs, more }
     }
 
     /// Pop the waiter at `i`, decrement the global waiting count and take it
@@ -5090,7 +5103,7 @@ impl ServerState {
         if let Some(i) = self.waiters.iter().position(|w| w.conn_id == conn_id) {
             let waiter = self.remove_waiter_at(i);
             let resp = if waiter.batch_count.is_some() {
-                Response::ReservedBatch(Vec::new())
+                Response::ReservedBatch { jobs: Vec::new(), more: false }
             } else {
                 Response::TimedOut
             };

@@ -700,6 +700,9 @@ the `rate-interval` in force.
 ```bash
 # Up to 1000 per call
 reserve-batch <count>\r\n             # RESERVED_BATCH <n>, then n x RESERVED
+                                      # Stops at 16 MiB of bodies too (after 0.39.0), so fewer than
+                                      # <count> doesn't mean empty: only 0 does. With reserve-meta on,
+                                      # `RESERVED_BATCH <n> more=1` says it stopped for that
 delete-batch <id> <id> ...\r\n        # DELETED_BATCH <deleted> <not_found>
 
 # Blocking batch reserve: long-poll up to 30s, then drain what's ready
@@ -720,7 +723,7 @@ Before sending `put-batch`, check `stats` for `max-put-batch`: beanstalkd and
 older tubers answer `UNKNOWN_COMMAND` and then run the frame's lines as
 commands. Size batches from `max-put-batch` (1000) and `max-put-batch-bytes`
 (16 MiB, or one `--max-job-size` job if that's larger); `stats` also reports
-`max-reserve-batch` and `max-delete-batch`.
+`max-reserve-batch`, `max-reserve-batch-bytes` and `max-delete-batch`.
 
 - **Each job gets the reply `put` would give it**, in order, and the jobs go
   in as if sent one after another (a repeated `idp:` key in the same batch

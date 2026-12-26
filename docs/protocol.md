@@ -323,6 +323,16 @@ is ready, then replies with whatever is ready, up to `<count>`, as soon as a
 job arrives, or with nothing once the timeout runs out. Use the timeout form
 rather than polling in a loop.
 
+**A batch with fewer than `<count>` jobs doesn't mean the queue is empty.** A
+batch stops before its bodies come to more than 16 MiB, or one job of
+`--max-job-size` and its line if that's larger, and leaves the rest ready for
+the next reserve. It always has at least one job if one could be reserved, so
+only `RESERVED_BATCH 0` means that nothing was ready. `stats` reports both
+limits (`max-reserve-batch`, `max-reserve-batch-bytes`). The one on bytes came
+after 0.39.0: an older tuber builds a reply of any size in memory. With
+[`reserve-meta on`](#reserve-meta-onoffrn), a batch that stopped for its size
+says so: `RESERVED_BATCH <n> more=1`.
+
 Responses:
 - `RESERVED_BATCH <n>\r\n`, then `<n>` blocks of
   `RESERVED <id> <bytes>\r\n<body>\r\n`, each with its job's stats as for
@@ -566,6 +576,11 @@ hello
   a time, say, is sent as epoch seconds or `2026-12-09T05:02:12Z`.
 - **Find fields by key, not by position.** They come in no fixed order, and
   more may be added. Ignore keys you don't know.
+- **`RESERVED_BATCH` lines can have fields too**, after the count, and are read
+  the same way. The only one so far is `more=1` (after 0.39.0): the batch
+  [stopped for its size](#reserve-batch-count-timeoutrn), with another job
+  ready. It's left out otherwise, from a full batch too, so a batch without it
+  doesn't mean the queue is empty.
 - With `-b`, the counts and `age` survive a restart.
 - `delay` is the job's latest delay: the put's, the last `release`'s, or its
   wait after being [lost](../README.md#lost-jobs) several times.
@@ -1065,6 +1080,7 @@ Close the connection. Any jobs it has reserved go back, in a
 | Max `rate:` keys with an interval | 10,000 |
 | `rate-set` and `con-set` interval | 1 ms to 1 day (86,400,000 ms) |
 | Max `put-batch` frame | 16 MiB, or one max-size job and its line if larger |
+| Max bodies in a `reserve-batch` reply | The same. The batch stops there, and the rest stay ready |
 | Urgent priority threshold | < 1024 |
 | Default TTR | 1 second |
 | Priority range | 0 (most urgent) to 4294967295 |

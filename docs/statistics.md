@@ -117,6 +117,7 @@ give the size of a batch: `cmd-put` counts single puts as well as batched ones.
 | `max-put-batch` | Most jobs one `put-batch` can carry. A client can check for this field before sending one: beanstalkd and older tubers don't have it, or the command |
 | `max-put-batch-bytes` | Largest `put-batch` frame in bytes: 16 MiB, or one job of `max-job-size` and its line if that's larger |
 | `max-reserve-batch` | Most jobs one `reserve-batch` can ask for |
+| `max-reserve-batch-bytes` | Most bytes of bodies one `reserve-batch` hands over, unless its first job alone is larger: the same as `max-put-batch-bytes`. It stops there and leaves the rest ready |
 | `max-delete-batch` | Most ids one `delete-batch` can name |
 | `max-list-jobs` | Most jobs one `list-jobs` can list |
 | `puts-refused-memory` | Cumulative jobs refused with `OUT_OF_MEMORY` for being over `--max-jobs-size`, schedules' included. A `put-batch` stops at its first. Alert on this and the next: clients that didn't try again have lost them |
